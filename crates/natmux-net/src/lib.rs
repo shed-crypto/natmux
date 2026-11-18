@@ -4,6 +4,7 @@
 //! and configuration management for `natmux`.
 
 pub mod config;
+pub mod endpoint;
 pub mod error;
 pub mod keys;
 pub mod pairing;
@@ -14,6 +15,10 @@ pub use config::{
     HostConfig, HostLimits, HostState, PeersStore, RelayConfig, RelayModePreset, SavedPeer,
     ShellProfileConfig, ShellsConfig, init_client_state, init_host_state, parse_duration,
     resolve_config_dir, write_atomic,
+};
+pub use endpoint::{
+    ActiveConnectionRegistry, ConnectionStatsSummary, EndpointConfig, FramedBiStream,
+    FramedRecvStream, FramedSendStream, NatmuxConnection, NatmuxEndpoint, PathInfo,
 };
 pub use error::{NetError, PairingError};
 pub use keys::{generate_secret_key, load_key, load_or_generate_key, save_key};
