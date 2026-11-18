@@ -14,7 +14,7 @@ use natmux_proto::constants::HELLO_TIMEOUT_SECS;
 use natmux_proto::wire::control::{ControlFrame, OpenRejected};
 use natmux_proto::wire::exec::ExecFrame;
 use natmux_proto::wire::pty::PtyFrame;
-use natmux_proto::{Capability, ErrorCode, StreamType};
+use natmux_proto::{Capability, ErrorCode, ProtoError, RawFrame, StreamType};
 use tokio::sync::{RwLock, watch};
 use tracing::{debug, info, warn};
 
@@ -335,6 +335,7 @@ async fn serve_authenticated_peer(peer: AuthenticatedPeer, ctx: DispatcherContex
                     format!("unsupported stream type 0x{:02x}", type_byte[0]),
                 )
                 .await;
+                drop(recv);
                 continue;
             }
         };
@@ -375,6 +376,7 @@ async fn serve_authenticated_peer(peer: AuthenticatedPeer, ctx: DispatcherContex
                     "control stream is already open",
                 )
                 .await;
+                drop(framed_recv);
             }
             other => {
                 let mut ctrl_send = framed_send;
@@ -384,6 +386,7 @@ async fn serve_authenticated_peer(peer: AuthenticatedPeer, ctx: DispatcherContex
                     format!("stream type `{other}` is not supported"),
                 )
                 .await;
+                drop(framed_recv);
             }
         }
     }
@@ -396,6 +399,27 @@ async fn serve_authenticated_peer(peer: AuthenticatedPeer, ctx: DispatcherContex
     }
 }
 
+async fn read_open_frame<T>(
+    recv: &mut FramedRecvStream,
+    expected_name: &str,
+    extract: impl FnOnce(RawFrame) -> Result<Option<T>, ProtoError>,
+) -> Result<T, (ErrorCode, String)> {
+    match tokio::time::timeout(STREAM_OPEN_TIMEOUT, recv.recv_raw()).await {
+        Ok(Ok(Some(raw))) => match extract(raw) {
+            Ok(Some(open)) => Ok(open),
+            Ok(None) => Err((
+                ErrorCode::InvalidArgument,
+                format!("expected {expected_name} as first frame"),
+            )),
+            Err(err) => Err((ErrorCode::InvalidArgument, err.to_string())),
+        },
+        Ok(Ok(None)) | Ok(Err(_)) | Err(_) => Err((
+            ErrorCode::InvalidArgument,
+            format!("failed or timed out waiting for {expected_name} frame"),
+        )),
+    }
+}
+
 async fn dispatch_pty_stream(
     peer_key: [u8; 32],
     mut send: FramedSendStream,
@@ -403,6 +427,20 @@ async fn dispatch_pty_stream(
     ctx: &DispatcherContext,
     cancel_rx: watch::Receiver<bool>,
 ) {
+    // Read `PtyOpen` before sending any rejection so the client's write does not race `STOP_SENDING`.
+    let open = match read_open_frame(&mut recv, "PtyOpen", |raw| match PtyFrame::from_raw(raw)? {
+        PtyFrame::Open(open) => Ok(Some(open)),
+        _ => Ok(None),
+    })
+    .await
+    {
+        Ok(open) => open,
+        Err((code, msg)) => {
+            let _ = send_pty_rejected(&mut send, code, msg).await;
+            return;
+        }
+    };
+
     if let Err((code, msg)) = check_peer_capability(&ctx.acl, &peer_key, Capability::Pty).await {
         let _ = send_pty_rejected(&mut send, code, msg).await;
         return;
@@ -416,35 +454,6 @@ async fn dispatch_pty_stream(
         )
         .await;
         return;
-    };
-
-    let open = match tokio::time::timeout(STREAM_OPEN_TIMEOUT, recv.recv_raw()).await {
-        Ok(Ok(Some(raw))) => match PtyFrame::from_raw(raw) {
-            Ok(PtyFrame::Open(open)) => open,
-            Ok(_) => {
-                let _ = send_pty_rejected(
-                    &mut send,
-                    ErrorCode::InvalidArgument,
-                    "expected PtyOpen as first frame",
-                )
-                .await;
-                return;
-            }
-            Err(err) => {
-                let _ =
-                    send_pty_rejected(&mut send, ErrorCode::InvalidArgument, err.to_string()).await;
-                return;
-            }
-        },
-        Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {
-            let _ = send_pty_rejected(
-                &mut send,
-                ErrorCode::InvalidArgument,
-                "failed or timed out waiting for PtyOpen frame",
-            )
-            .await;
-            return;
-        }
     };
 
     let stream_id = ctx.next_stream_id.fetch_add(1, Ordering::Relaxed);
@@ -464,6 +473,22 @@ async fn dispatch_exec_stream(
     ctx: &DispatcherContext,
     cancel_rx: watch::Receiver<bool>,
 ) {
+    // Read `ExecOpen` before sending any rejection so the client's write does not race `STOP_SENDING`.
+    let open = match read_open_frame(&mut recv, "ExecOpen", |raw| {
+        match ExecFrame::from_raw(raw)? {
+            ExecFrame::Open(open) => Ok(Some(open)),
+            _ => Ok(None),
+        }
+    })
+    .await
+    {
+        Ok(open) => open,
+        Err((code, msg)) => {
+            let _ = send_exec_rejected(&mut send, code, msg).await;
+            return;
+        }
+    };
+
     if let Err((code, msg)) = check_peer_capability(&ctx.acl, &peer_key, Capability::Exec).await {
         let _ = send_exec_rejected(&mut send, code, msg).await;
         return;
@@ -477,35 +502,6 @@ async fn dispatch_exec_stream(
         )
         .await;
         return;
-    };
-
-    let open = match tokio::time::timeout(STREAM_OPEN_TIMEOUT, recv.recv_raw()).await {
-        Ok(Ok(Some(raw))) => match ExecFrame::from_raw(raw) {
-            Ok(ExecFrame::Open(open)) => open,
-            Ok(_) => {
-                let _ = send_exec_rejected(
-                    &mut send,
-                    ErrorCode::InvalidArgument,
-                    "expected ExecOpen as first frame",
-                )
-                .await;
-                return;
-            }
-            Err(err) => {
-                let _ = send_exec_rejected(&mut send, ErrorCode::InvalidArgument, err.to_string())
-                    .await;
-                return;
-            }
-        },
-        Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {
-            let _ = send_exec_rejected(
-                &mut send,
-                ErrorCode::InvalidArgument,
-                "failed or timed out waiting for ExecOpen frame",
-            )
-            .await;
-            return;
-        }
     };
 
     let stream_id = ctx.next_stream_id.fetch_add(1, Ordering::Relaxed);
