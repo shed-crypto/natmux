@@ -2,6 +2,7 @@
 
 pub mod control;
 pub mod exec;
+pub mod local_ipc;
 pub mod pty;
 
 use bytes::{BufMut, Bytes, BytesMut};
@@ -15,6 +16,14 @@ pub use control::{
     ConnError, ControlFrame, Hello, OpenAccepted, OpenRejected, ShellProfile, Welcome,
 };
 pub use exec::{ExecExit, ExecFrame, ExecOpen, ExecShell};
+pub use local_ipc::{
+    DaemonStatusResponse, DiscoveredPeerInfo, ForgetRequest, HostPairRequest, HostPairResponse,
+    HostPeerInfo, HostPeersListRequest, HostPeersListResponse, HostRevokeRequest,
+    HostSetRoleRequest, HostStopRequest, ListPeersRequest, ListPeersResponse, LocalError,
+    LocalIpcFrame, LocalOk, LocalRequest, LocalResponse, OpenStreamRequest, PairRequest,
+    PairResponse, PeerConnectionStatus, RenameRequest, SavedPeerInfo, SetAddrRequest,
+    ShutdownRequest, StatusRequest, StreamOpenedResponse, local_request, local_response,
+};
 pub use pty::{PtyExit, PtyFrame, PtyOpen, PtyResize};
 
 /// Encodes a Protobuf message directly into `dst` prefixed with `[tag: u8][len: u32 LE]`.
