@@ -1,0 +1,25 @@
+[package]
+name = "natmux-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "QUIC/iroh transport, identity keys, pairing tickets, ACL, and config for natmux"
+
+[dependencies]
+base64.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+iroh.workspace = true
+iroh-mdns-address-lookup.workspace = true
+natmux-proto.workspace = true
+qrcode.workspace = true
+rand.workspace = true
+serde.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+toml.workspace = true
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
