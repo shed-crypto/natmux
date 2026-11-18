@@ -11,6 +11,7 @@ pub mod constants;
 pub mod error;
 pub mod framing;
 pub mod types;
+pub mod wire;
 
 pub use error::ProtoError;
 pub use framing::{
