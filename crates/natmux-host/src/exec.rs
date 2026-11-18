@@ -260,6 +260,8 @@ impl ExecSubsystem {
         let mut exit_code: Option<i32> = None;
         let mut timed_out = false;
         let mut aborted = false;
+        let mut watch_abort = true;
+        let mut out_closed = false;
 
         loop {
             tokio::select! {
@@ -273,10 +275,18 @@ impl ExecSubsystem {
                     }
                 }
 
-                _ = &mut abort_rx => {
-                    debug!(stream_id, "exec terminating due to client stream abort");
-                    aborted = true;
-                    break;
+                abort_res = &mut abort_rx, if watch_abort => {
+                    match abort_res {
+                        Ok(()) => {
+                            debug!(stream_id, "exec terminating due to client stream abort");
+                            aborted = true;
+                            break;
+                        }
+                        Err(_) => {
+                            // Client half-closed stdin cleanly (`Ok(None)`), so stop watching abort_rx.
+                            watch_abort = false;
+                        }
+                    }
                 }
 
                 _ = &mut deadline => {
@@ -294,16 +304,19 @@ impl ExecSubsystem {
                         }
                     });
                     // Wait for stdout and stderr pipes to finish draining before sending Exit.
-                    while let Some(chunk) = out_rx.recv().await {
-                        send_output_chunk(&mut send, chunk).await?;
+                    if !out_closed {
+                        while let Some(chunk) = out_rx.recv().await {
+                            send_output_chunk(&mut send, chunk).await?;
+                        }
                     }
                     break;
                 }
 
-                maybe_chunk = out_rx.recv() => {
+                maybe_chunk = out_rx.recv(), if !out_closed => {
                     match maybe_chunk {
                         Some(chunk) => send_output_chunk(&mut send, chunk).await?,
                         None => {
+                            out_closed = true;
                             if exit_code.is_some() {
                                 break;
                             }
