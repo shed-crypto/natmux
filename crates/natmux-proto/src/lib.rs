@@ -9,7 +9,12 @@
 
 pub mod constants;
 pub mod error;
+pub mod framing;
 pub mod types;
 
 pub use error::ProtoError;
+pub use framing::{
+    FrameDecoder, RawFrame, RawFrameSlice, decode_frame, decode_frame_slice, encode_frame,
+    encode_frame_bytes,
+};
 pub use types::{Capability, ErrorCode, Role, StreamType};
