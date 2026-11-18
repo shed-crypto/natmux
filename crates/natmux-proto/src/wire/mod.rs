@@ -1,0 +1,60 @@
+//! Typed Protobuf wire messages and framed stream envelopes.
+
+pub mod control;
+pub mod exec;
+pub mod local_ipc;
+pub mod pty;
+
+use bytes::{BufMut, Bytes, BytesMut};
+use prost::Message;
+
+use crate::constants::FRAME_HEADER_LEN;
+use crate::error::ProtoError;
+use crate::framing::validate_payload_len;
+
+pub use control::{
+    ConnError, ControlFrame, Hello, OpenAccepted, OpenRejected, ShellProfile, Welcome,
+};
+pub use exec::{ExecExit, ExecFrame, ExecOpen, ExecShell};
+pub use local_ipc::{
+    DaemonStatusResponse, DiscoveredPeerInfo, ForgetRequest, HostPairRequest, HostPairResponse,
+    HostPeerInfo, HostPeersListRequest, HostPeersListResponse, HostRevokeRequest,
+    HostSetRoleRequest, HostStopRequest, ListPeersRequest, ListPeersResponse, LocalError,
+    LocalIpcFrame, LocalOk, LocalRequest, LocalResponse, OpenStreamRequest, PairRequest,
+    PairResponse, PeerConnectionStatus, RenameRequest, SavedPeerInfo, SetAddrRequest,
+    ShutdownRequest, StatusRequest, StreamOpenedResponse, local_request, local_response,
+};
+pub use pty::{PtyExit, PtyFrame, PtyOpen, PtyResize};
+
+/// Encodes a Protobuf message directly into `dst` prefixed with `[tag: u8][len: u32 LE]`.
+///
+/// Validates the encoded length against `max_payload_len` before mutating `dst`.
+pub(crate) fn encode_proto_frame<M: Message>(
+    tag: u8,
+    msg: &M,
+    max_payload_len: usize,
+    dst: &mut BytesMut,
+) -> Result<(), ProtoError> {
+    let encoded_len = msg.encoded_len();
+    let len_u32 = validate_payload_len(encoded_len, max_payload_len)?;
+    dst.reserve(FRAME_HEADER_LEN + encoded_len);
+    dst.put_u8(tag);
+    dst.put_u32_le(len_u32);
+    msg.encode(dst)?;
+    Ok(())
+}
+
+/// Decodes a Protobuf message from a frame payload buffer.
+pub(crate) fn decode_proto_payload<M: Message + Default>(payload: Bytes) -> Result<M, ProtoError> {
+    M::decode(payload).map_err(ProtoError::from)
+}
+
+/// Encodes a typed frame into a newly allocated [`Bytes`] buffer using `encode_fn`.
+pub(crate) fn frame_to_bytes<F>(encode_fn: F) -> Result<Bytes, ProtoError>
+where
+    F: FnOnce(&mut BytesMut) -> Result<(), ProtoError>,
+{
+    let mut buf = BytesMut::new();
+    encode_fn(&mut buf)?;
+    Ok(buf.freeze())
+}

@@ -1,0 +1,12 @@
+[package]
+name = "natmux-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Wire protocol, constants, framing, and IPC envelopes for natmux"
+
+[dependencies]
+bytes.workspace = true
+prost.workspace = true
+serde.workspace = true
+thiserror.workspace = true
