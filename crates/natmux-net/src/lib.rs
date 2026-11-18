@@ -6,6 +6,7 @@
 pub mod config;
 pub mod endpoint;
 pub mod error;
+pub mod handshake;
 pub mod keys;
 pub mod pairing;
 pub mod ticket;
@@ -21,6 +22,9 @@ pub use endpoint::{
     FramedRecvStream, FramedSendStream, NatmuxConnection, NatmuxEndpoint, PathInfo,
 };
 pub use error::{NetError, PairingError};
+pub use handshake::{
+    AuthenticatedPeer, ClientHandshakeOutcome, HostHandshakeGate, client_handshake, host_handshake,
+};
 pub use keys::{generate_secret_key, load_key, load_or_generate_key, save_key};
 pub use pairing::{CreatedPairing, PairingManager};
 pub use ticket::{PairingTicket, render_qr_ascii};
