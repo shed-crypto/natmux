@@ -8,3 +8,8 @@
 //! without duplicating constants or wire logic.
 
 pub mod constants;
+pub mod error;
+pub mod types;
+
+pub use error::ProtoError;
+pub use types::{Capability, ErrorCode, Role, StreamType};
