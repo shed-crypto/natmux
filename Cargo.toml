@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/natmux-proto"]
+members = ["crates/natmux-proto", "crates/natmux-net"]
 
 [workspace.package]
 version = "0.1.0"
@@ -8,6 +8,7 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
+base64 = "0.22"
 blake3 = "1.8"
 bytes = "1.11"
 clap = { version = "4.6", features = ["derive"] }
