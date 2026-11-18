@@ -3,6 +3,15 @@
 //! Network transport, identity key management, pairing tickets, ACL stores,
 //! and configuration management for `natmux`.
 
+pub mod config;
 pub mod error;
+pub mod keys;
 
+pub use config::{
+    AclEntry, AclStore, AddressLookupMode, ClientConfig, ClientState, ConfigPaths, FsConfig,
+    HostConfig, HostLimits, HostState, PeersStore, RelayConfig, RelayModePreset, SavedPeer,
+    ShellProfileConfig, ShellsConfig, init_client_state, init_host_state, parse_duration,
+    resolve_config_dir, write_atomic,
+};
 pub use error::{NetError, PairingError};
+pub use keys::{generate_secret_key, load_key, load_or_generate_key, save_key};
