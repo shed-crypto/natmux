@@ -1,0 +1,7 @@
+/target
+**/*.rs.bk
+.env
+*.key
+*.natmux-part
+.DS_Store
+Thumbs.db
