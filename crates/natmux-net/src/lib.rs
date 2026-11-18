@@ -6,6 +6,8 @@
 pub mod config;
 pub mod error;
 pub mod keys;
+pub mod pairing;
+pub mod ticket;
 
 pub use config::{
     AclEntry, AclStore, AddressLookupMode, ClientConfig, ClientState, ConfigPaths, FsConfig,
@@ -15,3 +17,5 @@ pub use config::{
 };
 pub use error::{NetError, PairingError};
 pub use keys::{generate_secret_key, load_key, load_or_generate_key, save_key};
+pub use pairing::{CreatedPairing, PairingManager};
+pub use ticket::{PairingTicket, render_qr_ascii};
