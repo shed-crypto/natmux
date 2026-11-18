@@ -8,6 +8,7 @@ pub mod exec;
 pub mod ipc;
 pub mod process_tree;
 pub mod pty;
+pub mod runtime;
 
 pub use autostart::{
     AutostartSpec, AutostartTarget, BackgroundSpawnSpec, disable_autostart, enable_autostart,
@@ -21,3 +22,4 @@ pub use ipc::{
 };
 pub use process_tree::{ProcessTreeGuard, is_process_alive, wait_until_process_exits};
 pub use pty::PtySubsystem;
+pub use runtime::{HostRuntime, HostShutdownHandle};
