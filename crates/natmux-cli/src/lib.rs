@@ -36,7 +36,7 @@ async fn dispatch(cli: Cli, format: OutputFormat) -> Result<i32, CliError> {
         Commands::Rename(args) => commands::peers::rename(&ctx, args).await,
         Commands::Forget(args) => commands::peers::forget(&ctx, args).await,
         Commands::Status(args) => commands::peers::status(&ctx, args).await,
-        Commands::Shell(_) => Err(CliError::CommandUnavailable("shell")),
-        Commands::Exec(_) => Err(CliError::CommandUnavailable("exec")),
+        Commands::Shell(args) => commands::shell::run(&ctx, args).await,
+        Commands::Exec(args) => commands::exec::run(&ctx, args).await,
     }
 }

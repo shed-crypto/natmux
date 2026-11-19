@@ -52,10 +52,6 @@ pub enum CliError {
     /// Transport, authentication, or protocol error reported during stream execution.
     #[error("{0}")]
     TransportAuth(String),
-
-    /// Subcommand module not yet wired into the dispatcher.
-    #[error("command `{0}` is not yet wired")]
-    CommandUnavailable(&'static str),
 }
 
 impl CliError {
@@ -77,7 +73,6 @@ impl CliError {
             Self::Proto(_) => Some(ErrorCode::InvalidArgument),
             Self::InvalidArgument(_) => Some(ErrorCode::InvalidArgument),
             Self::TransportAuth(_) => Some(ErrorCode::Internal),
-            Self::CommandUnavailable(_) => Some(ErrorCode::Unsupported),
             Self::Io { .. } | Self::Json(_) => None,
         }
     }
@@ -86,17 +81,7 @@ impl CliError {
     #[must_use]
     pub fn exit_code(&self, stream_command: bool) -> i32 {
         if stream_command {
-            return match self {
-                Self::Client(_)
-                | Self::Net(_)
-                | Self::Proto(_)
-                | Self::TransportAuth(_)
-                | Self::Host(_) => EXIT_TRANSPORT_AUTH_ERROR,
-                Self::InvalidArgument(_) | Self::Io { .. } | Self::Json(_) => {
-                    EXIT_TRANSPORT_AUTH_ERROR
-                }
-                Self::CommandUnavailable(_) => EXIT_GENERAL_ERROR,
-            };
+            return EXIT_TRANSPORT_AUTH_ERROR;
         }
         match self {
             Self::TransportAuth(_) => EXIT_TRANSPORT_AUTH_ERROR,
