@@ -1705,6 +1705,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "natmux-client"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "bytes",
+ "iroh",
+ "natmux-net",
+ "natmux-proto",
+ "prost",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "natmux-net"
 version = "0.1.0"
 dependencies = [
