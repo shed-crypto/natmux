@@ -31,11 +31,11 @@ async fn dispatch(cli: Cli, format: OutputFormat) -> Result<i32, CliError> {
     match cli.command {
         Commands::Host(args) => commands::host::run(&ctx, args).await,
         Commands::Daemon(args) => commands::daemon::run(&ctx, args).await,
-        Commands::Pair(_) => Err(CliError::CommandUnavailable("pair")),
-        Commands::Peers(_) => Err(CliError::CommandUnavailable("peers")),
-        Commands::Rename(_) => Err(CliError::CommandUnavailable("rename")),
-        Commands::Forget(_) => Err(CliError::CommandUnavailable("forget")),
-        Commands::Status(_) => Err(CliError::CommandUnavailable("status")),
+        Commands::Pair(args) => commands::peers::pair(&ctx, args).await,
+        Commands::Peers(args) => commands::peers::peers(&ctx, args).await,
+        Commands::Rename(args) => commands::peers::rename(&ctx, args).await,
+        Commands::Forget(args) => commands::peers::forget(&ctx, args).await,
+        Commands::Status(args) => commands::peers::status(&ctx, args).await,
         Commands::Shell(_) => Err(CliError::CommandUnavailable("shell")),
         Commands::Exec(_) => Err(CliError::CommandUnavailable("exec")),
     }

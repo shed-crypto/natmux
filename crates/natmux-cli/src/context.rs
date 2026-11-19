@@ -4,6 +4,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use natmux_client::{DaemonClient, ensure_daemon_running};
 use natmux_host::BackgroundSpawnSpec;
 use natmux_net::ConfigPaths;
 use natmux_net::config::CONFIG_DIR_ENV;
@@ -40,6 +41,11 @@ impl Context {
             config_dir_override: config_dir,
             format,
         })
+    }
+
+    /// Returns a client connected to the local daemon, auto-spawning it detached when absent.
+    pub async fn daemon(&self) -> Result<DaemonClient, CliError> {
+        Ok(ensure_daemon_running(self.paths.dir(), &current_exe()?).await?)
     }
 
     /// Builds a detached-process specification re-invoking this executable with `args`.
