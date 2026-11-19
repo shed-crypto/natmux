@@ -3,24 +3,15 @@
 //! Command-line interface and terminal client runtime for `natmux`.
 
 pub mod cli;
+pub mod commands;
+pub mod context;
 pub mod error;
 pub mod output;
 
-use std::path::Path;
-
-use natmux_net::ConfigPaths;
-
 use crate::cli::{Cli, Commands};
+use crate::context::Context;
 use crate::error::CliError;
 use crate::output::{OutputFormat, print_error};
-
-/// Resolves [`ConfigPaths`] honoring an explicit `--config-dir` override over `NATMUX_CONFIG_DIR`.
-pub fn resolve_paths(config_dir: Option<&Path>) -> Result<ConfigPaths, CliError> {
-    match config_dir {
-        Some(dir) => Ok(ConfigPaths::from_dir(dir)),
-        None => Ok(ConfigPaths::resolve()?),
-    }
-}
 
 /// Executes a parsed [`Cli`] command and returns the desired process exit code.
 pub async fn run(cli: Cli) -> i32 {
@@ -35,18 +26,17 @@ pub async fn run(cli: Cli) -> i32 {
     }
 }
 
-async fn dispatch(cli: Cli, _format: OutputFormat) -> Result<i32, CliError> {
-    let _paths = resolve_paths(cli.config_dir.as_deref())?;
-    let name = match cli.command {
-        Commands::Host(_) => "host",
-        Commands::Daemon(_) => "daemon",
-        Commands::Pair(_) => "pair",
-        Commands::Peers(_) => "peers",
-        Commands::Rename(_) => "rename",
-        Commands::Forget(_) => "forget",
-        Commands::Status(_) => "status",
-        Commands::Shell(_) => "shell",
-        Commands::Exec(_) => "exec",
-    };
-    Err(CliError::CommandUnavailable(name))
+async fn dispatch(cli: Cli, format: OutputFormat) -> Result<i32, CliError> {
+    let ctx = Context::new(cli.config_dir, format)?;
+    match cli.command {
+        Commands::Host(args) => commands::host::run(&ctx, args).await,
+        Commands::Daemon(args) => commands::daemon::run(&ctx, args).await,
+        Commands::Pair(_) => Err(CliError::CommandUnavailable("pair")),
+        Commands::Peers(_) => Err(CliError::CommandUnavailable("peers")),
+        Commands::Rename(_) => Err(CliError::CommandUnavailable("rename")),
+        Commands::Forget(_) => Err(CliError::CommandUnavailable("forget")),
+        Commands::Status(_) => Err(CliError::CommandUnavailable("status")),
+        Commands::Shell(_) => Err(CliError::CommandUnavailable("shell")),
+        Commands::Exec(_) => Err(CliError::CommandUnavailable("exec")),
+    }
 }

@@ -43,6 +43,22 @@ pub fn print_json<T: Serialize>(value: &T) -> Result<(), CliError> {
     Ok(())
 }
 
+/// Emits `value` as JSON in [`OutputFormat::Json`] mode, otherwise prints `text` followed by a newline.
+pub fn emit<T: Serialize>(
+    format: OutputFormat,
+    value: &T,
+    text: impl AsRef<str>,
+) -> Result<(), CliError> {
+    match format {
+        OutputFormat::Json => print_json(value),
+        OutputFormat::Text => {
+            let mut stdout = std::io::stdout().lock();
+            writeln!(stdout, "{}", text.as_ref()).map_err(|e| CliError::io("write stdout", e))?;
+            stdout.flush().map_err(|e| CliError::io("flush stdout", e))
+        }
+    }
+}
+
 /// Prints `err` to stderr in either human text or JSON format.
 pub fn print_error(err: &CliError, format: OutputFormat) {
     match format {

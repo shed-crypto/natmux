@@ -2,9 +2,14 @@
 
 use std::path::PathBuf;
 
+use clap::builder::BoolishValueParser;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use natmux_proto::Role;
 use natmux_proto::wire::exec::ExecShell;
+
+/// Environment variable enabling deterministic loopback-only networking for host and daemon
+/// processes, inherited by auto-spawned background children.
+pub const LOOPBACK_ENV: &str = "NATMUX_LOOPBACK";
 
 /// P2P remote terminal, command execution, and multiplexer CLI.
 #[derive(Debug, Parser)]
@@ -77,7 +82,7 @@ pub struct HostStartArgs {
     pub background: bool,
 
     /// Bind strictly to 127.0.0.1 with relays, DNS, and mDNS disabled.
-    #[arg(long)]
+    #[arg(long, env = LOOPBACK_ENV, value_parser = BoolishValueParser::new())]
     pub loopback: bool,
 }
 
@@ -151,7 +156,7 @@ pub struct DaemonArgs {
     pub background: bool,
 
     /// Bind strictly to 127.0.0.1 with relays, DNS, and mDNS disabled.
-    #[arg(long)]
+    #[arg(long, env = LOOPBACK_ENV, value_parser = BoolishValueParser::new())]
     pub loopback: bool,
 
     /// Override daemon idle shutdown timeout (e.g. `10m`, `30s`).
