@@ -1,0 +1,497 @@
+//! Client daemon lifecycle, idle-timeout shutdown, and management RPC execution.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use iroh::RelayUrl;
+use natmux_net::{
+    ClientState, ConfigPaths, EndpointConfig, FramedBiStream, NatmuxEndpoint, init_client_state,
+};
+use natmux_proto::StreamType;
+use natmux_proto::wire::control::OpenAccepted;
+use natmux_proto::wire::local_ipc::{
+    DaemonStatusResponse, ListPeersResponse, PairResponse, PeerConnectionStatus, SavedPeerInfo,
+};
+use tokio::sync::{Notify, RwLock, watch};
+use tokio::task::JoinSet;
+use tracing::{debug, warn};
+
+use crate::error::ClientError;
+use crate::ipc::handle_ipc_connection;
+use crate::ipc_transport::{IpcEndpoint, IpcListener, ipc_endpoint_for_paths};
+use crate::pool::{ConnectionPool, PooledHostConn};
+
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Configuration options for starting [`ClientDaemon`].
+#[derive(Debug, Clone)]
+pub struct DaemonOptions {
+    /// Overrides `ClientConfig.idle_timeout` when `Some`.
+    pub idle_timeout: Option<Duration>,
+    /// Timeout applied to individual QUIC dials and `Control` handshakes.
+    pub connect_timeout: Duration,
+    /// Overrides the client display name sent in `Hello`.
+    pub client_name: Option<String>,
+    /// Uses deterministic loopback-only `EndpointConfig::loopback` (for automated tests).
+    pub loopback: bool,
+    /// Optional full [`EndpointConfig`] override.
+    pub endpoint_config: Option<EndpointConfig>,
+}
+
+impl Default for DaemonOptions {
+    fn default() -> Self {
+        Self {
+            idle_timeout: None,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            client_name: None,
+            loopback: false,
+            endpoint_config: None,
+        }
+    }
+}
+
+/// Handle to a running [`ClientDaemon`] instance.
+#[derive(Debug)]
+pub struct DaemonHandle {
+    ipc_endpoint: IpcEndpoint,
+    client_endpoint_id: iroh::EndpointId,
+    shutdown_tx: watch::Sender<bool>,
+    task: Option<tokio::task::JoinHandle<Result<(), ClientError>>>,
+}
+
+impl DaemonHandle {
+    /// Returns the local IPC endpoint (Named Pipe or Unix socket) served by this daemon.
+    #[must_use]
+    pub fn ipc_endpoint(&self) -> &IpcEndpoint {
+        &self.ipc_endpoint
+    }
+
+    /// Returns the Ed25519 [`iroh::EndpointId`] of the running client daemon.
+    #[must_use]
+    pub fn client_endpoint_id(&self) -> iroh::EndpointId {
+        self.client_endpoint_id
+    }
+
+    /// Signals the daemon to shut down gracefully.
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    /// Waits for the daemon background task to exit and returns its final result.
+    pub async fn wait(&mut self) -> Result<(), ClientError> {
+        let Some(handle) = self.task.take() else {
+            return Ok(());
+        };
+        handle
+            .await
+            .map_err(|err| ClientError::DaemonUnavailable(format!("daemon task panicked: {err}")))?
+    }
+
+    /// Requests shutdown and awaits full daemon cleanup (IPC listener + QUIC endpoint close).
+    pub async fn stop(mut self) -> Result<(), ClientError> {
+        self.shutdown();
+        self.wait().await
+    }
+}
+
+impl Drop for DaemonHandle {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+}
+
+/// Client daemon owning `client.key`, the `NatmuxEndpoint`, connection pool, and local IPC server.
+#[derive(Debug)]
+pub struct ClientDaemon;
+
+impl ClientDaemon {
+    /// Initializes client state from `paths` and starts the daemon with default options.
+    pub async fn start(paths: ConfigPaths) -> Result<DaemonHandle, ClientError> {
+        Self::start_with_options(paths, DaemonOptions::default()).await
+    }
+
+    /// Initializes client state from `paths` and starts the daemon with custom `options`.
+    pub async fn start_with_options(
+        paths: ConfigPaths,
+        options: DaemonOptions,
+    ) -> Result<DaemonHandle, ClientError> {
+        let state = init_client_state(&paths)?;
+        let idle_timeout = match options.idle_timeout {
+            Some(d) => d,
+            None => state.config.idle_timeout_duration()?,
+        };
+
+        let endpoint_cfg = if let Some(cfg) = options.endpoint_config {
+            cfg
+        } else if options.loopback {
+            EndpointConfig::loopback(state.secret_key.clone())
+        } else {
+            EndpointConfig::from_client_config(state.secret_key.clone(), &state.config)?
+        };
+
+        let endpoint = NatmuxEndpoint::bind(endpoint_cfg).await?;
+        let client_endpoint_id = endpoint.id();
+        let ipc_endpoint = ipc_endpoint_for_paths(&paths);
+        let listener = IpcListener::bind(ipc_endpoint.clone()).await?;
+
+        let client_name = options
+            .client_name
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(default_client_name);
+
+        let shared_state = Arc::new(RwLock::new(state));
+        let pool = ConnectionPool::new(
+            endpoint,
+            Arc::clone(&shared_state),
+            client_name,
+            options.connect_timeout,
+        );
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let core = Arc::new(DaemonCore {
+            state: shared_state,
+            pool,
+            started_at: Instant::now(),
+            idle_timeout,
+            active_count: AtomicUsize::new(0),
+            last_activity_ms: AtomicU64::new(0),
+            idle_notify: Notify::new(),
+            shutdown_tx: shutdown_tx.clone(),
+            shutdown_rx,
+        });
+
+        let task = tokio::spawn(run_daemon_loop(core, listener));
+
+        Ok(DaemonHandle {
+            ipc_endpoint,
+            client_endpoint_id,
+            shutdown_tx,
+            task: Some(task),
+        })
+    }
+}
+
+/// Shared state accessed by IPC request handlers and stream proxies.
+#[derive(Debug)]
+pub(crate) struct DaemonCore {
+    state: Arc<RwLock<ClientState>>,
+    pool: ConnectionPool,
+    started_at: Instant,
+    idle_timeout: Duration,
+    active_count: AtomicUsize,
+    last_activity_ms: AtomicU64,
+    idle_notify: Notify,
+    shutdown_tx: watch::Sender<bool>,
+    shutdown_rx: watch::Receiver<bool>,
+}
+
+/// RAII guard preventing daemon idle shutdown while an RPC or stream proxy is active.
+pub(crate) struct ActivityGuard {
+    core: Arc<DaemonCore>,
+}
+
+impl Drop for ActivityGuard {
+    fn drop(&mut self) {
+        self.core.record_activity();
+        let prev = self.core.active_count.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            self.core.idle_notify.notify_one();
+        }
+    }
+}
+
+impl DaemonCore {
+    pub(crate) fn begin_activity(self: &Arc<Self>) -> ActivityGuard {
+        self.active_count.fetch_add(1, Ordering::AcqRel);
+        self.record_activity();
+        self.idle_notify.notify_one();
+        ActivityGuard {
+            core: Arc::clone(self),
+        }
+    }
+
+    pub(crate) fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown_rx.clone()
+    }
+
+    pub(crate) fn request_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    pub(crate) async fn handle_status(
+        &self,
+        target_host: Option<&str>,
+    ) -> Result<DaemonStatusResponse, ClientError> {
+        let client_endpoint_id = self.pool.client_endpoint_id().to_string();
+        let uptime_secs = self.started_at.elapsed().as_secs();
+
+        let Some(host) = target_host else {
+            return Ok(DaemonStatusResponse {
+                daemon_running: true,
+                client_endpoint_id,
+                uptime_secs,
+                peer: None,
+            });
+        };
+
+        let (alias, peer) = self.pool.resolve_target(host).await?;
+        let pooled = self.pool.get_or_connect(&peer).await?;
+        let summary = pooled.stats_summary();
+        let saved = {
+            let state = self.state.read().await;
+            alias
+                .as_deref()
+                .and_then(|name| state.peers.peers.get(name).cloned())
+                .unwrap_or(peer)
+        };
+
+        Ok(DaemonStatusResponse {
+            daemon_running: true,
+            client_endpoint_id,
+            uptime_secs,
+            peer: Some(PeerConnectionStatus {
+                name: alias.unwrap_or_else(|| host.to_owned()),
+                endpoint_id: saved.endpoint_id.to_string(),
+                connected: pooled.is_alive(),
+                path_kind: summary.path_kind.to_owned(),
+                rtt_ms: summary
+                    .rtt
+                    .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+                relay_url: saved.relay_url,
+                direct_addrs: saved
+                    .direct_addrs
+                    .into_iter()
+                    .map(|addr| addr.to_string())
+                    .collect(),
+            }),
+        })
+    }
+
+    pub(crate) async fn handle_list_peers(
+        &self,
+        _include_lan: bool,
+    ) -> Result<ListPeersResponse, ClientError> {
+        let entries: Vec<(String, natmux_net::SavedPeer)> = {
+            let state = self.state.read().await;
+            state
+                .peers
+                .peers
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        };
+
+        let mut saved = Vec::with_capacity(entries.len());
+        for (name, peer) in entries {
+            let connected = self.pool.is_connected(&peer.endpoint_id).await;
+            saved.push(SavedPeerInfo {
+                name,
+                endpoint_id: peer.endpoint_id.to_string(),
+                relay_url: peer.relay_url,
+                direct_addrs: peer
+                    .direct_addrs
+                    .into_iter()
+                    .map(|addr| addr.to_string())
+                    .collect(),
+                connected,
+            });
+        }
+
+        Ok(ListPeersResponse {
+            saved,
+            discovered: Vec::new(),
+        })
+    }
+
+    pub(crate) async fn handle_pair(
+        &self,
+        ticket: &str,
+        name: Option<String>,
+    ) -> Result<PairResponse, ClientError> {
+        self.pool.pair(ticket, name).await
+    }
+
+    pub(crate) async fn handle_forget(&self, name: &str) -> Result<(), ClientError> {
+        let (removed, still_referenced) = {
+            let mut state = self.state.write().await;
+            let removed = state
+                .peers
+                .forget(name)
+                .ok_or_else(|| ClientError::PeerNotFound(name.to_owned()))?;
+            state.peers.save(&state.paths.peers())?;
+            let still_referenced = state
+                .peers
+                .peers
+                .values()
+                .any(|p| p.endpoint_id == removed.endpoint_id);
+            (removed, still_referenced)
+        };
+        if !still_referenced {
+            self.pool.disconnect(&removed.endpoint_id).await;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn handle_rename(
+        &self,
+        old_name: &str,
+        new_name: &str,
+    ) -> Result<(), ClientError> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err(ClientError::InvalidArgument(
+                "new peer name must not be empty".to_owned(),
+            ));
+        }
+        let mut state = self.state.write().await;
+        state.peers.rename(old_name, trimmed)?;
+        state.peers.save(&state.paths.peers())?;
+        Ok(())
+    }
+
+    pub(crate) async fn handle_set_addr(
+        &self,
+        name: &str,
+        relay_url: Option<String>,
+        direct_addrs: Vec<String>,
+    ) -> Result<(), ClientError> {
+        let parsed_relay = match relay_url {
+            Some(raw) if !raw.trim().is_empty() => {
+                let trimmed = raw.trim();
+                trimmed.parse::<RelayUrl>().map_err(|err| {
+                    ClientError::InvalidArgument(format!("invalid relay URL `{trimmed}`: {err}"))
+                })?;
+                Some(trimmed.to_owned())
+            }
+            _ => None,
+        };
+
+        let mut parsed_addrs = Vec::with_capacity(direct_addrs.len());
+        for raw in direct_addrs {
+            let trimmed = raw.trim();
+            let addr: SocketAddr = trimmed.parse().map_err(|err| {
+                ClientError::InvalidArgument(format!("invalid socket address `{trimmed}`: {err}"))
+            })?;
+            parsed_addrs.push(addr);
+        }
+
+        let mut state = self.state.write().await;
+        state.peers.set_addrs(name, parsed_relay, parsed_addrs)?;
+        state.peers.save(&state.paths.peers())?;
+        Ok(())
+    }
+
+    pub(crate) async fn open_stream(
+        &self,
+        target_host: &str,
+        stream_type: StreamType,
+        open_payload: &[u8],
+    ) -> Result<(Arc<PooledHostConn>, FramedBiStream, OpenAccepted), ClientError> {
+        let (_, peer) = self.pool.resolve_target(target_host).await?;
+        self.pool
+            .open_bi_stream_with_retry(&peer, stream_type, open_payload)
+            .await
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn record_activity(&self) {
+        self.last_activity_ms
+            .store(self.elapsed_ms(), Ordering::Release);
+    }
+}
+
+async fn run_daemon_loop(
+    core: Arc<DaemonCore>,
+    mut listener: IpcListener,
+) -> Result<(), ClientError> {
+    let idle_task = tokio::spawn(run_idle_monitor(Arc::clone(&core)));
+    let mut shutdown_rx = core.subscribe_shutdown();
+    let mut clients = JoinSet::new();
+
+    debug!(endpoint = %listener.endpoint(), "client daemon IPC listener ready");
+
+    loop {
+        tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok(stream) => {
+                        let c = Arc::clone(&core);
+                        clients.spawn(async move {
+                            handle_ipc_connection(c, stream).await;
+                        });
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "client daemon IPC accept failed");
+                        break;
+                    }
+                }
+            }
+            Some(_) = clients.join_next(), if !clients.is_empty() => {}
+        }
+    }
+
+    drop(listener);
+    core.request_shutdown();
+    while let Some(res) = clients.join_next().await {
+        if let Err(err) = res {
+            warn!(error = %err, "IPC client handler task terminated abnormally");
+        }
+    }
+    idle_task.abort();
+    core.pool.close_all().await;
+    Ok(())
+}
+
+async fn run_idle_monitor(core: Arc<DaemonCore>) {
+    let mut shutdown_rx = core.subscribe_shutdown();
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        if core.active_count.load(Ordering::Acquire) > 0 {
+            tokio::select! {
+                _ = core.idle_notify.notified() => continue,
+                _ = shutdown_rx.changed() => break,
+            }
+        }
+        let elapsed_ms = core.elapsed_ms();
+        let last_ms = core.last_activity_ms.load(Ordering::Acquire);
+        let idle_for = Duration::from_millis(elapsed_ms.saturating_sub(last_ms));
+        if idle_for >= core.idle_timeout {
+            if core.active_count.load(Ordering::Acquire) == 0 {
+                debug!(idle_timeout = ?core.idle_timeout, "client daemon idle timeout reached");
+                core.request_shutdown();
+                break;
+            }
+            continue;
+        }
+        let remaining = core.idle_timeout.saturating_sub(idle_for);
+        tokio::select! {
+            _ = tokio::time::sleep(remaining) => {},
+            _ = core.idle_notify.notified() => {},
+            _ = shutdown_rx.changed() => break,
+        }
+    }
+}
+
+fn default_client_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("HOSTNAME")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_else(|| "natmux-client".to_owned())
+}

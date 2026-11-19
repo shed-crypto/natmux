@@ -1,0 +1,462 @@
+//! Pooled QUIC host connections, transparent lazy reconnect, and pairing state updates.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use iroh::{EndpointAddr, EndpointId};
+use natmux_net::{
+    ClientState, ConnectionStatsSummary, FramedBiStream, NatmuxConnection, NatmuxEndpoint,
+    PairingTicket, SavedPeer, client_handshake,
+};
+use natmux_proto::wire::control::{OpenAccepted, OpenRejected, Welcome};
+use natmux_proto::wire::local_ipc::PairResponse;
+use natmux_proto::{ErrorCode, ProtoError, StreamType};
+use prost::Message;
+use tokio::sync::{Mutex, RwLock};
+use tracing::debug;
+
+use crate::error::ClientError;
+
+const TAG_OPEN: u8 = 0x01;
+const TAG_ACCEPTED: u8 = 0x02;
+const TAG_REJECTED: u8 = 0x03;
+
+/// Active authenticated QUIC connection to a single remote host.
+#[derive(Debug)]
+pub struct PooledHostConn {
+    connection: NatmuxConnection,
+    welcome: Welcome,
+    // Keep the Control bidirectional stream open for the connection lifetime; dropping it sends FIN/STOP_SENDING.
+    _control_stream: Mutex<FramedBiStream>,
+}
+
+impl PooledHostConn {
+    fn new(connection: NatmuxConnection, welcome: Welcome, control_stream: FramedBiStream) -> Self {
+        Self {
+            connection,
+            welcome,
+            _control_stream: Mutex::new(control_stream),
+        }
+    }
+
+    /// Returns `true` if the underlying QUIC connection has not closed.
+    #[must_use]
+    pub fn is_alive(&self) -> bool {
+        self.connection.close_reason().is_none()
+    }
+
+    /// Returns the stable identifier for this QUIC connection instance.
+    #[must_use]
+    pub fn stable_id(&self) -> usize {
+        self.connection.stable_id()
+    }
+
+    /// Returns the `Welcome` metadata negotiated during the Control handshake.
+    #[must_use]
+    pub fn welcome(&self) -> &Welcome {
+        &self.welcome
+    }
+
+    /// Returns a snapshot of path, RTT, and bandwidth metrics for this connection.
+    #[must_use]
+    pub fn stats_summary(&self) -> ConnectionStatsSummary {
+        self.connection.stats_summary()
+    }
+
+    /// Returns the underlying [`NatmuxConnection`].
+    #[must_use]
+    pub fn connection(&self) -> &NatmuxConnection {
+        &self.connection
+    }
+}
+
+/// Manages one persistent QUIC connection per remote [`EndpointId`] with lazy reconnect.
+#[derive(Debug, Clone)]
+pub struct ConnectionPool {
+    endpoint: NatmuxEndpoint,
+    state: Arc<RwLock<ClientState>>,
+    client_name: String,
+    connect_timeout: Duration,
+    conns: Arc<RwLock<HashMap<EndpointId, Arc<PooledHostConn>>>>,
+    connect_locks: Arc<Mutex<HashMap<EndpointId, Arc<Mutex<()>>>>>,
+}
+
+impl ConnectionPool {
+    /// Creates a new [`ConnectionPool`] backed by `endpoint` and shared `state`.
+    #[must_use]
+    pub fn new(
+        endpoint: NatmuxEndpoint,
+        state: Arc<RwLock<ClientState>>,
+        client_name: impl Into<String>,
+        connect_timeout: Duration,
+    ) -> Self {
+        Self {
+            endpoint,
+            state,
+            client_name: client_name.into(),
+            connect_timeout,
+            conns: Arc::new(RwLock::new(HashMap::new())),
+            connect_locks: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Returns the local client [`EndpointId`].
+    #[must_use]
+    pub fn client_endpoint_id(&self) -> EndpointId {
+        self.endpoint.id()
+    }
+
+    /// Returns the underlying [`NatmuxEndpoint`].
+    #[must_use]
+    pub fn endpoint(&self) -> &NatmuxEndpoint {
+        &self.endpoint
+    }
+
+    /// Returns `true` if `endpoint_id` currently has a live pooled QUIC connection.
+    pub async fn is_connected(&self, endpoint_id: &EndpointId) -> bool {
+        let maybe_conn = {
+            let guard = self.conns.read().await;
+            guard.get(endpoint_id).cloned()
+        };
+        let Some(conn) = maybe_conn else {
+            return false;
+        };
+        if conn.is_alive() {
+            return true;
+        }
+        self.invalidate_if_same(endpoint_id, conn.stable_id()).await;
+        false
+    }
+
+    /// Resolves a peer name or stringified [`EndpointId`] from `peers.toml`.
+    pub async fn resolve_target(
+        &self,
+        target_host: &str,
+    ) -> Result<(Option<String>, SavedPeer), ClientError> {
+        let state = self.state.read().await;
+        if let Some((alias, peer)) = state.peers.get(target_host) {
+            return Ok((Some(alias.to_owned()), peer.clone()));
+        }
+        if let Ok(endpoint_id) = target_host.parse::<EndpointId>() {
+            return Ok((
+                None,
+                SavedPeer {
+                    endpoint_id,
+                    relay_url: None,
+                    direct_addrs: Vec::new(),
+                },
+            ));
+        }
+        Err(ClientError::PeerNotFound(target_host.to_owned()))
+    }
+
+    /// Returns a live pooled connection for `peer`, transparently dialing and handshaking if needed.
+    pub async fn get_or_connect(
+        &self,
+        peer: &SavedPeer,
+    ) -> Result<Arc<PooledHostConn>, ClientError> {
+        if let Some(existing) = self.get_live_cached(&peer.endpoint_id).await {
+            return Ok(existing);
+        }
+
+        let lock = self.connect_lock_for(peer.endpoint_id).await;
+        let _serial = lock.lock().await;
+
+        if let Some(existing) = self.get_live_cached(&peer.endpoint_id).await {
+            return Ok(existing);
+        }
+
+        let addr = peer.to_endpoint_addr()?;
+        let conn = self.endpoint.connect(addr, self.connect_timeout).await?;
+        let outcome = client_handshake(
+            &conn,
+            &self.client_name,
+            Vec::new(),
+            None,
+            self.connect_timeout,
+        )
+        .await?;
+
+        let pooled = self
+            .store_connection(conn, outcome.welcome, outcome.control_stream)
+            .await;
+        self.refresh_saved_addrs(peer.endpoint_id).await?;
+        Ok(pooled)
+    }
+
+    /// Pairs with a host using a `natmux1...` ticket, saves it in `peers.toml`,
+    /// and caches the resulting authenticated connection in the pool.
+    pub async fn pair(
+        &self,
+        ticket_str: &str,
+        alias_override: Option<String>,
+    ) -> Result<PairResponse, ClientError> {
+        let ticket = PairingTicket::decode(ticket_str)?;
+        let requested_alias = alias_override
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+
+        if let Some(ref alias) = requested_alias {
+            let state = self.state.read().await;
+            if let Some(existing) = state.peers.peers.get(alias)
+                && existing.endpoint_id != ticket.endpoint_id
+            {
+                return Err(ClientError::InvalidArgument(format!(
+                    "peer alias `{alias}` already exists for another host"
+                )));
+            }
+        }
+
+        let lock = self.connect_lock_for(ticket.endpoint_id).await;
+        let _serial = lock.lock().await;
+
+        let conn = self
+            .endpoint
+            .connect(ticket.to_endpoint_addr(), self.connect_timeout)
+            .await?;
+        let outcome = client_handshake(
+            &conn,
+            &self.client_name,
+            Vec::new(),
+            Some(ticket.pair_secret),
+            self.connect_timeout,
+        )
+        .await?;
+        let host_name = outcome.welcome.host_name.clone();
+
+        let alias = {
+            let mut state = self.state.write().await;
+            let resolved_alias = match requested_alias {
+                Some(explicit) => explicit,
+                None => unique_alias_for_peer(&state, &host_name, ticket.endpoint_id),
+            };
+            let saved = SavedPeer {
+                endpoint_id: ticket.endpoint_id,
+                relay_url: ticket.relay_url.as_ref().map(ToString::to_string),
+                direct_addrs: ticket.direct_addrs.clone(),
+            };
+            state.peers.upsert(resolved_alias.clone(), saved);
+            state.peers.save(&state.paths.peers())?;
+            resolved_alias
+        };
+
+        self.store_connection(conn, outcome.welcome, outcome.control_stream)
+            .await;
+        self.refresh_saved_addrs(ticket.endpoint_id).await?;
+
+        Ok(PairResponse {
+            name: alias,
+            endpoint_id: ticket.endpoint_id.to_string(),
+            host_name,
+        })
+    }
+
+    /// Opens a prioritized bidirectional stream on `peer`, sends the initial `Open` payload,
+    /// and awaits `OpenAccepted` / `OpenRejected`. Transparently reconnects once if a pooled
+    /// connection dropped before the host answered.
+    pub async fn open_bi_stream_with_retry(
+        &self,
+        peer: &SavedPeer,
+        stream_type: StreamType,
+        open_payload: &[u8],
+    ) -> Result<(Arc<PooledHostConn>, FramedBiStream, OpenAccepted), ClientError> {
+        for attempt in 0..2 {
+            let pooled = self.get_or_connect(peer).await?;
+            match open_and_await_accept(&pooled, stream_type, open_payload, self.connect_timeout)
+                .await
+            {
+                Ok((stream, accepted)) => return Ok((pooled, stream, accepted)),
+                Err(err) if attempt == 0 && err.is_connection_lost() => {
+                    debug!(
+                        endpoint_id = %peer.endpoint_id,
+                        error = %err,
+                        "pooled QUIC connection dropped before stream accept; reconnecting"
+                    );
+                    self.invalidate_if_same(&peer.endpoint_id, pooled.stable_id())
+                        .await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        unreachable!("loop returns on attempt 1")
+    }
+
+    /// Removes and closes any pooled connection to `endpoint_id`.
+    pub async fn disconnect(&self, endpoint_id: &EndpointId) {
+        let removed = {
+            let mut guard = self.conns.write().await;
+            guard.remove(endpoint_id)
+        };
+        if let Some(conn) = removed {
+            conn.connection().close(b"peer forgotten");
+        }
+    }
+
+    /// Closes all pooled QUIC connections and shuts down the underlying `NatmuxEndpoint`.
+    pub async fn close_all(&self) {
+        let drained: Vec<Arc<PooledHostConn>> = {
+            let mut guard = self.conns.write().await;
+            guard.drain().map(|(_, v)| v).collect()
+        };
+        for conn in drained {
+            conn.connection().close(b"daemon shutdown");
+        }
+        self.endpoint.close().await;
+    }
+
+    async fn get_live_cached(&self, endpoint_id: &EndpointId) -> Option<Arc<PooledHostConn>> {
+        let candidate = {
+            let guard = self.conns.read().await;
+            guard.get(endpoint_id).cloned()
+        }?;
+        if candidate.is_alive() {
+            return Some(candidate);
+        }
+        self.invalidate_if_same(endpoint_id, candidate.stable_id())
+            .await;
+        None
+    }
+
+    async fn store_connection(
+        &self,
+        conn: NatmuxConnection,
+        welcome: Welcome,
+        control_stream: FramedBiStream,
+    ) -> Arc<PooledHostConn> {
+        let endpoint_id = conn.remote_id();
+        let stable_id = conn.stable_id();
+        let pooled = Arc::new(PooledHostConn::new(conn.clone(), welcome, control_stream));
+
+        let previous = {
+            let mut guard = self.conns.write().await;
+            guard.insert(endpoint_id, Arc::clone(&pooled))
+        };
+        if let Some(prev) = previous
+            && prev.stable_id() != stable_id
+        {
+            prev.connection().close(b"replaced by newer connection");
+        }
+
+        let conns_map = Arc::clone(&self.conns);
+        tokio::spawn(async move {
+            let reason = conn.closed().await;
+            debug!(%endpoint_id, %stable_id, ?reason, "pooled host connection closed");
+            let mut guard = conns_map.write().await;
+            if guard
+                .get(&endpoint_id)
+                .is_some_and(|cur| cur.stable_id() == stable_id)
+            {
+                guard.remove(&endpoint_id);
+            }
+        });
+
+        pooled
+    }
+
+    async fn invalidate_if_same(&self, endpoint_id: &EndpointId, stable_id: usize) {
+        let mut guard = self.conns.write().await;
+        if guard
+            .get(endpoint_id)
+            .is_some_and(|cur| cur.stable_id() == stable_id)
+        {
+            guard.remove(endpoint_id);
+        }
+    }
+
+    async fn connect_lock_for(&self, endpoint_id: EndpointId) -> Arc<Mutex<()>> {
+        let mut locks = self.connect_locks.lock().await;
+        Arc::clone(
+            locks
+                .entry(endpoint_id)
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+
+    async fn refresh_saved_addrs(&self, endpoint_id: EndpointId) -> Result<(), ClientError> {
+        let Some(info) = self.endpoint.inner().remote_info(endpoint_id).await else {
+            return Ok(());
+        };
+        let addr = EndpointAddr::from_parts(info.id(), info.into_addrs().map(|a| a.into_addr()));
+
+        let mut state = self.state.write().await;
+        let matching_names: Vec<String> = state
+            .peers
+            .peers
+            .iter()
+            .filter(|(_, p)| p.endpoint_id == endpoint_id)
+            .map(|(name, _)| name.clone())
+            .collect();
+        if matching_names.is_empty() {
+            return Ok(());
+        }
+
+        let before = state.peers.clone();
+        for name in matching_names {
+            state.peers.update_from_addr(&name, &addr);
+        }
+        if state.peers != before {
+            state.peers.save(&state.paths.peers())?;
+        }
+        Ok(())
+    }
+}
+
+async fn open_and_await_accept(
+    pooled: &PooledHostConn,
+    stream_type: StreamType,
+    open_payload: &[u8],
+    timeout: Duration,
+) -> Result<(FramedBiStream, OpenAccepted), ClientError> {
+    let mut stream = pooled.connection().open_bi_stream(stream_type).await?;
+    stream.send_raw(TAG_OPEN, open_payload).await?;
+
+    let first_frame = tokio::time::timeout(timeout, stream.recv_raw())
+        .await
+        .map_err(|_| ClientError::Timeout(timeout))??
+        .ok_or(natmux_net::NetError::UnexpectedEof)?;
+
+    match first_frame.tag {
+        TAG_ACCEPTED => {
+            let accepted = OpenAccepted::decode(first_frame.payload).map_err(ProtoError::from)?;
+            Ok((stream, accepted))
+        }
+        TAG_REJECTED => {
+            let rejected = OpenRejected::decode(first_frame.payload).map_err(ProtoError::from)?;
+            let code = rejected.error_code().unwrap_or(ErrorCode::Internal);
+            Err(ClientError::RemoteRejected {
+                code,
+                message: rejected.message,
+            })
+        }
+        other => Err(ClientError::Proto(ProtoError::UnknownFrameTag {
+            stream: stream_type,
+            tag: other,
+        })),
+    }
+}
+
+fn unique_alias_for_peer(state: &ClientState, base: &str, endpoint_id: EndpointId) -> String {
+    let sanitized = if base.trim().is_empty() {
+        "host"
+    } else {
+        base.trim()
+    };
+    if let Some(existing) = state.peers.peers.get(sanitized) {
+        if existing.endpoint_id == endpoint_id {
+            return sanitized.to_owned();
+        }
+    } else {
+        return sanitized.to_owned();
+    }
+
+    let mut suffix = 2u32;
+    loop {
+        let candidate = format!("{sanitized}-{suffix}");
+        match state.peers.peers.get(&candidate) {
+            Some(existing) if existing.endpoint_id == endpoint_id => return candidate,
+            Some(_) => suffix += 1,
+            None => return candidate,
+        }
+    }
+}

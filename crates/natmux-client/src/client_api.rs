@@ -1,0 +1,435 @@
+//! Client-side local IPC connector (`DaemonClient`), stream handle, and daemon auto-spawn.
+
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use bytes::BytesMut;
+use natmux_net::ConfigPaths;
+use natmux_proto::wire::local_ipc::{
+    DaemonStatusResponse, ForgetRequest, ListPeersRequest, ListPeersResponse, LocalIpcFrame,
+    LocalRequest, LocalResponse, OpenStreamRequest, PairRequest, PairResponse, RenameRequest,
+    SetAddrRequest, ShutdownRequest, StatusRequest, StreamOpenedResponse, local_request,
+    local_response,
+};
+use natmux_proto::{ErrorCode, FrameDecoder, RawFrame, StreamType};
+use tokio::io::{AsyncWriteExt, ReadHalf, WriteHalf};
+
+use crate::error::ClientError;
+use crate::framing_io::{read_ipc_frame, read_raw_frame, write_ipc_frame, write_raw_frame};
+use crate::ipc_transport::{IpcEndpoint, IpcStream, connect_ipc, ipc_endpoint_for_paths};
+
+const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
+const INITIAL_BACKOFF: Duration = Duration::from_millis(10);
+const MAX_BACKOFF: Duration = Duration::from_millis(100);
+
+/// Thin client connector for communicating with a running `ClientDaemon` over local IPC.
+#[derive(Debug, Clone)]
+pub struct DaemonClient {
+    paths: ConfigPaths,
+    endpoint: IpcEndpoint,
+}
+
+impl DaemonClient {
+    /// Creates a [`DaemonClient`] targeting the local IPC endpoint derived from `paths`.
+    #[must_use]
+    pub fn new(paths: ConfigPaths) -> Self {
+        let endpoint = ipc_endpoint_for_paths(&paths);
+        Self { paths, endpoint }
+    }
+
+    /// Returns the resolved [`ConfigPaths`] for this client.
+    #[must_use]
+    pub fn paths(&self) -> &ConfigPaths {
+        &self.paths
+    }
+
+    /// Returns the local IPC endpoint path or pipe name.
+    #[must_use]
+    pub fn endpoint(&self) -> &IpcEndpoint {
+        &self.endpoint
+    }
+
+    /// Queries overall daemon status without dialing any remote host.
+    pub async fn daemon_status(&self) -> Result<DaemonStatusResponse, ClientError> {
+        let req = LocalRequest::new(local_request::Kind::Status(StatusRequest {
+            target_host: None,
+        }));
+        match self.rpc(req).await? {
+            local_response::Kind::Status(status) => Ok(status),
+            other => Err(unexpected_kind("Status", &other)),
+        }
+    }
+
+    /// Queries connection status for `host`, lazily connecting if needed.
+    pub async fn status(&self, host: &str) -> Result<DaemonStatusResponse, ClientError> {
+        let req = LocalRequest::new(local_request::Kind::Status(StatusRequest {
+            target_host: Some(host.to_owned()),
+        }));
+        match self.rpc(req).await? {
+            local_response::Kind::Status(status) => Ok(status),
+            other => Err(unexpected_kind("Status", &other)),
+        }
+    }
+
+    /// Lists saved peers and optional LAN-discovered peers.
+    pub async fn list_peers(&self, include_lan: bool) -> Result<ListPeersResponse, ClientError> {
+        let req = LocalRequest::new(local_request::Kind::ListPeers(ListPeersRequest {
+            include_lan,
+        }));
+        match self.rpc(req).await? {
+            local_response::Kind::Peers(peers) => Ok(peers),
+            other => Err(unexpected_kind("Peers", &other)),
+        }
+    }
+
+    /// Pairs with a remote host using a `natmux1...` ticket and optional local alias.
+    pub async fn pair(
+        &self,
+        ticket: &str,
+        name: Option<&str>,
+    ) -> Result<PairResponse, ClientError> {
+        let req = LocalRequest::new(local_request::Kind::Pair(PairRequest {
+            ticket: ticket.to_owned(),
+            name: name.map(ToOwned::to_owned),
+        }));
+        match self.rpc(req).await? {
+            local_response::Kind::Paired(paired) => Ok(paired),
+            other => Err(unexpected_kind("Paired", &other)),
+        }
+    }
+
+    /// Removes a saved host alias from `peers.toml`.
+    pub async fn forget(&self, name: &str) -> Result<(), ClientError> {
+        let req = LocalRequest::new(local_request::Kind::Forget(ForgetRequest {
+            name: name.to_owned(),
+        }));
+        expect_ok(self.rpc(req).await?)
+    }
+
+    /// Renames a saved host alias in `peers.toml`.
+    pub async fn rename(&self, old_name: &str, new_name: &str) -> Result<(), ClientError> {
+        let req = LocalRequest::new(local_request::Kind::Rename(RenameRequest {
+            old_name: old_name.to_owned(),
+            new_name: new_name.to_owned(),
+        }));
+        expect_ok(self.rpc(req).await?)
+    }
+
+    /// Updates stored relay and direct address hints for a saved host alias.
+    pub async fn set_addr(
+        &self,
+        name: &str,
+        relay_url: Option<&str>,
+        direct_addrs: Vec<String>,
+    ) -> Result<(), ClientError> {
+        let req = LocalRequest::new(local_request::Kind::SetAddr(SetAddrRequest {
+            name: name.to_owned(),
+            relay_url: relay_url.map(ToOwned::to_owned),
+            direct_addrs,
+        }));
+        expect_ok(self.rpc(req).await?)
+    }
+
+    /// Requests graceful shutdown of the running client daemon.
+    pub async fn shutdown(&self) -> Result<(), ClientError> {
+        let req = LocalRequest::new(local_request::Kind::Shutdown(ShutdownRequest {}));
+        expect_ok(self.rpc(req).await?)
+    }
+
+    /// Opens a proxied bidirectional stream of `stream_type` to `target_host` with `open_payload`.
+    pub async fn open_stream(
+        &self,
+        target_host: &str,
+        stream_type: StreamType,
+        open_payload: Vec<u8>,
+    ) -> Result<(StreamOpenedResponse, ClientIpcStream), ClientError> {
+        let mut stream = connect_ipc(&self.endpoint).await?;
+        let req = LocalRequest::new(local_request::Kind::OpenStream(OpenStreamRequest::new(
+            target_host,
+            stream_type,
+            open_payload,
+        )));
+        write_ipc_frame(&mut stream, &LocalIpcFrame::Request(req)).await?;
+
+        let mut rx_buf = BytesMut::with_capacity(4096);
+        let resp = read_ipc_response(&mut stream, &mut rx_buf).await?;
+        match extract_response_kind(resp)? {
+            local_response::Kind::StreamOpened(opened) => Ok((
+                opened,
+                ClientIpcStream {
+                    stream,
+                    stream_type,
+                    rx_buf,
+                },
+            )),
+            other => Err(unexpected_kind("StreamOpened", &other)),
+        }
+    }
+
+    async fn rpc(&self, req: LocalRequest) -> Result<local_response::Kind, ClientError> {
+        let mut stream = connect_ipc(&self.endpoint).await?;
+        write_ipc_frame(&mut stream, &LocalIpcFrame::Request(req)).await?;
+        let mut rx_buf = BytesMut::with_capacity(4096);
+        let resp = read_ipc_response(&mut stream, &mut rx_buf).await?;
+        extract_response_kind(resp)
+    }
+}
+
+/// Proxied bidirectional stream tunnel between a client caller and the daemon's QUIC stream.
+#[derive(Debug)]
+pub struct ClientIpcStream {
+    stream: IpcStream,
+    stream_type: StreamType,
+    rx_buf: BytesMut,
+}
+
+impl ClientIpcStream {
+    /// Returns the [`StreamType`] enforced on this proxied stream.
+    #[must_use]
+    pub const fn stream_type(&self) -> StreamType {
+        self.stream_type
+    }
+
+    /// Encodes and sends a raw `[tag: u8][len: u32 LE][payload]` frame to the remote host.
+    pub async fn send_raw(&mut self, tag: u8, payload: &[u8]) -> Result<(), ClientError> {
+        write_raw_frame(
+            &mut self.stream,
+            tag,
+            payload,
+            self.stream_type.max_frame_size(),
+        )
+        .await?;
+        self.stream
+            .flush()
+            .await
+            .map_err(|e| ClientError::io("flush client IPC stream", e))
+    }
+
+    /// Writes a pre-encoded wire frame directly to the proxied IPC stream.
+    pub async fn send_encoded(&mut self, frame_bytes: &[u8]) -> Result<(), ClientError> {
+        self.stream
+            .write_all(frame_bytes)
+            .await
+            .map_err(|e| ClientError::io("write client IPC stream", e))?;
+        self.stream
+            .flush()
+            .await
+            .map_err(|e| ClientError::io("flush client IPC stream", e))
+    }
+
+    /// Reads and decodes the next [`RawFrame`] from the remote host, returning `Ok(None)` on EOF.
+    pub async fn recv_raw(&mut self) -> Result<Option<RawFrame>, ClientError> {
+        let decoder = FrameDecoder::for_stream(self.stream_type);
+        read_raw_frame(&mut self.stream, &decoder, &mut self.rx_buf).await
+    }
+
+    /// Closes the write direction of the local IPC stream to signal EOF to the daemon.
+    pub async fn finish_write(&mut self) -> Result<(), ClientError> {
+        self.stream
+            .shutdown()
+            .await
+            .map_err(|e| ClientError::io("shutdown client IPC write", e))
+    }
+
+    /// Splits this stream into independent send and receive halves for concurrent terminal/exec I/O.
+    #[must_use]
+    pub fn into_split(self) -> (ClientIpcSend, ClientIpcRecv) {
+        let (read, write) = tokio::io::split(self.stream);
+        (
+            ClientIpcSend {
+                write,
+                max_frame_size: self.stream_type.max_frame_size(),
+            },
+            ClientIpcRecv {
+                read,
+                decoder: FrameDecoder::for_stream(self.stream_type),
+                rx_buf: self.rx_buf,
+            },
+        )
+    }
+}
+
+/// Outbound write half of a split [`ClientIpcStream`].
+#[derive(Debug)]
+pub struct ClientIpcSend {
+    write: WriteHalf<IpcStream>,
+    max_frame_size: usize,
+}
+
+impl ClientIpcSend {
+    /// Encodes and sends one frame to the remote host.
+    pub async fn send_raw(&mut self, tag: u8, payload: &[u8]) -> Result<(), ClientError> {
+        write_raw_frame(&mut self.write, tag, payload, self.max_frame_size).await?;
+        self.write
+            .flush()
+            .await
+            .map_err(|e| ClientError::io("flush client IPC write half", e))
+    }
+
+    /// Writes a pre-encoded wire frame directly to the remote host.
+    pub async fn send_encoded(&mut self, frame_bytes: &[u8]) -> Result<(), ClientError> {
+        self.write
+            .write_all(frame_bytes)
+            .await
+            .map_err(|e| ClientError::io("write client IPC write half", e))?;
+        self.write
+            .flush()
+            .await
+            .map_err(|e| ClientError::io("flush client IPC write half", e))
+    }
+
+    /// Signals EOF on the outbound direction.
+    pub async fn finish(&mut self) -> Result<(), ClientError> {
+        self.write
+            .shutdown()
+            .await
+            .map_err(|e| ClientError::io("shutdown client IPC write half", e))
+    }
+}
+
+/// Inbound read half of a split [`ClientIpcStream`].
+#[derive(Debug)]
+pub struct ClientIpcRecv {
+    read: ReadHalf<IpcStream>,
+    decoder: FrameDecoder,
+    rx_buf: BytesMut,
+}
+
+impl ClientIpcRecv {
+    /// Reads and decodes the next [`RawFrame`], returning `Ok(None)` on clean EOF.
+    pub async fn recv_raw(&mut self) -> Result<Option<RawFrame>, ClientError> {
+        read_raw_frame(&mut self.read, &self.decoder, &mut self.rx_buf).await
+    }
+}
+
+/// Ensures a background client daemon is running for `config_dir`, spawning
+/// `<exe_path> daemon --background` (detached without console window on Windows)
+/// if necessary and waiting with backoff until its local IPC endpoint is ready.
+pub async fn ensure_daemon_running(
+    config_dir: &Path,
+    exe_path: &Path,
+) -> Result<DaemonClient, ClientError> {
+    ensure_daemon_running_with_timeout(config_dir, exe_path, DEFAULT_STARTUP_TIMEOUT).await
+}
+
+/// Same as [`ensure_daemon_running`] with an explicit startup wait budget.
+pub async fn ensure_daemon_running_with_timeout(
+    config_dir: &Path,
+    exe_path: &Path,
+    startup_timeout: Duration,
+) -> Result<DaemonClient, ClientError> {
+    let client = DaemonClient::new(ConfigPaths::from_dir(config_dir));
+    if client.daemon_status().await.is_ok() {
+        return Ok(client);
+    }
+
+    let mut child = spawn_detached_daemon(config_dir, exe_path)?;
+    let deadline = Instant::now() + startup_timeout;
+    let mut backoff = INITIAL_BACKOFF;
+
+    loop {
+        if client.daemon_status().await.is_ok() {
+            return Ok(client);
+        }
+
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|e| ClientError::io("poll spawned daemon process", e))?
+        {
+            // Another concurrent caller may have won the pipe/socket race while our child exited.
+            if client.daemon_status().await.is_ok() {
+                return Ok(client);
+            }
+            return Err(ClientError::DaemonUnavailable(format!(
+                "background daemon exited prematurely with status {status}"
+            )));
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(ClientError::DaemonUnavailable(format!(
+                "timed out after {startup_timeout:?} waiting for {}",
+                client.endpoint()
+            )));
+        }
+
+        let sleep_for = backoff.min(deadline - now);
+        tokio::time::sleep(sleep_for).await;
+        backoff = (backoff * 2).min(MAX_BACKOFF);
+    }
+}
+
+fn spawn_detached_daemon(
+    config_dir: &Path,
+    exe_path: &Path,
+) -> Result<std::process::Child, ClientError> {
+    let mut cmd = Command::new(exe_path);
+    cmd.args(["daemon", "--background"])
+        .env(natmux_net::config::CONFIG_DIR_ENV, config_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, DETACHED_PROCESS};
+        cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+    }
+
+    cmd.spawn()
+        .map_err(|e| ClientError::io("spawn background client daemon", e))
+}
+
+async fn read_ipc_response(
+    stream: &mut IpcStream,
+    rx_buf: &mut BytesMut,
+) -> Result<LocalResponse, ClientError> {
+    let Some(frame) = read_ipc_frame(stream, rx_buf).await? else {
+        return Err(ClientError::UnexpectedIpcResponse(
+            "daemon closed local IPC connection before sending response".to_owned(),
+        ));
+    };
+    match frame {
+        LocalIpcFrame::Response(resp) => Ok(resp),
+        LocalIpcFrame::Request(_) => Err(ClientError::UnexpectedIpcResponse(
+            "expected LocalResponse frame, received LocalRequest".to_owned(),
+        )),
+    }
+}
+
+fn extract_response_kind(resp: LocalResponse) -> Result<local_response::Kind, ClientError> {
+    let kind = resp.kind()?.clone();
+    if let local_response::Kind::Error(err) = kind {
+        let code = err.error_code().unwrap_or(ErrorCode::Internal);
+        return Err(ClientError::RemoteRejected {
+            code,
+            message: err.message,
+        });
+    }
+    Ok(kind)
+}
+
+fn expect_ok(kind: local_response::Kind) -> Result<(), ClientError> {
+    match kind {
+        local_response::Kind::Ok(_) => Ok(()),
+        other => Err(unexpected_kind("Ok", &other)),
+    }
+}
+
+fn unexpected_kind(expected: &str, actual: &local_response::Kind) -> ClientError {
+    let actual_name = match actual {
+        local_response::Kind::Ok(_) => "Ok",
+        local_response::Kind::Error(_) => "Error",
+        local_response::Kind::StreamOpened(_) => "StreamOpened",
+        local_response::Kind::Status(_) => "Status",
+        local_response::Kind::Peers(_) => "Peers",
+        local_response::Kind::Paired(_) => "Paired",
+        local_response::Kind::HostTicket(_) => "HostTicket",
+        local_response::Kind::HostPeers(_) => "HostPeers",
+    };
+    ClientError::UnexpectedIpcResponse(format!(
+        "expected `{expected}` response, got `{actual_name}`"
+    ))
+}
