@@ -231,24 +231,29 @@ impl IpcListener {
         &self.endpoint
     }
 
-    /// Accepts the next incoming local IPC stream.
+    /// Accepts the next incoming local IPC stream (cancel-safe).
     pub(crate) async fn accept(&mut self) -> Result<IpcStream, ClientError> {
         #[cfg(windows)]
         {
             let IpcEndpoint::NamedPipe(ref pipe_name) = self.endpoint;
-            let server = self.current_pipe.take().ok_or_else(|| {
-                ClientError::DaemonUnavailable("named pipe listener exhausted".to_owned())
-            })?;
-            if let Err(err) = server.connect().await {
-                // Re-arm listener instance before propagating transient connect failures.
-                if self.current_pipe.is_none() {
-                    self.current_pipe = create_secure_pipe_instance(pipe_name, false).ok();
-                }
+            let connect_res = {
+                let server = self.current_pipe.as_ref().ok_or_else(|| {
+                    ClientError::DaemonUnavailable("named pipe listener exhausted".to_owned())
+                })?;
+                server.connect().await
+            };
+            if let Err(err) = connect_res {
+                // Replace the failed instance before returning so the listener stays usable.
+                self.current_pipe = create_secure_pipe_instance(pipe_name, false).ok();
                 return Err(ClientError::io("accept named pipe client", err));
             }
+            let connected = self
+                .current_pipe
+                .take()
+                .ok_or_else(|| ClientError::DaemonUnavailable("named pipe missing".to_owned()))?;
             // Create the next listening instance immediately so concurrent clients do not race.
             self.current_pipe = Some(create_secure_pipe_instance(pipe_name, false)?);
-            Ok(IpcStream::PipeServer(server))
+            Ok(IpcStream::PipeServer(connected))
         }
 
         #[cfg(unix)]

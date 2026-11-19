@@ -227,9 +227,8 @@ async fn proxy_bidirectional_stream(
     tokio::pin!(ipc_to_quic);
     tokio::pin!(quic_to_ipc);
     let mut ipc_done = false;
-    let mut quic_done = false;
 
-    while !(ipc_done && quic_done) {
+    loop {
         tokio::select! {
             res = &mut ipc_to_quic, if !ipc_done => {
                 ipc_done = true;
@@ -238,12 +237,13 @@ async fn proxy_bidirectional_stream(
                     break;
                 }
             }
-            res = &mut quic_to_ipc, if !quic_done => {
-                quic_done = true;
+            res = &mut quic_to_ipc => {
                 if let Err(err) = res {
                     debug!(%stream_type, error = %err, "quic-to-ipc proxy ended with error");
-                    break;
                 }
+                // Drop the IPC handle once the host closes its send half so Windows Named Pipe
+                // clients (which lack half-close) observe clean EOF after reading buffered frames.
+                break;
             }
             changed = shutdown_rx.changed() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
