@@ -162,7 +162,9 @@ pub async fn run(ctx: &Context, args: ShellArgs) -> Result<i32, CliError> {
     }
 
     let mut stdout = tokio::io::stdout();
-    let res = run_pty_bridge(ipc_stream, input_rx, &mut stdout, !is_tty).await;
+    // Always answer ConPTY's initial ESC[6n DSR query because crossterm's Win32 event reader
+    // does not forward local console DSR responses back into input events.
+    let res = run_pty_bridge(ipc_stream, input_rx, &mut stdout, true).await;
     stop_flag.store(true, Ordering::Release);
     res
 }
@@ -195,20 +197,26 @@ where
                 };
                 match PtyFrame::from_raw(raw)? {
                     PtyFrame::Data(data) => {
-                        output
-                            .write_all(&data)
-                            .await
-                            .map_err(|e| CliError::io("write terminal output", e))?;
-                        output
-                            .flush()
-                            .await
-                            .map_err(|e| CliError::io("flush terminal output", e))?;
-
-                        if auto_reply_dsr && !dsr_replied && contains_dsr_query(&data) {
-                            let reply = PtyFrame::Data(Bytes::from_static(b"\x1b[1;1R"))
-                                .encode_to_bytes()?;
+                        let to_write = if auto_reply_dsr && !dsr_replied && contains_dsr_query(&data)
+                        {
+                            let reply =
+                                PtyFrame::Data(Bytes::from(cursor_position_report())).encode_to_bytes()?;
                             ipc_tx.send_encoded(&reply).await?;
                             dsr_replied = true;
+                            strip_dsr_query(&data)
+                        } else {
+                            data.to_vec()
+                        };
+
+                        if !to_write.is_empty() {
+                            output
+                                .write_all(&to_write)
+                                .await
+                                .map_err(|e| CliError::io("write terminal output", e))?;
+                            output
+                                .flush()
+                                .await
+                                .map_err(|e| CliError::io("flush terminal output", e))?;
                         }
                     }
                     PtyFrame::Exit(exit) => {
@@ -266,6 +274,29 @@ where
 
 fn contains_dsr_query(bytes: &[u8]) -> bool {
     bytes.windows(4).any(|w| w == b"\x1b[6n")
+}
+
+fn strip_dsr_query(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"\x1b[6n") {
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn cursor_position_report() -> Vec<u8> {
+    if std::io::stdout().is_terminal()
+        && let Ok((col, row)) = crossterm::cursor::position()
+    {
+        return format!("\x1b[{};{}R", row.saturating_add(1), col.saturating_add(1)).into_bytes();
+    }
+    b"\x1b[1;1R".to_vec()
 }
 
 fn initial_terminal_size(is_tty: bool) -> (u16, u16) {
@@ -503,15 +534,13 @@ impl Drop for RawTerminalGuard {
 mod win_vt {
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::System::Console::{
-        ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleCP,
-        GetConsoleMode, GetConsoleOutputCP, GetStdHandle, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
-        SetConsoleCP, SetConsoleMode, SetConsoleOutputCP,
+        ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleCP, GetConsoleMode, GetConsoleOutputCP,
+        GetStdHandle, STD_OUTPUT_HANDLE, SetConsoleCP, SetConsoleMode, SetConsoleOutputCP,
     };
 
     const CP_UTF8: u32 = 65001;
 
     pub struct ConsoleModeState {
-        in_mode: Option<u32>,
         out_mode: Option<u32>,
         in_cp: u32,
         out_cp: u32,
@@ -523,18 +552,6 @@ mod win_vt {
             let out_cp = GetConsoleOutputCP();
             let _ = SetConsoleCP(CP_UTF8);
             let _ = SetConsoleOutputCP(CP_UTF8);
-
-            let in_handle = GetStdHandle(STD_INPUT_HANDLE);
-            let mut in_mode = 0u32;
-            let saved_in = if !in_handle.is_null()
-                && in_handle != INVALID_HANDLE_VALUE
-                && GetConsoleMode(in_handle, &mut in_mode) != 0
-            {
-                let _ = SetConsoleMode(in_handle, in_mode | ENABLE_VIRTUAL_TERMINAL_INPUT);
-                Some(in_mode)
-            } else {
-                None
-            };
 
             let out_handle = GetStdHandle(STD_OUTPUT_HANDLE);
             let mut out_mode = 0u32;
@@ -549,7 +566,6 @@ mod win_vt {
             };
 
             Some(ConsoleModeState {
-                in_mode: saved_in,
                 out_mode: saved_out,
                 in_cp,
                 out_cp,
@@ -560,12 +576,6 @@ mod win_vt {
     impl ConsoleModeState {
         pub fn restore(self) {
             unsafe {
-                if let Some(mode) = self.in_mode {
-                    let h = GetStdHandle(STD_INPUT_HANDLE);
-                    if !h.is_null() && h != INVALID_HANDLE_VALUE {
-                        let _ = SetConsoleMode(h, mode);
-                    }
-                }
                 if let Some(mode) = self.out_mode {
                     let h = GetStdHandle(STD_OUTPUT_HANDLE);
                     if !h.is_null() && h != INVALID_HANDLE_VALUE {
@@ -639,5 +649,14 @@ mod tests {
 
         let cyr = KeyEvent::new(KeyCode::Char('Ї'), KeyModifiers::NONE);
         assert_eq!(encode_key_event(cyr), Some("Ї".as_bytes().to_vec()));
+    }
+
+    #[test]
+    fn strip_dsr_query_removes_esc_6n_and_preserves_surrounding_bytes() {
+        let raw = b"\x1b[?9001h\x1b[6n\x1b[2JHello \x1b[6n\xd0\x9f\xd1\x80\xd0\xb8\xd0\xb2\xd1\x96\xd1\x82";
+        assert_eq!(
+            strip_dsr_query(raw),
+            b"\x1b[?9001h\x1b[2JHello \xd0\x9f\xd1\x80\xd0\xb8\xd0\xb2\xd1\x96\xd1\x82"
+        );
     }
 }
