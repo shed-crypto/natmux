@@ -263,6 +263,7 @@ async fn host_loopback_pair_pty_cyrillic_resize_and_exec() {
             rows: 24,
             cwd: None,
             env: BTreeMap::new(),
+            ..Default::default()
         })
         .encode_to_bytes()
         .unwrap();
@@ -676,6 +677,7 @@ async fn host_enforces_capabilities_limits_unknown_streams_and_live_revocation()
         rows: 24,
         cwd: None,
         env: BTreeMap::new(),
+        ..Default::default()
     })
     .encode_to_bytes()
     .unwrap();
@@ -719,6 +721,7 @@ async fn host_enforces_capabilities_limits_unknown_streams_and_live_revocation()
             rows: 24,
             cwd: None,
             env: BTreeMap::new(),
+            ..Default::default()
         })
         .encode_to_bytes()
         .unwrap(),
@@ -738,6 +741,7 @@ async fn host_enforces_capabilities_limits_unknown_streams_and_live_revocation()
             rows: 24,
             cwd: None,
             env: BTreeMap::new(),
+            ..Default::default()
         })
         .encode_to_bytes()
         .unwrap(),

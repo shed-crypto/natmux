@@ -126,6 +126,7 @@ async fn authorized_peer_connects_opens_stream_and_reports_stats() {
         rows: 40,
         cwd: None,
         env: Default::default(),
+        ..Default::default()
     })
     .encode_to_bytes()
     .unwrap();

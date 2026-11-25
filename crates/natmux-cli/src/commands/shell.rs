@@ -144,6 +144,7 @@ pub async fn run(ctx: &Context, args: ShellArgs) -> Result<i32, CliError> {
         rows: u32::from(rows),
         cwd: None,
         env: BTreeMap::new(),
+        ..Default::default()
     };
 
     let client = ctx.daemon().await?;

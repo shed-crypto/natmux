@@ -292,6 +292,7 @@ async fn active_stream_prevents_idle_shutdown_until_closed() {
         rows: 24,
         cwd: None,
         env: BTreeMap::new(),
+        ..Default::default()
     }
     .encode_to_vec();
     let (_, ipc_stream) = client
@@ -573,6 +574,7 @@ async fn end_to_end_pair_multiplexed_streams_and_lazy_reconnect() {
         rows: 40,
         cwd: None,
         env: BTreeMap::new(),
+        ..Default::default()
     }
     .encode_to_vec();
     let pty_open_b = PtyOpen {
@@ -581,6 +583,7 @@ async fn end_to_end_pair_multiplexed_streams_and_lazy_reconnect() {
         rows: 24,
         cwd: None,
         env: BTreeMap::new(),
+        ..Default::default()
     }
     .encode_to_vec();
     let exec_open = ExecOpen {

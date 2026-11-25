@@ -25,7 +25,9 @@ pub use local_ipc::{
     PairResponse, PeerConnectionStatus, RenameRequest, SavedPeerInfo, SetAddrRequest,
     ShutdownRequest, StatusRequest, StreamOpenedResponse, local_request, local_response,
 };
-pub use pty::{PtyExit, PtyFrame, PtyOpen, PtyResize};
+pub use pty::{
+    PtyExit, PtyFrame, PtyOpen, PtyResize, PtySessionInfo, PtySessionsList, PtySnapshot,
+};
 
 /// Encodes a Protobuf message directly into `dst` prefixed with `[tag: u8][len: u32 LE]`.
 ///

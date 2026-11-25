@@ -405,6 +405,7 @@ fn control_pty_and_exec_frame_roundtrips() {
             rows: 40,
             cwd: Some("D:\\Projects".to_owned()),
             env: env.clone(),
+            ..Default::default()
         }),
         PtyFrame::Accepted(OpenAccepted {
             stream_id: 1,
