@@ -399,6 +399,7 @@ async fn revoked_peer_disconnects_immediately() {
                 client_name: "x".to_owned(),
                 features: vec![],
                 pair_secret: None,
+                ..Default::default()
             }))
             .await
             .is_err()

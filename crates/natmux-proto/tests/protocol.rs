@@ -143,6 +143,7 @@ fn frame_partial_and_split_buffer_decoding() {
         client_name: "laptop".to_owned(),
         features: vec!["vt".to_owned()],
         pair_secret: Some(vec![7u8; PAIR_SECRET_LEN]),
+        ..Default::default()
     });
     let f2 = PtyFrame::Data(Bytes::from_static(
         b"echo \xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD1\x96\xD1\x82\n",
@@ -205,6 +206,7 @@ fn unknown_protobuf_fields_and_future_variants_are_tolerated() {
         client_name: "workstation".to_owned(),
         features: vec!["f1".to_owned()],
         pair_secret: None,
+        ..Default::default()
     };
     let mut payload = prost::Message::encode_to_vec(&hello);
     // Append unknown Protobuf field 100 (wire type 0 = varint, tag = (100 << 3) | 0 = 800 = 0xA0 0x06)
@@ -226,6 +228,7 @@ fn unknown_protobuf_fields_and_future_variants_are_tolerated() {
         features: vec![],
         oem_codepage: 866,
         proto_minor: PROTO_MINOR,
+        ..Default::default()
     };
     assert_eq!(
         welcome.known_capabilities(),
@@ -345,6 +348,7 @@ fn control_pty_and_exec_frame_roundtrips() {
             client_name: "dev-box".to_owned(),
             features: vec!["pty".to_owned(), "exec".to_owned()],
             pair_secret: Some(vec![0xAA; PAIR_SECRET_LEN]),
+            ..Default::default()
         }),
         ControlFrame::Welcome(Welcome {
             host_name: "win-host".to_owned(),
@@ -368,6 +372,7 @@ fn control_pty_and_exec_frame_roundtrips() {
             features: vec![],
             oem_codepage: 866,
             proto_minor: PROTO_MINOR,
+            ..Default::default()
         }),
         ControlFrame::ConnError(ConnError::new(ErrorCode::Unauthorized, "peer not in ACL")),
         ControlFrame::OpenAccepted(OpenAccepted {
@@ -536,6 +541,7 @@ fn local_ipc_requests_and_responses_roundtrip() {
                 features: vec![],
                 oem_codepage: 65001,
                 proto_minor: PROTO_MINOR,
+                ..Default::default()
             }),
         })),
         LocalResponse::new(local_response::Kind::Status(DaemonStatusResponse {

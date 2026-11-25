@@ -13,7 +13,8 @@ use crate::error::ProtoError;
 use crate::framing::validate_payload_len;
 
 pub use control::{
-    ConnError, ControlFrame, Hello, OpenAccepted, OpenRejected, ShellProfile, Welcome,
+    AccountPeerRecord, AccountProof, ConnError, ControlFrame, Hello, OpenAccepted, OpenRejected,
+    ShellProfile, Welcome,
 };
 pub use exec::{ExecExit, ExecFrame, ExecOpen, ExecShell};
 pub use local_ipc::{
