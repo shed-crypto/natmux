@@ -23,7 +23,8 @@ use natmux_proto::{
 #[test]
 fn constants_match_protocol_spec() {
     assert_eq!(ALPN, b"natmux/1");
-    assert_eq!(PROTO_MINOR, 1);
+    assert_eq!(PROTO_MINOR, 2);
+    assert_eq!(ACCOUNT_TOKEN_PREFIX, "natmux-acc1");
     assert_eq!(DEFAULT_LISTEN_PORT, 47800);
     assert_eq!(KEEPALIVE_SECS, 5);
     assert_eq!(QUIC_IDLE_TIMEOUT_SECS, 30);
@@ -32,6 +33,8 @@ fn constants_match_protocol_spec() {
     assert_eq!(HELLO_TIMEOUT_SECS, 5);
     assert_eq!(MAX_UNAUTH_CONNS, 8);
     assert_eq!(MAX_PAIR_ATTEMPTS, 3);
+    assert_eq!(MAX_PASSWORD_ATTEMPTS, 5);
+    assert_eq!(PASSWORD_LOCKOUT_SECS, 900);
     assert_eq!(PAIR_TTL_SECS, 600);
     assert_eq!(DEFAULT_EXEC_TIMEOUT_MS, 120_000);
     assert_eq!(DEFAULT_MAX_EXEC_OUTPUT_BYTES, 1_048_576);
@@ -47,6 +50,12 @@ fn constants_match_protocol_spec() {
     assert_eq!(MAX_PTY_FRAME, 64 * 1024);
     assert_eq!(MAX_FS_CHUNK, 256 * 1024);
     assert_eq!(MAX_VIDEO_FRAME, 16 * 1024 * 1024);
+    assert_eq!(MCP_MAX_READ_BYTES, 256 * 1024);
+    assert_eq!(MCP_MAX_WRITE_BYTES, 1024 * 1024);
+    assert_eq!(MCP_MAX_LIST_ENTRIES, 1000);
+    assert_eq!(AUDIT_MAX_FILE_BYTES, 10 * 1024 * 1024);
+    assert_eq!(MAX_PARALLEL_FS_TRANSFERS, 4);
+    assert_eq!(FS_PART_SUFFIX, ".natmux-part");
 }
 
 #[test]
