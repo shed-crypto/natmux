@@ -119,9 +119,22 @@ async fn execute_management_rpc(
         | local_request::Kind::HostPeersList(_)
         | local_request::Kind::HostRevoke(_)
         | local_request::Kind::HostSetRole(_)
-        | local_request::Kind::HostStop(_) => Ok(LocalResponse::error(
+        | local_request::Kind::HostStop(_)
+        | local_request::Kind::HostSetPassword(_)
+        | local_request::Kind::HostClearPassword(_)
+        | local_request::Kind::HostAttachPty(_)
+        | local_request::Kind::HostListSessions(_) => Ok(LocalResponse::error(
             ErrorCode::Unsupported,
             "host control command is not supported by client daemon",
+        )),
+        local_request::Kind::AccountInit(_)
+        | local_request::Kind::AccountLogin(_)
+        | local_request::Kind::AccountStatus(_)
+        | local_request::Kind::AccountLogout(_)
+        | local_request::Kind::PairByPassword(_)
+        | local_request::Kind::RemoteSessionsList(_) => Ok(LocalResponse::error(
+            ErrorCode::Unsupported,
+            "v0.2 client daemon rpc is not yet implemented",
         )),
         local_request::Kind::OpenStream(_) | local_request::Kind::Shutdown(_) => {
             unreachable!("handled before execute_management_rpc")

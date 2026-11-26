@@ -428,6 +428,8 @@ fn unexpected_kind(expected: &str, actual: &local_response::Kind) -> ClientError
         local_response::Kind::Paired(_) => "Paired",
         local_response::Kind::HostTicket(_) => "HostTicket",
         local_response::Kind::HostPeers(_) => "HostPeers",
+        local_response::Kind::AccountStatus(_) => "AccountStatus",
+        local_response::Kind::Sessions(_) => "Sessions",
     };
     ClientError::UnexpectedIpcResponse(format!(
         "expected `{expected}` response, got `{actual_name}`"

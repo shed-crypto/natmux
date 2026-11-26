@@ -24,12 +24,15 @@ pub use fs::{
     FsStatRequest, FsStatResponse, fs_open,
 };
 pub use local_ipc::{
-    DaemonStatusResponse, DiscoveredPeerInfo, ForgetRequest, HostPairRequest, HostPairResponse,
-    HostPeerInfo, HostPeersListRequest, HostPeersListResponse, HostRevokeRequest,
-    HostSetRoleRequest, HostStopRequest, ListPeersRequest, ListPeersResponse, LocalError,
-    LocalIpcFrame, LocalOk, LocalRequest, LocalResponse, OpenStreamRequest, PairRequest,
-    PairResponse, PeerConnectionStatus, RenameRequest, SavedPeerInfo, SetAddrRequest,
-    ShutdownRequest, StatusRequest, StreamOpenedResponse, local_request, local_response,
+    AccountInitRequest, AccountLoginRequest, AccountLogoutRequest, AccountStatusRequest,
+    AccountStatusResponse, DaemonStatusResponse, DiscoveredPeerInfo, ForgetRequest,
+    HostAttachPtyRequest, HostClearPasswordRequest, HostListSessionsRequest, HostPairRequest,
+    HostPairResponse, HostPeerInfo, HostPeersListRequest, HostPeersListResponse, HostRevokeRequest,
+    HostSetPasswordRequest, HostSetRoleRequest, HostStopRequest, ListPeersRequest,
+    ListPeersResponse, LocalError, LocalIpcFrame, LocalOk, LocalRequest, LocalResponse,
+    OpenStreamRequest, PairByPasswordRequest, PairRequest, PairResponse, PeerConnectionStatus,
+    RemoteSessionsListRequest, RenameRequest, SavedPeerInfo, SetAddrRequest, ShutdownRequest,
+    StatusRequest, StreamOpenedResponse, local_request, local_response,
 };
 pub use pty::{
     PtyExit, PtyFrame, PtyOpen, PtyResize, PtySessionInfo, PtySessionsList, PtySnapshot,
