@@ -3,18 +3,29 @@ use std::collections::BTreeMap;
 use bytes::{BufMut, Bytes, BytesMut};
 use natmux_proto::constants::*;
 use natmux_proto::wire::control::{
-    ConnError, ControlFrame, Hello, OpenAccepted, OpenRejected, ShellProfile, Welcome,
+    AccountPeerRecord, AccountProof, ConnError, ControlFrame, Hello, OpenAccepted, OpenRejected,
+    ShellProfile, Welcome,
 };
 use natmux_proto::wire::exec::{ExecExit, ExecFrame, ExecOpen, ExecShell};
+use natmux_proto::wire::fs::{
+    FsDone, FsEntry, FsFrame, FsGetRequest, FsHashRequest, FsHashResponse, FsListRequest,
+    FsListResponse, FsMkdirRequest, FsOpen, FsPutRequest, FsRemoveRequest, FsRenameRequest,
+    FsStatRequest, FsStatResponse, fs_open,
+};
 use natmux_proto::wire::local_ipc::{
-    DaemonStatusResponse, DiscoveredPeerInfo, ForgetRequest, HostPairRequest, HostPairResponse,
-    HostPeerInfo, HostPeersListRequest, HostPeersListResponse, HostRevokeRequest,
-    HostSetRoleRequest, HostStopRequest, ListPeersRequest, ListPeersResponse, LocalIpcFrame,
-    LocalRequest, LocalResponse, OpenStreamRequest, PairRequest, PairResponse,
-    PeerConnectionStatus, RenameRequest, SavedPeerInfo, SetAddrRequest, ShutdownRequest,
+    AccountInitRequest, AccountLoginRequest, AccountLogoutRequest, AccountStatusRequest,
+    AccountStatusResponse, DaemonStatusResponse, DiscoveredPeerInfo, ForgetRequest,
+    HostAttachPtyRequest, HostClearPasswordRequest, HostListSessionsRequest, HostPairRequest,
+    HostPairResponse, HostPeerInfo, HostPeersListRequest, HostPeersListResponse, HostRevokeRequest,
+    HostSetPasswordRequest, HostSetRoleRequest, HostStopRequest, ListPeersRequest,
+    ListPeersResponse, LocalIpcFrame, LocalRequest, LocalResponse, OpenStreamRequest,
+    PairByPasswordRequest, PairRequest, PairResponse, PeerConnectionStatus,
+    RemoteSessionsListRequest, RenameRequest, SavedPeerInfo, SetAddrRequest, ShutdownRequest,
     StatusRequest, StreamOpenedResponse, local_request, local_response,
 };
-use natmux_proto::wire::pty::{PtyExit, PtyFrame, PtyOpen, PtyResize};
+use natmux_proto::wire::pty::{
+    PtyExit, PtyFrame, PtyOpen, PtyResize, PtySessionInfo, PtySessionsList, PtySnapshot,
+};
 use natmux_proto::{
     Capability, ErrorCode, FrameDecoder, ProtoError, Role, StreamType, decode_frame,
     decode_frame_slice, encode_frame, encode_frame_bytes,
@@ -611,4 +622,359 @@ fn local_ipc_requests_and_responses_roundtrip() {
         assert_eq!(&got, expected);
     }
     assert!(LocalIpcFrame::decode(&mut buf).unwrap().is_none());
+}
+
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+struct V01Hello {
+    #[prost(uint32, tag = "1")]
+    proto_minor: u32,
+    #[prost(string, tag = "2")]
+    client_name: String,
+    #[prost(string, repeated, tag = "3")]
+    features: Vec<String>,
+    #[prost(bytes = "vec", optional, tag = "4")]
+    pair_secret: Option<Vec<u8>>,
+}
+
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+struct V01Welcome {
+    #[prost(string, tag = "1")]
+    host_name: String,
+    #[prost(string, repeated, tag = "2")]
+    caps: Vec<String>,
+    #[prost(message, repeated, tag = "3")]
+    shells: Vec<ShellProfile>,
+    #[prost(string, repeated, tag = "4")]
+    features: Vec<String>,
+    #[prost(uint32, tag = "5")]
+    oem_codepage: u32,
+    #[prost(uint32, tag = "6")]
+    proto_minor: u32,
+}
+
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+struct V01PtyOpen {
+    #[prost(string, tag = "1")]
+    shell: String,
+    #[prost(uint32, tag = "2")]
+    cols: u32,
+    #[prost(uint32, tag = "3")]
+    rows: u32,
+    #[prost(string, optional, tag = "4")]
+    cwd: Option<String>,
+    #[prost(btree_map = "string, string", tag = "5")]
+    env: BTreeMap<String, String>,
+}
+
+#[test]
+fn v01_and_v02_control_and_pty_backward_compatibility() {
+    use prost::Message as _;
+
+    let v01_hello = V01Hello {
+        proto_minor: 1,
+        client_name: "legacy-client".to_owned(),
+        features: vec!["pty".to_owned(), "exec".to_owned()],
+        pair_secret: Some(vec![0x11; 16]),
+    };
+    let hello_v01_bytes = v01_hello.encode_to_vec();
+    let decoded_v02_hello = Hello::decode(hello_v01_bytes.as_slice()).unwrap();
+    assert_eq!(decoded_v02_hello.proto_minor, 1);
+    assert_eq!(decoded_v02_hello.client_name, "legacy-client");
+    assert!(decoded_v02_hello.password.is_none());
+    assert!(decoded_v02_hello.account_proof.is_none());
+    assert!(decoded_v02_hello.account_peers.is_empty());
+
+    let peer_record = AccountPeerRecord {
+        name: "workstation".to_owned(),
+        endpoint_id: "peer-endpoint".to_owned(),
+        relay_url: Some("https://relay.example.com".to_owned()),
+        direct_addrs: vec!["10.0.0.5:47800".to_owned()],
+        updated_at_unix_secs: 1_750_000_000,
+        signature: vec![0x22; 64],
+    };
+    let v02_hello = Hello {
+        proto_minor: PROTO_MINOR,
+        client_name: "modern-client".to_owned(),
+        features: vec!["pty".to_owned(), "fs".to_owned()],
+        pair_secret: None,
+        password: Some("s3cret-pass".to_owned()),
+        account_proof: Some(AccountProof {
+            account_pubkey: vec![0x33; 32],
+            signature: vec![0x44; 64],
+        }),
+        account_peers: vec![peer_record.clone()],
+    };
+    let v02_hello_bytes = ControlFrame::Hello(v02_hello.clone())
+        .encode_to_bytes()
+        .unwrap();
+    let mut hello_buf = BytesMut::from(v02_hello_bytes.as_ref());
+    assert_eq!(
+        ControlFrame::decode(&mut hello_buf).unwrap().unwrap(),
+        ControlFrame::Hello(v02_hello.clone())
+    );
+    let legacy_decoded_hello = V01Hello::decode(&v02_hello_bytes[FRAME_HEADER_LEN..]).unwrap();
+    assert_eq!(legacy_decoded_hello.proto_minor, PROTO_MINOR);
+    assert_eq!(legacy_decoded_hello.client_name, "modern-client");
+
+    let v01_welcome = V01Welcome {
+        host_name: "legacy-host".to_owned(),
+        caps: vec!["pty".to_owned()],
+        shells: vec![],
+        features: vec![],
+        oem_codepage: 65001,
+        proto_minor: 1,
+    };
+    let decoded_v02_welcome = Welcome::decode(v01_welcome.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(decoded_v02_welcome.proto_minor, 1);
+    assert!(decoded_v02_welcome.account_peers.is_empty());
+
+    let v02_welcome = Welcome {
+        host_name: "modern-host".to_owned(),
+        caps: vec!["pty".to_owned(), "fs.read".to_owned()],
+        shells: vec![],
+        features: vec!["pty-reattach".to_owned()],
+        oem_codepage: 65001,
+        proto_minor: PROTO_MINOR,
+        account_peers: vec![peer_record],
+    };
+    let v02_welcome_bytes = ControlFrame::Welcome(v02_welcome.clone())
+        .encode_to_bytes()
+        .unwrap();
+    let legacy_decoded_welcome =
+        V01Welcome::decode(&v02_welcome_bytes[FRAME_HEADER_LEN..]).unwrap();
+    assert_eq!(legacy_decoded_welcome.host_name, "modern-host");
+    assert_eq!(legacy_decoded_welcome.proto_minor, PROTO_MINOR);
+
+    let v01_pty_open = V01PtyOpen {
+        shell: "pwsh".to_owned(),
+        cols: 100,
+        rows: 30,
+        cwd: Some("D:/Work".to_owned()),
+        env: BTreeMap::new(),
+    };
+    let decoded_v02_pty = PtyOpen::decode(v01_pty_open.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(decoded_v02_pty.shell, "pwsh");
+    assert!(decoded_v02_pty.attach_session_id.is_none());
+    assert!(!decoded_v02_pty.read_only);
+
+    let v02_pty_open = PtyOpen {
+        shell: String::new(),
+        cols: 120,
+        rows: 40,
+        cwd: None,
+        env: BTreeMap::new(),
+        attach_session_id: Some("sess-01".to_owned()),
+        read_only: true,
+    };
+    let legacy_decoded_pty = V01PtyOpen::decode(v02_pty_open.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(legacy_decoded_pty.cols, 120);
+    assert_eq!(legacy_decoded_pty.rows, 40);
+}
+
+#[test]
+fn pty_v02_fs_and_local_ipc_v02_roundtrips() {
+    let pty_frames = vec![
+        PtyFrame::Open(PtyOpen {
+            shell: "pwsh".to_owned(),
+            cols: 120,
+            rows: 40,
+            cwd: None,
+            env: BTreeMap::new(),
+            attach_session_id: Some("sess-42".to_owned()),
+            read_only: true,
+        }),
+        PtyFrame::Detach,
+        PtyFrame::Snapshot(PtySnapshot {
+            cols: 120,
+            rows: 40,
+            screen_ansi: b"\x1b[2Jprompt> ".to_vec(),
+        }),
+        PtyFrame::ListSessions,
+        PtyFrame::SessionsList(PtySessionsList {
+            sessions: vec![PtySessionInfo {
+                session_id: "sess-42".to_owned(),
+                profile: "pwsh".to_owned(),
+                cols: 120,
+                rows: 40,
+                attached_clients: 2,
+                detached_since_unix_ms: Some(1_750_000_001_000),
+            }],
+        }),
+    ];
+    let mut pty_buf = BytesMut::new();
+    for frame in &pty_frames {
+        frame.encode(&mut pty_buf).unwrap();
+    }
+    for expected in &pty_frames {
+        assert_eq!(&PtyFrame::decode(&mut pty_buf).unwrap().unwrap(), expected);
+    }
+    assert!(PtyFrame::decode(&mut pty_buf).unwrap().is_none());
+
+    let sample_entry = FsEntry {
+        name: "main.rs".to_owned(),
+        is_dir: false,
+        is_symlink: false,
+        size: 1280,
+        mtime_unix_secs: Some(1_750_000_000),
+        unix_mode: Some(0o644),
+    };
+    let fs_frames = vec![
+        FsFrame::Open(FsOpen::new(fs_open::Op::Stat(FsStatRequest {
+            path: "~/docs/readme.md".to_owned(),
+        }))),
+        FsFrame::Open(FsOpen::new(fs_open::Op::List(FsListRequest {
+            path: "D:/Projects".to_owned(),
+            cursor: Some("cursor-1".to_owned()),
+            limit: Some(500),
+        }))),
+        FsFrame::Open(FsOpen::new(fs_open::Op::Get(FsGetRequest {
+            path: "file.bin".to_owned(),
+            offset: 1024,
+            max_bytes: Some(65536),
+        }))),
+        FsFrame::Open(FsOpen::new(fs_open::Op::Put(FsPutRequest {
+            path: "upload.bin".to_owned(),
+            size: 4096,
+            offset: 512,
+            mtime_unix_secs: Some(1_750_000_000),
+        }))),
+        FsFrame::Open(FsOpen::new(fs_open::Op::Hash(FsHashRequest {
+            path: "upload.bin.natmux-part".to_owned(),
+            len: 512,
+        }))),
+        FsFrame::Open(FsOpen::new(fs_open::Op::Mkdir(FsMkdirRequest {
+            path: "D:/Projects/new".to_owned(),
+        }))),
+        FsFrame::Open(FsOpen::new(fs_open::Op::Remove(FsRemoveRequest {
+            path: "D:/Projects/old".to_owned(),
+            recursive: true,
+        }))),
+        FsFrame::Open(FsOpen::new(fs_open::Op::Rename(FsRenameRequest {
+            from_path: "a.part".to_owned(),
+            to_path: "a.bin".to_owned(),
+        }))),
+        FsFrame::Accepted(OpenAccepted {
+            stream_id: 9,
+            detail: String::new(),
+        }),
+        FsFrame::Rejected(OpenRejected {
+            code: ErrorCode::Forbidden.as_u32(),
+            message: "path outside root".to_owned(),
+        }),
+        FsFrame::StatResp(FsStatResponse {
+            entry: Some(sample_entry.clone()),
+        }),
+        FsFrame::ListResp(FsListResponse {
+            entries: vec![sample_entry],
+            next_cursor: None,
+        }),
+        FsFrame::DataChunk(Bytes::from_static(b"chunk-payload")),
+        FsFrame::HashResp(FsHashResponse {
+            blake3_hex: "deadbeef".to_owned(),
+            bytes_hashed: 512,
+        }),
+        FsFrame::Done(FsDone {
+            blake3_hex: "cafebabe".to_owned(),
+            bytes_transferred: 4096,
+        }),
+    ];
+    let mut fs_buf = BytesMut::new();
+    for frame in &fs_frames {
+        frame.encode(&mut fs_buf).unwrap();
+    }
+    for expected in &fs_frames {
+        assert_eq!(&FsFrame::decode(&mut fs_buf).unwrap().unwrap(), expected);
+    }
+    assert!(FsFrame::decode(&mut fs_buf).unwrap().is_none());
+
+    let oversized_chunk = FsFrame::DataChunk(Bytes::from(vec![0u8; MAX_FS_CHUNK + 1]));
+    assert!(matches!(
+        oversized_chunk.encode_to_bytes(),
+        Err(ProtoError::LimitExceeded { .. })
+    ));
+
+    let set_pw = HostSetPasswordRequest {
+        password: "secret".to_owned(),
+        role: "terminal".to_owned(),
+    };
+    assert_eq!(set_pw.parsed_role().unwrap(), Role::Terminal);
+
+    let v02_ipc_frames = vec![
+        LocalIpcFrame::Request(LocalRequest::new(local_request::Kind::HostSetPassword(
+            set_pw,
+        ))),
+        LocalIpcFrame::Request(LocalRequest::new(local_request::Kind::HostClearPassword(
+            HostClearPasswordRequest {},
+        ))),
+        LocalIpcFrame::Request(LocalRequest::new(local_request::Kind::HostAttachPty(
+            HostAttachPtyRequest {
+                session_id: "sess-1".to_owned(),
+                read_only: true,
+                cols: 120,
+                rows: 40,
+            },
+        ))),
+        LocalIpcFrame::Request(LocalRequest::new(local_request::Kind::HostListSessions(
+            HostListSessionsRequest {},
+        ))),
+        LocalIpcFrame::Request(LocalRequest::new(local_request::Kind::AccountInit(
+            AccountInitRequest {},
+        ))),
+        LocalIpcFrame::Request(LocalRequest::new(local_request::Kind::AccountLogin(
+            AccountLoginRequest {
+                key_or_phrase: "natmux-acc1-test".to_owned(),
+            },
+        ))),
+        LocalIpcFrame::Request(LocalRequest::new(local_request::Kind::AccountStatus(
+            AccountStatusRequest {},
+        ))),
+        LocalIpcFrame::Request(LocalRequest::new(local_request::Kind::AccountLogout(
+            AccountLogoutRequest {},
+        ))),
+        LocalIpcFrame::Request(LocalRequest::new(local_request::Kind::PairByPassword(
+            PairByPasswordRequest {
+                endpoint_id: "host-id".to_owned(),
+                password: "secret".to_owned(),
+                name: Some("home".to_owned()),
+                relay_url: Some("https://relay.example.com".to_owned()),
+                direct_addrs: vec!["127.0.0.1:47800".to_owned()],
+            },
+        ))),
+        LocalIpcFrame::Request(LocalRequest::new(local_request::Kind::RemoteSessionsList(
+            RemoteSessionsListRequest {
+                peer: "home".to_owned(),
+            },
+        ))),
+        LocalIpcFrame::Response(LocalResponse::new(local_response::Kind::AccountStatus(
+            AccountStatusResponse {
+                initialized: true,
+                account_id: Some("acc-id".to_owned()),
+                key_token: Some("natmux-acc1-test".to_owned()),
+                synced_peers: 3,
+            },
+        ))),
+        LocalIpcFrame::Response(LocalResponse::new(local_response::Kind::Sessions(
+            PtySessionsList {
+                sessions: vec![PtySessionInfo {
+                    session_id: "sess-1".to_owned(),
+                    profile: "pwsh".to_owned(),
+                    cols: 120,
+                    rows: 40,
+                    attached_clients: 1,
+                    detached_since_unix_ms: None,
+                }],
+            },
+        ))),
+    ];
+    let mut ipc_buf = BytesMut::new();
+    for frame in &v02_ipc_frames {
+        frame.encode(&mut ipc_buf).unwrap();
+    }
+    for expected in &v02_ipc_frames {
+        assert_eq!(
+            &LocalIpcFrame::decode(&mut ipc_buf).unwrap().unwrap(),
+            expected
+        );
+    }
+    assert!(LocalIpcFrame::decode(&mut ipc_buf).unwrap().is_none());
 }
