@@ -2,6 +2,7 @@
 
 pub mod control;
 pub mod exec;
+pub mod fs;
 pub mod local_ipc;
 pub mod pty;
 
@@ -17,6 +18,11 @@ pub use control::{
     ShellProfile, Welcome,
 };
 pub use exec::{ExecExit, ExecFrame, ExecOpen, ExecShell};
+pub use fs::{
+    FsDone, FsEntry, FsFrame, FsGetRequest, FsHashRequest, FsHashResponse, FsListRequest,
+    FsListResponse, FsMkdirRequest, FsOpen, FsPutRequest, FsRemoveRequest, FsRenameRequest,
+    FsStatRequest, FsStatResponse, fs_open,
+};
 pub use local_ipc::{
     DaemonStatusResponse, DiscoveredPeerInfo, ForgetRequest, HostPairRequest, HostPairResponse,
     HostPeerInfo, HostPeersListRequest, HostPeersListResponse, HostRevokeRequest,
