@@ -210,6 +210,7 @@ pub async fn host_handshake(
         features: gate.features.clone(),
         oem_codepage: gate.oem_codepage,
         proto_minor: hello.proto_minor.min(PROTO_MINOR),
+        ..Default::default()
     };
 
     conn.register_active();
@@ -243,6 +244,7 @@ pub async fn client_handshake(
         client_name: client_name.into(),
         features,
         pair_secret: pair_secret.map(|s| s.to_vec()),
+        ..Default::default()
     };
     control.send_control(&ControlFrame::Hello(hello)).await?;
 

@@ -14,6 +14,40 @@ const TAG_CONN_ERROR: u8 = 0x03;
 const TAG_OPEN_ACCEPTED: u8 = 0x04;
 const TAG_OPEN_REJECTED: u8 = 0x05;
 
+/// Ed25519 account signature proof sent in [`Hello`] to authenticate a peer under a shared personal account.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct AccountProof {
+    /// 32-byte Ed25519 public key of the personal account (`account.key`).
+    #[prost(bytes = "vec", tag = "1")]
+    pub account_pubkey: Vec<u8>,
+    /// 64-byte Ed25519 signature over `natmux-acc-proof-v1 || client_endpoint_id || host_endpoint_id`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub signature: Vec<u8>,
+}
+
+/// Signed peer directory record exchanged between devices sharing a personal account.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct AccountPeerRecord {
+    /// Friendly alias assigned to the host.
+    #[prost(string, tag = "1")]
+    pub name: String,
+    /// Target host `EndpointId` string.
+    #[prost(string, tag = "2")]
+    pub endpoint_id: String,
+    /// Optional relay URL hint for the host.
+    #[prost(string, optional, tag = "3")]
+    pub relay_url: Option<String>,
+    /// Known direct UDP socket addresses (`IP:port`).
+    #[prost(string, repeated, tag = "4")]
+    pub direct_addrs: Vec<String>,
+    /// Unix epoch timestamp in seconds when this record was signed.
+    #[prost(uint64, tag = "5")]
+    pub updated_at_unix_secs: u64,
+    /// 64-byte Ed25519 signature created by the account key over the canonical record fields.
+    #[prost(bytes = "vec", tag = "6")]
+    pub signature: Vec<u8>,
+}
+
 /// Client-initiated session handshake sent as the first message on the Control stream.
 #[derive(Clone, PartialEq, Eq, prost::Message)]
 pub struct Hello {
@@ -29,6 +63,15 @@ pub struct Hello {
     /// One-time 128-bit pairing secret when authenticating a new device.
     #[prost(bytes = "vec", optional, tag = "4")]
     pub pair_secret: Option<Vec<u8>>,
+    /// Optional persistent host password when authenticating via `EndpointId` + password (v0.2).
+    #[prost(string, optional, tag = "5")]
+    pub password: Option<String>,
+    /// Optional personal account signature proof (v0.2).
+    #[prost(message, optional, tag = "6")]
+    pub account_proof: Option<AccountProof>,
+    /// Signed peer records offered by the client for bidirectional account sync (v0.2).
+    #[prost(message, repeated, tag = "7")]
+    pub account_peers: Vec<AccountPeerRecord>,
 }
 
 /// Shell profile advertised by the host in [`Welcome`].
@@ -72,6 +115,9 @@ pub struct Welcome {
     /// Minor protocol version negotiated by the host.
     #[prost(uint32, tag = "6")]
     pub proto_minor: u32,
+    /// Signed peer records shared by the host when both devices share a personal account (v0.2).
+    #[prost(message, repeated, tag = "7")]
+    pub account_peers: Vec<AccountPeerRecord>,
 }
 
 impl Welcome {

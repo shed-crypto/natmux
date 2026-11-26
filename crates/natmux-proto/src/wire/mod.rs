@@ -2,6 +2,7 @@
 
 pub mod control;
 pub mod exec;
+pub mod fs;
 pub mod local_ipc;
 pub mod pty;
 
@@ -13,18 +14,29 @@ use crate::error::ProtoError;
 use crate::framing::validate_payload_len;
 
 pub use control::{
-    ConnError, ControlFrame, Hello, OpenAccepted, OpenRejected, ShellProfile, Welcome,
+    AccountPeerRecord, AccountProof, ConnError, ControlFrame, Hello, OpenAccepted, OpenRejected,
+    ShellProfile, Welcome,
 };
 pub use exec::{ExecExit, ExecFrame, ExecOpen, ExecShell};
-pub use local_ipc::{
-    DaemonStatusResponse, DiscoveredPeerInfo, ForgetRequest, HostPairRequest, HostPairResponse,
-    HostPeerInfo, HostPeersListRequest, HostPeersListResponse, HostRevokeRequest,
-    HostSetRoleRequest, HostStopRequest, ListPeersRequest, ListPeersResponse, LocalError,
-    LocalIpcFrame, LocalOk, LocalRequest, LocalResponse, OpenStreamRequest, PairRequest,
-    PairResponse, PeerConnectionStatus, RenameRequest, SavedPeerInfo, SetAddrRequest,
-    ShutdownRequest, StatusRequest, StreamOpenedResponse, local_request, local_response,
+pub use fs::{
+    FsDone, FsEntry, FsFrame, FsGetRequest, FsHashRequest, FsHashResponse, FsListRequest,
+    FsListResponse, FsMkdirRequest, FsOpen, FsPutRequest, FsRemoveRequest, FsRenameRequest,
+    FsStatRequest, FsStatResponse, fs_open,
 };
-pub use pty::{PtyExit, PtyFrame, PtyOpen, PtyResize};
+pub use local_ipc::{
+    AccountInitRequest, AccountLoginRequest, AccountLogoutRequest, AccountStatusRequest,
+    AccountStatusResponse, DaemonStatusResponse, DiscoveredPeerInfo, ForgetRequest,
+    HostAttachPtyRequest, HostClearPasswordRequest, HostListSessionsRequest, HostPairRequest,
+    HostPairResponse, HostPeerInfo, HostPeersListRequest, HostPeersListResponse, HostRevokeRequest,
+    HostSetPasswordRequest, HostSetRoleRequest, HostStopRequest, ListPeersRequest,
+    ListPeersResponse, LocalError, LocalIpcFrame, LocalOk, LocalRequest, LocalResponse,
+    OpenStreamRequest, PairByPasswordRequest, PairRequest, PairResponse, PeerConnectionStatus,
+    RemoteSessionsListRequest, RenameRequest, SavedPeerInfo, SetAddrRequest, ShutdownRequest,
+    StatusRequest, StreamOpenedResponse, local_request, local_response,
+};
+pub use pty::{
+    PtyExit, PtyFrame, PtyOpen, PtyResize, PtySessionInfo, PtySessionsList, PtySnapshot,
+};
 
 /// Encodes a Protobuf message directly into `dst` prefixed with `[tag: u8][len: u32 LE]`.
 ///
