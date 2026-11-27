@@ -3,6 +3,7 @@
 //! Network transport, identity key management, pairing tickets, ACL stores,
 //! and configuration management for `natmux`.
 
+pub mod account;
 pub mod config;
 pub mod endpoint;
 pub mod error;
@@ -12,6 +13,9 @@ pub mod pairing;
 pub mod password;
 pub mod ticket;
 
+pub use account::{
+    PersonalAccount, merge_account_peers, verify_account_proof, verify_peer_record,
+};
 pub use config::{
     AclEntry, AclStore, AddressLookupMode, AllowlistRule, AuthSource, ClientConfig, ClientState,
     ConfigPaths, ExecPolicyConfig, FsConfig, HostConfig, HostLimits, HostState, PeersStore,
