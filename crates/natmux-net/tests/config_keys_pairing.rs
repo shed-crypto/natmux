@@ -5,10 +5,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use natmux_net::{
-    AclEntry, AclStore, AddressLookupMode, ConfigPaths, HostConfig, PairingError, PairingManager,
-    PairingTicket, PeersStore, RelayConfig, RelayModePreset, SavedPeer, generate_secret_key,
-    init_client_state, init_host_state, load_key, load_or_generate_key, parse_duration,
-    render_qr_ascii,
+    AclEntry, AclStore, AddressLookupMode, AuthSource, ConfigPaths, HostConfig, PairingError,
+    PairingManager, PairingTicket, PeersStore, RelayConfig, RelayModePreset, SavedPeer,
+    generate_secret_key, init_client_state, init_host_state, load_key, load_or_generate_key,
+    parse_duration, render_qr_ascii,
 };
 use natmux_proto::Role;
 use natmux_proto::constants::PAIR_SECRET_LEN;
@@ -191,6 +191,8 @@ address_lookup = "none"
                 IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42)),
                 47800,
             )],
+            updated_at_unix_secs: None,
+            account_synced: false,
         },
     );
     peers.save(&peers_path).expect("save peers");
@@ -205,6 +207,7 @@ address_lookup = "none"
         name: "laptop".to_owned(),
         endpoint_id: key.public(),
         role: Role::Terminal,
+        auth_source: AuthSource::Ticket,
         fs_roots: Some(BTreeMap::new()),
         exec_policy: None,
     });
@@ -213,6 +216,7 @@ address_lookup = "none"
         name: "laptop".to_owned(),
         endpoint_id: key2.public(),
         role: Role::Viewer,
+        auth_source: AuthSource::Ticket,
         fs_roots: None,
         exec_policy: None,
     });

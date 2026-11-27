@@ -10,7 +10,7 @@ use natmux_proto::wire::control::{ConnError, ControlFrame, Hello, ShellProfile, 
 use natmux_proto::{Capability, ErrorCode, Role, StreamType};
 use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore};
 
-use crate::config::{AclEntry, AclStore, HostConfig};
+use crate::config::{AclEntry, AclStore, AuthSource, HostConfig};
 use crate::endpoint::{FramedBiStream, NatmuxConnection};
 use crate::error::NetError;
 use crate::pairing::PairingManager;
@@ -303,6 +303,7 @@ async fn persist_paired_peer(
         name: client_name.to_owned(),
         endpoint_id,
         role,
+        auth_source: AuthSource::Ticket,
         fs_roots: None,
         exec_policy: None,
     });

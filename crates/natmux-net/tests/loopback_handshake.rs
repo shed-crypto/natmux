@@ -54,6 +54,7 @@ async fn authorized_peer_connects_opens_stream_and_reports_stats() {
         name: "dev-laptop".to_owned(),
         endpoint_id: client_state.secret_key.public(),
         role: Role::Terminal,
+        auth_source: natmux_net::AuthSource::Ticket,
         fs_roots: None,
         exec_policy: None,
     });
@@ -282,6 +283,8 @@ async fn pairing_persists_acl_and_allows_secretless_reconnect() {
             endpoint_id: decoded_ticket.endpoint_id,
             relay_url: None,
             direct_addrs: decoded_ticket.direct_addrs,
+            updated_at_unix_secs: None,
+            account_synced: false,
         },
     );
     client_state
@@ -333,6 +336,7 @@ async fn revoked_peer_disconnects_immediately() {
         name: "stolen-laptop".to_owned(),
         endpoint_id: client_id,
         role: Role::Terminal,
+        auth_source: natmux_net::AuthSource::Ticket,
         fs_roots: None,
         exec_policy: None,
     });
