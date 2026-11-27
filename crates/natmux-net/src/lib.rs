@@ -9,6 +9,7 @@ pub mod error;
 pub mod handshake;
 pub mod keys;
 pub mod pairing;
+pub mod password;
 pub mod ticket;
 
 pub use config::{
@@ -21,10 +22,13 @@ pub use endpoint::{
     ActiveConnectionRegistry, ConnectionStatsSummary, EndpointConfig, FramedBiStream,
     FramedRecvStream, FramedSendStream, NatmuxConnection, NatmuxEndpoint, PathInfo,
 };
-pub use error::{NetError, PairingError};
+pub use error::{NetError, PairingError, PasswordError};
 pub use handshake::{
     AuthenticatedPeer, ClientHandshakeOutcome, HostHandshakeGate, client_handshake, host_handshake,
 };
 pub use keys::{generate_secret_key, load_key, load_or_generate_key, save_key};
 pub use pairing::{CreatedPairing, PairingManager};
+pub use password::{
+    PasswordAuthManager, clear_host_password, hash_password, set_host_password, verify_password,
+};
 pub use ticket::{PairingTicket, render_qr_ascii};
