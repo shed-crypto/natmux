@@ -627,6 +627,7 @@ async fn host_enforces_capabilities_limits_unknown_streams_and_live_revocation()
             name: "viewer-box".to_owned(),
             endpoint_id: viewer_ep.id(),
             role: Role::Viewer,
+            auth_source: natmux_net::AuthSource::Ticket,
             fs_roots: None,
             exec_policy: None,
         });
@@ -634,6 +635,7 @@ async fn host_enforces_capabilities_limits_unknown_streams_and_live_revocation()
             name: "term-box".to_owned(),
             endpoint_id: term_ep.id(),
             role: Role::Terminal,
+            auth_source: natmux_net::AuthSource::Ticket,
             fs_roots: None,
             exec_policy: None,
         });
@@ -872,6 +874,7 @@ async fn host_ipc_offline_acl_fallback_host_stop_and_background_spawn() {
         name: "offline-peer".to_owned(),
         endpoint_id: client_id,
         role: Role::Viewer,
+        auth_source: natmux_net::AuthSource::Ticket,
         fs_roots: None,
         exec_policy: None,
     });

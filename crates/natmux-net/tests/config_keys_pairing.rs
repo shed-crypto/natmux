@@ -5,10 +5,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use natmux_net::{
-    AclEntry, AclStore, AddressLookupMode, ConfigPaths, HostConfig, PairingError, PairingManager,
-    PairingTicket, PeersStore, RelayConfig, RelayModePreset, SavedPeer, generate_secret_key,
-    init_client_state, init_host_state, load_key, load_or_generate_key, parse_duration,
-    render_qr_ascii,
+    AclEntry, AclStore, AddressLookupMode, AuthSource, ConfigPaths, HostConfig, PairingError,
+    PairingManager, PairingTicket, PeersStore, PersonalAccount, RelayConfig, RelayModePreset,
+    SavedPeer, generate_secret_key, init_client_state, init_host_state, load_key,
+    load_or_generate_key, parse_duration, render_qr_ascii,
 };
 use natmux_proto::Role;
 use natmux_proto::constants::PAIR_SECRET_LEN;
@@ -191,6 +191,8 @@ address_lookup = "none"
                 IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42)),
                 47800,
             )],
+            updated_at_unix_secs: None,
+            account_synced: false,
         },
     );
     peers.save(&peers_path).expect("save peers");
@@ -205,6 +207,7 @@ address_lookup = "none"
         name: "laptop".to_owned(),
         endpoint_id: key.public(),
         role: Role::Terminal,
+        auth_source: AuthSource::Ticket,
         fs_roots: Some(BTreeMap::new()),
         exec_policy: None,
     });
@@ -213,6 +216,7 @@ address_lookup = "none"
         name: "laptop".to_owned(),
         endpoint_id: key2.public(),
         role: Role::Viewer,
+        auth_source: AuthSource::Ticket,
         fs_roots: None,
         exec_policy: None,
     });
@@ -331,4 +335,56 @@ fn pairing_manager_single_use_three_strikes_and_ttl_expiry() {
         PairingError::Expired
     );
     assert!(!mgr.has_active_ticket());
+}
+
+#[test]
+fn personal_account_key_export_phrase_and_denylist() {
+    let dir1 = TempConfigDir::new("acc1");
+    let paths1 = ConfigPaths::from_dir(dir1.path());
+    init_host_state(&paths1).unwrap();
+    init_client_state(&paths1).unwrap();
+
+    let (acc1, token) = PersonalAccount::init(&paths1).expect("init account");
+    assert!(token.starts_with("natmux-acc1"));
+    assert!(paths1.account_key().is_file());
+    assert!(PersonalAccount::init(&paths1).is_err());
+
+    let host_cfg = HostConfig::load_or_init(&paths1.host_config()).unwrap();
+    assert_eq!(
+        host_cfg.account_id.as_deref(),
+        Some(acc1.account_id().to_string()).as_deref()
+    );
+
+    let dir2 = TempConfigDir::new("acc2");
+    let paths2 = ConfigPaths::from_dir(dir2.path());
+    let acc2 = PersonalAccount::login(&paths2, &token).expect("login with token");
+    assert_eq!(acc1.account_id(), acc2.account_id());
+    assert_eq!(acc2.export_token(), token);
+
+    let phrase = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima";
+    let phrase_acc1 = PersonalAccount::parse_key_or_phrase(phrase).unwrap();
+    let phrase_acc2 = PersonalAccount::parse_key_or_phrase(phrase).unwrap();
+    assert_eq!(phrase_acc1.account_id(), phrase_acc2.account_id());
+    assert!(PersonalAccount::parse_key_or_phrase("too short phrase").is_err());
+    assert!(PersonalAccount::parse_key_or_phrase("natmux-acc1corrupted").is_err());
+
+    PersonalAccount::logout(&paths1).unwrap();
+    assert!(!paths1.account_key().exists());
+    let cleared_host_cfg = HostConfig::load_or_init(&paths1.host_config()).unwrap();
+    assert!(cleared_host_cfg.account_id.is_none());
+
+    let denied_id = generate_secret_key().public();
+    let mut acl = AclStore::default();
+    acl.upsert(AclEntry {
+        name: "bad-device".to_owned(),
+        endpoint_id: denied_id,
+        role: Role::Terminal,
+        auth_source: AuthSource::Account,
+        fs_roots: None,
+        exec_policy: None,
+    });
+    assert!(acl.deny(denied_id));
+    assert!(!acl.deny(denied_id));
+    assert!(acl.is_denied(&denied_id));
+    assert!(acl.find_by_id(&denied_id).is_none());
 }

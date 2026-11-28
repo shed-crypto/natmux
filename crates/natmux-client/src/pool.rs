@@ -145,6 +145,8 @@ impl ConnectionPool {
                     endpoint_id,
                     relay_url: None,
                     direct_addrs: Vec::new(),
+                    updated_at_unix_secs: None,
+                    account_synced: false,
                 },
             ));
         }
@@ -235,6 +237,8 @@ impl ConnectionPool {
                 endpoint_id: ticket.endpoint_id,
                 relay_url: ticket.relay_url.as_ref().map(ToString::to_string),
                 direct_addrs: ticket.direct_addrs.clone(),
+                updated_at_unix_secs: None,
+                account_synced: false,
             };
             state.peers.upsert(resolved_alias.clone(), saved);
             state.peers.save(&state.paths.peers())?;

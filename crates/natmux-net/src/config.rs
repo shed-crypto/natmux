@@ -130,6 +130,18 @@ impl ConfigPaths {
         self.dir.join("peers.toml")
     }
 
+    /// Path to `account.key` storing the personal master Ed25519 key.
+    #[must_use]
+    pub fn account_key(&self) -> PathBuf {
+        self.dir.join("account.key")
+    }
+
+    /// Path to `audit.jsonl` storing structured host security audit events.
+    #[must_use]
+    pub fn audit_log(&self) -> PathBuf {
+        self.dir.join("audit.jsonl")
+    }
+
     /// Ensures the base configuration directory exists on disk.
     pub fn ensure_dir(&self) -> Result<(), NetError> {
         ensure_dir_exists(&self.dir)
@@ -526,6 +538,18 @@ pub struct HostConfig {
     /// Per-peer resource limits.
     #[serde(default)]
     pub limits: HostLimits,
+    /// Optional Argon2id PHC string hash for host password pairing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_hash: Option<String>,
+    /// Role assigned to clients that authenticate using the host password.
+    #[serde(default = "default_password_role")]
+    pub password_role: Role,
+    /// Monotonic generation incremented on password change/clear to revoke old password peers.
+    #[serde(default)]
+    pub password_gen: u64,
+    /// Optional linked personal account identifier (public key string).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
 }
 
 impl Default for HostConfig {
@@ -539,6 +563,10 @@ impl Default for HostConfig {
             shells: ShellsConfig::detect_defaults(),
             fs: FsConfig::default(),
             limits: HostLimits::default(),
+            password_hash: None,
+            password_role: default_password_role(),
+            password_gen: 0,
+            account_id: None,
         }
     }
 }
@@ -607,6 +635,9 @@ pub struct ClientConfig {
     /// Enables mDNS discovery on the client daemon (defaults to `true`).
     #[serde(default = "default_true")]
     pub lan_discovery: bool,
+    /// Optional linked personal account identifier (public key string).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
 }
 
 impl Default for ClientConfig {
@@ -616,6 +647,7 @@ impl Default for ClientConfig {
             relay: None,
             address_lookup: None,
             lan_discovery: true,
+            account_id: None,
         }
     }
 }
@@ -662,6 +694,43 @@ impl ClientConfig {
     }
 }
 
+/// Authentication mechanism that originally authorized an [`AclEntry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AuthSource {
+    /// One-time ticket pairing (`natmux pair natmux1...`).
+    #[default]
+    Ticket,
+    /// Reusable host password pairing tied to a monotonic generation counter.
+    Password {
+        /// Host `password_gen` active when this entry was authorized.
+        generation: u64,
+    },
+    /// Personal Ed25519 master account signature proof.
+    Account,
+}
+
+/// Single allowed command rule enforced when [`ExecPolicyConfig::Allowlist`] is active.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AllowlistRule {
+    /// Executable name or exact path allowed to run (`ExecShell::None`).
+    pub program: String,
+    /// Required leading argument prefix (`args.starts_with(&args_prefix)`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args_prefix: Vec<String>,
+}
+
+/// Per-client `exec` command execution policy stored in `acl.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "mode", content = "rules", rename_all = "lowercase")]
+pub enum ExecPolicyConfig {
+    /// Unrestricted command execution (within the peer's [`Role`] capabilities).
+    #[default]
+    Allow,
+    /// Restrict execution to `ExecShell::None` matching one of the allowlist rules.
+    Allowlist(Vec<AllowlistRule>),
+}
+
 /// Authorized client record stored in `acl.toml` (Section 4.6).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AclEntry {
@@ -671,12 +740,15 @@ pub struct AclEntry {
     pub endpoint_id: EndpointId,
     /// Assigned authorization [`Role`].
     pub role: Role,
+    /// Authentication mechanism that authorized this peer.
+    #[serde(default)]
+    pub auth_source: AuthSource,
     /// Optional per-client filesystem root overrides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fs_roots: Option<BTreeMap<String, PathBuf>>,
     /// Optional per-client `exec` policy override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exec_policy: Option<String>,
+    pub exec_policy: Option<ExecPolicyConfig>,
 }
 
 /// Host access control list stored in `acl.toml`.
@@ -685,6 +757,9 @@ pub struct AclStore {
     /// Authorized client entries.
     #[serde(default)]
     pub peers: Vec<AclEntry>,
+    /// Explicitly denied client endpoint IDs rejected before any authentication check.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub denylist: Vec<EndpointId>,
 }
 
 impl AclStore {
@@ -731,6 +806,7 @@ impl AclStore {
             .find(|e| e.endpoint_id == entry.endpoint_id)
         {
             existing.role = entry.role;
+            existing.auth_source = entry.auth_source;
             if entry.fs_roots.is_some() {
                 existing.fs_roots = entry.fs_roots;
             }
@@ -742,6 +818,43 @@ impl AclStore {
 
         entry.name = self.unique_name(&entry.name);
         self.peers.push(entry);
+    }
+
+    /// Returns `true` if `endpoint_id` is present on the host denylist.
+    #[must_use]
+    pub fn is_denied(&self, endpoint_id: &EndpointId) -> bool {
+        self.denylist.contains(endpoint_id)
+    }
+
+    /// Adds `endpoint_id` to the denylist (if absent) and removes any active ACL entry.
+    pub fn deny(&mut self, endpoint_id: EndpointId) -> bool {
+        self.peers.retain(|e| e.endpoint_id != endpoint_id);
+        if self.denylist.contains(&endpoint_id) {
+            return false;
+        }
+        self.denylist.push(endpoint_id);
+        true
+    }
+
+    /// Removes all password-paired ACL entries whose generation does not match `keep_gen`
+    /// and returns the revoked client endpoint IDs.
+    pub fn revoke_password_peers(&mut self, keep_gen: Option<u64>) -> Vec<EndpointId> {
+        let mut revoked = Vec::new();
+        self.peers.retain(|entry| {
+            let remove = match entry.auth_source {
+                AuthSource::Password { generation } => {
+                    keep_gen.is_none_or(|current| generation != current)
+                }
+                AuthSource::Ticket | AuthSource::Account => false,
+            };
+            if remove {
+                revoked.push(entry.endpoint_id);
+                false
+            } else {
+                true
+            }
+        });
+        revoked
     }
 
     /// Revokes a client matching either its alias or stringified [`EndpointId`].
@@ -797,6 +910,12 @@ pub struct SavedPeer {
     /// Direct socket address hints (`IP:port`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub direct_addrs: Vec<SocketAddr>,
+    /// Unix epoch timestamp in seconds when this peer record was last updated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at_unix_secs: Option<u64>,
+    /// Whether this record participates in personal-account peer synchronization.
+    #[serde(default)]
+    pub account_synced: bool,
 }
 
 impl SavedPeer {
@@ -998,6 +1117,10 @@ fn default_detach_grace() -> String {
 
 fn default_idle_timeout() -> String {
     format!("{DAEMON_IDLE_TIMEOUT_SECS}s")
+}
+
+const fn default_password_role() -> Role {
+    Role::Terminal
 }
 
 fn parse_bool_env(key: &str, raw: &str) -> Result<bool, NetError> {

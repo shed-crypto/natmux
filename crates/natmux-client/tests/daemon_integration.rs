@@ -120,6 +120,8 @@ async fn local_ipc_management_roundtrip_and_multi_node_isolation() {
             endpoint_id: fake_host_id,
             relay_url: None,
             direct_addrs: vec![],
+            updated_at_unix_secs: None,
+            account_synced: false,
         },
     );
     store.upsert(
@@ -128,6 +130,8 @@ async fn local_ipc_management_roundtrip_and_multi_node_isolation() {
             endpoint_id: other_host_id,
             relay_url: None,
             direct_addrs: vec![],
+            updated_at_unix_secs: None,
+            account_synced: false,
         },
     );
     store.save(&dir_c.paths().peers()).unwrap();

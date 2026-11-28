@@ -66,6 +66,10 @@ pub enum NetError {
     #[error(transparent)]
     Pairing(#[from] PairingError),
 
+    /// Host password authentication or lockout failure.
+    #[error(transparent)]
+    Password(#[from] PasswordError),
+
     /// Target peer or alias was not found in the local store or ACL.
     #[error("peer `{0}` not found")]
     PeerNotFound(String),
@@ -151,6 +155,8 @@ impl NetError {
         match self {
             Self::RemoteRejected { code, .. } => Some(*code),
             Self::Pairing(_) => Some(ErrorCode::Unauthorized),
+            Self::Password(PasswordError::LockedOut { .. }) => Some(ErrorCode::Busy),
+            Self::Password(_) => Some(ErrorCode::Unauthorized),
             Self::UnauthLimitReached => Some(ErrorCode::Busy),
             Self::PeerNotFound(_) => Some(ErrorCode::NotFound),
             Self::Protocol(ProtoError::LimitExceeded { .. }) => Some(ErrorCode::LimitExceeded),
@@ -182,4 +188,30 @@ pub enum PairingError {
     /// Active pairing ticket was invalidated after reaching maximum failed attempts.
     #[error("pairing ticket invalidated after too many failed attempts")]
     Invalidated,
+}
+
+/// Errors produced during host password verification and brute-force lockout checks.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PasswordError {
+    /// Host has not configured a pairing password.
+    #[error("password authentication is not enabled on this host")]
+    NotConfigured,
+
+    /// Supplied password did not match; peer has remaining attempts before lockout.
+    #[error("invalid host password ({remaining_attempts} attempt(s) remaining)")]
+    InvalidPassword {
+        /// Remaining failed attempts before temporary lockout.
+        remaining_attempts: u32,
+    },
+
+    /// Peer reached the failed password limit and is temporarily locked out.
+    #[error("too many failed password attempts; try again in {retry_after_secs}s")]
+    LockedOut {
+        /// Seconds remaining in the current lockout window.
+        retry_after_secs: u64,
+    },
+
+    /// Stored PHC hash in `host.toml` could not be parsed.
+    #[error("invalid stored password hash: {0}")]
+    InvalidStoredHash(String),
 }
