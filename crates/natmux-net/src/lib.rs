@@ -28,7 +28,8 @@ pub use endpoint::{
 };
 pub use error::{NetError, PairingError, PasswordError};
 pub use handshake::{
-    AuthenticatedPeer, ClientHandshakeOutcome, HostHandshakeGate, client_handshake, host_handshake,
+    AuthenticatedPeer, ClientHandshakeOptions, ClientHandshakeOutcome, HostHandshakeGate,
+    client_handshake, client_handshake_with_options, host_handshake,
 };
 pub use keys::{generate_secret_key, load_key, load_or_generate_key, save_key};
 pub use pairing::{CreatedPairing, PairingManager};

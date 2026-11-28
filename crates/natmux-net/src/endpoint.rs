@@ -275,7 +275,8 @@ impl NatmuxEndpoint {
         let conn = tokio::time::timeout(timeout, self.endpoint.connect(addr, &self.alpn))
             .await
             .map_err(|_| NetError::Timeout(timeout))??;
-        let wrapped = NatmuxConnection::new(conn, Arc::clone(&self.registry));
+        let wrapped =
+            NatmuxConnection::with_local_id(conn, self.endpoint.id(), Arc::clone(&self.registry));
         self.registry.register(wrapped.inner());
         Ok(wrapped)
     }
@@ -288,7 +289,11 @@ impl NatmuxEndpoint {
     /// Completes an accepted [`Incoming`] handshake and wraps it in [`NatmuxConnection`].
     pub async fn finish_incoming(&self, incoming: Incoming) -> Result<NatmuxConnection, NetError> {
         let conn = incoming.await?;
-        Ok(NatmuxConnection::new(conn, Arc::clone(&self.registry)))
+        Ok(NatmuxConnection::with_local_id(
+            conn,
+            self.endpoint.id(),
+            Arc::clone(&self.registry),
+        ))
     }
 
     /// Accepts and finishes one incoming connection within `timeout`.
@@ -370,6 +375,7 @@ pub struct ConnectionStatsSummary {
 #[derive(Debug, Clone)]
 pub struct NatmuxConnection {
     conn: Connection,
+    local_id: Option<EndpointId>,
     registry: Arc<ActiveConnectionRegistry>,
 }
 
@@ -377,7 +383,31 @@ impl NatmuxConnection {
     /// Wraps an `iroh::endpoint::Connection` with a reference to the endpoint's revocation registry.
     #[must_use]
     pub fn new(conn: Connection, registry: Arc<ActiveConnectionRegistry>) -> Self {
-        Self { conn, registry }
+        Self {
+            conn,
+            local_id: None,
+            registry,
+        }
+    }
+
+    /// Wraps an `iroh::endpoint::Connection` together with the owning endpoint's identity.
+    #[must_use]
+    pub fn with_local_id(
+        conn: Connection,
+        local_id: EndpointId,
+        registry: Arc<ActiveConnectionRegistry>,
+    ) -> Self {
+        Self {
+            conn,
+            local_id: Some(local_id),
+            registry,
+        }
+    }
+
+    /// Returns the owning local endpoint identity when created by [`NatmuxEndpoint`].
+    #[must_use]
+    pub fn local_id(&self) -> Option<EndpointId> {
+        self.local_id
     }
 
     /// Returns the remote peer's verified Ed25519 [`EndpointId`].
