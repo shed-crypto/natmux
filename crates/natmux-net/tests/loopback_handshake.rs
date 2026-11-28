@@ -4,11 +4,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use natmux_net::{
-    AclEntry, AclStore, ConfigPaths, EndpointConfig, HostHandshakeGate, NatmuxEndpoint,
-    PairingManager, PairingTicket, PeersStore, SavedPeer, client_handshake, host_handshake,
-    init_client_state, init_host_state,
+    AclEntry, AclStore, AuthSource, ClientHandshakeOptions, ConfigPaths, EndpointConfig,
+    HostHandshakeGate, NatmuxEndpoint, PairingManager, PairingTicket, PasswordAuthManager,
+    PeersStore, PersonalAccount, SavedPeer, client_handshake, client_handshake_with_options,
+    host_handshake, init_client_state, init_host_state, merge_account_peers, set_host_password,
 };
-use natmux_proto::wire::control::{ControlFrame, OpenAccepted};
+use natmux_proto::wire::control::{ControlFrame, Hello, OpenAccepted};
 use natmux_proto::wire::pty::{PtyFrame, PtyOpen};
 use natmux_proto::{Capability, ErrorCode, Role, StreamType};
 use tokio::sync::RwLock;
@@ -538,5 +539,455 @@ async fn hello_timeout_and_unauthenticated_limit_are_enforced() {
     for t in host_tasks {
         let _ = t.await;
     }
+    host_ep.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn password_auth_lockout_and_rotation_revokes_only_password_peers() {
+    let host_dir = NodeDir::new("pw-host");
+    let pw_client_dir = NodeDir::new("pw-client");
+    let ticket_client_dir = NodeDir::new("pw-ticket-client");
+    let account_client_dir = NodeDir::new("pw-account-client");
+    let attacker_dir = NodeDir::new("pw-attacker");
+
+    let mut host_state = init_host_state(&ConfigPaths::from_dir(host_dir.path())).unwrap();
+    let pw_client_state = init_client_state(&ConfigPaths::from_dir(pw_client_dir.path())).unwrap();
+    let ticket_client_state =
+        init_client_state(&ConfigPaths::from_dir(ticket_client_dir.path())).unwrap();
+    let account_client_state =
+        init_client_state(&ConfigPaths::from_dir(account_client_dir.path())).unwrap();
+    let attacker_state = init_client_state(&ConfigPaths::from_dir(attacker_dir.path())).unwrap();
+
+    let (gen1, _) = set_host_password(
+        &mut host_state.config,
+        &mut host_state.acl,
+        "initial-pass-123",
+        Role::Terminal,
+    )
+    .unwrap();
+    assert_eq!(gen1, 1);
+
+    host_state.acl.upsert(AclEntry {
+        name: "ticket-box".to_owned(),
+        endpoint_id: ticket_client_state.secret_key.public(),
+        role: Role::Terminal,
+        auth_source: AuthSource::Ticket,
+        fs_roots: None,
+        exec_policy: None,
+    });
+    host_state.acl.upsert(AclEntry {
+        name: "account-box".to_owned(),
+        endpoint_id: account_client_state.secret_key.public(),
+        role: Role::Admin,
+        auth_source: AuthSource::Account,
+        fs_roots: None,
+        exec_policy: None,
+    });
+    host_state.config.account_id = Some(natmux_net::generate_secret_key().public().to_string());
+    host_state
+        .config
+        .save(&host_state.paths.host_config())
+        .unwrap();
+    host_state.acl.save(&host_state.paths.acl()).unwrap();
+
+    let host_ep = NatmuxEndpoint::bind(EndpointConfig::loopback(host_state.secret_key))
+        .await
+        .unwrap();
+    let pw_ep = NatmuxEndpoint::bind(EndpointConfig::loopback(pw_client_state.secret_key))
+        .await
+        .unwrap();
+    let ticket_ep = NatmuxEndpoint::bind(EndpointConfig::loopback(ticket_client_state.secret_key))
+        .await
+        .unwrap();
+    let account_ep =
+        NatmuxEndpoint::bind(EndpointConfig::loopback(account_client_state.secret_key))
+            .await
+            .unwrap();
+    let attacker_ep = NatmuxEndpoint::bind(EndpointConfig::loopback(attacker_state.secret_key))
+        .await
+        .unwrap();
+
+    let shared_cfg = Arc::new(RwLock::new(host_state.config));
+    let shared_acl = Arc::new(RwLock::new(host_state.acl));
+    let pw_mgr = Arc::new(PasswordAuthManager::new());
+
+    let gate = HostHandshakeGate::from_host_config(
+        &*shared_cfg.read().await,
+        Arc::clone(&shared_acl),
+        Some(host_state.paths.acl()),
+        Arc::new(PairingManager::new()),
+    )
+    .with_shared_host_config(Arc::clone(&shared_cfg))
+    .with_password_auth(Arc::clone(&pw_mgr));
+
+    // 1. Pair pw-client via initial password.
+    let g1 = gate.clone();
+    let h1 = host_ep.clone();
+    let host_task1 = tokio::spawn(async move {
+        let conn = h1.accept_connection(TEST_TIMEOUT).await?.unwrap();
+        host_handshake(conn, &g1).await
+    });
+    let pw_conn1 = pw_ep.connect(host_ep.addr(), TEST_TIMEOUT).await.unwrap();
+    let pw_out1 = client_handshake_with_options(
+        &pw_conn1,
+        "pw-laptop",
+        vec![],
+        ClientHandshakeOptions {
+            password: Some("initial-pass-123".to_owned()),
+            ..Default::default()
+        },
+        TEST_TIMEOUT,
+    )
+    .await
+    .expect("password pair succeeds");
+    assert!(pw_out1.welcome.caps.contains(&"pty".to_owned()));
+    let host_peer1 = host_task1.await.unwrap().unwrap();
+    assert_eq!(
+        host_peer1.auth_source,
+        AuthSource::Password { generation: 1 }
+    );
+    pw_conn1.close(b"done");
+    drop(host_peer1);
+
+    // 2. Attacker tries wrong password 5 times -> 5th locks out with ErrorCode::Busy.
+    for attempt in 1..=5u32 {
+        let g = gate.clone();
+        let h = host_ep.clone();
+        let t = tokio::spawn(async move {
+            let conn = h.accept_connection(TEST_TIMEOUT).await?.unwrap();
+            host_handshake(conn, &g).await
+        });
+        let conn = attacker_ep
+            .connect(host_ep.addr(), TEST_TIMEOUT)
+            .await
+            .unwrap();
+        let candidate = if attempt < 5 {
+            "wrong-pass"
+        } else {
+            "wrong-fifth"
+        };
+        let err = client_handshake_with_options(
+            &conn,
+            "attacker",
+            vec![],
+            ClientHandshakeOptions {
+                password: Some(candidate.to_owned()),
+                ..Default::default()
+            },
+            TEST_TIMEOUT,
+        )
+        .await
+        .unwrap_err();
+        let _ = t.await;
+        match attempt {
+            1..=4 => assert!(matches!(
+                err,
+                natmux_net::NetError::RemoteRejected {
+                    code: ErrorCode::Unauthorized,
+                    ..
+                }
+            )),
+            5 => assert!(matches!(
+                err,
+                natmux_net::NetError::RemoteRejected {
+                    code: ErrorCode::Busy,
+                    ..
+                }
+            )),
+            _ => unreachable!(),
+        }
+    }
+
+    // Even sending the correct password while locked out must fail with Busy.
+    {
+        let g = gate.clone();
+        let h = host_ep.clone();
+        let t = tokio::spawn(async move {
+            let conn = h.accept_connection(TEST_TIMEOUT).await?.unwrap();
+            host_handshake(conn, &g).await
+        });
+        let conn = attacker_ep
+            .connect(host_ep.addr(), TEST_TIMEOUT)
+            .await
+            .unwrap();
+        let err = client_handshake_with_options(
+            &conn,
+            "attacker",
+            vec![],
+            ClientHandshakeOptions {
+                password: Some("initial-pass-123".to_owned()),
+                ..Default::default()
+            },
+            TEST_TIMEOUT,
+        )
+        .await
+        .unwrap_err();
+        let _ = t.await;
+        assert!(matches!(
+            err,
+            natmux_net::NetError::RemoteRejected {
+                code: ErrorCode::Busy,
+                ..
+            }
+        ));
+    }
+
+    // 3. Rotate host password -> revokes pw-client, leaves ticket-box & account-box valid.
+    {
+        let mut cfg_guard = shared_cfg.write().await;
+        let mut acl_guard = shared_acl.write().await;
+        let (gen2, revoked) = set_host_password(
+            &mut cfg_guard,
+            &mut acl_guard,
+            "rotated-pass-456",
+            Role::Terminal,
+        )
+        .unwrap();
+        assert_eq!(gen2, 2);
+        assert_eq!(revoked, vec![pw_ep.id()]);
+        acl_guard.save(&host_state.paths.acl()).unwrap();
+    }
+
+    // pw-client secretless reconnect must now be rejected.
+    {
+        let g = gate.clone();
+        let h = host_ep.clone();
+        let t = tokio::spawn(async move {
+            let conn = h.accept_connection(TEST_TIMEOUT).await?.unwrap();
+            host_handshake(conn, &g).await
+        });
+        let conn = pw_ep.connect(host_ep.addr(), TEST_TIMEOUT).await.unwrap();
+        let err = client_handshake(&conn, "pw-laptop", vec![], None, TEST_TIMEOUT)
+            .await
+            .unwrap_err();
+        let _ = t.await;
+        assert!(matches!(
+            err,
+            natmux_net::NetError::RemoteRejected {
+                code: ErrorCode::Unauthorized,
+                ..
+            }
+        ));
+    }
+
+    // ticket-box and account-box reconnect cleanly without needing passwords.
+    for (ep, label) in [(&ticket_ep, "ticket-box"), (&account_ep, "account-box")] {
+        let g = gate.clone();
+        let h = host_ep.clone();
+        let t = tokio::spawn(async move {
+            let conn = h.accept_connection(TEST_TIMEOUT).await?.unwrap();
+            host_handshake(conn, &g).await
+        });
+        let conn = ep.connect(host_ep.addr(), TEST_TIMEOUT).await.unwrap();
+        let out = client_handshake(&conn, label, vec![], None, TEST_TIMEOUT)
+            .await
+            .expect("non-password peers stay authorized");
+        assert!(!out.welcome.host_name.is_empty());
+        let peer = t.await.unwrap().unwrap();
+        conn.close(b"ok");
+        drop(peer);
+    }
+
+    attacker_ep.close().await;
+    account_ep.close().await;
+    ticket_ep.close().await;
+    pw_ep.close().await;
+    host_ep.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn account_proof_auto_auth_bidirectional_peer_sync_and_v01_compat() {
+    let host_dir = NodeDir::new("acc-sync-host");
+    let client_dir = NodeDir::new("acc-sync-client");
+    let legacy_dir = NodeDir::new("acc-legacy-client");
+
+    let host_paths = ConfigPaths::from_dir(host_dir.path());
+    let client_paths = ConfigPaths::from_dir(client_dir.path());
+    let legacy_paths = ConfigPaths::from_dir(legacy_dir.path());
+
+    let host_state = init_host_state(&host_paths).unwrap();
+    let mut client_state = init_client_state(&client_paths).unwrap();
+    let legacy_state = init_client_state(&legacy_paths).unwrap();
+
+    let (host_account, token) = PersonalAccount::init(&host_paths).unwrap();
+    let client_account = PersonalAccount::login(&client_paths, &token).unwrap();
+
+    // Seed host's PeersStore with "lab-box" and client's PeersStore with "build-server".
+    let lab_id = natmux_net::generate_secret_key().public();
+    let build_id = natmux_net::generate_secret_key().public();
+
+    let mut host_peers_store = PeersStore::load_or_init(&host_paths.peers()).unwrap();
+    host_peers_store.upsert(
+        "lab-box".to_owned(),
+        SavedPeer {
+            endpoint_id: lab_id,
+            relay_url: Some("https://relay.example.com".to_owned()),
+            direct_addrs: vec!["10.0.0.10:47800".parse().unwrap()],
+            updated_at_unix_secs: Some(100),
+            account_synced: true,
+        },
+    );
+
+    client_state.peers.upsert(
+        "build-server".to_owned(),
+        SavedPeer {
+            endpoint_id: build_id,
+            relay_url: None,
+            direct_addrs: vec!["10.0.0.20:47800".parse().unwrap()],
+            updated_at_unix_secs: Some(200),
+            account_synced: true,
+        },
+    );
+
+    let host_ep = NatmuxEndpoint::bind(EndpointConfig::loopback(host_state.secret_key))
+        .await
+        .unwrap();
+    let client_ep = NatmuxEndpoint::bind(EndpointConfig::loopback(client_state.secret_key))
+        .await
+        .unwrap();
+    let legacy_ep = NatmuxEndpoint::bind(EndpointConfig::loopback(legacy_state.secret_key))
+        .await
+        .unwrap();
+
+    let shared_acl = Arc::new(RwLock::new(host_state.acl));
+    let shared_host_peers = Arc::new(RwLock::new(host_peers_store));
+    let pairing = Arc::new(PairingManager::new());
+
+    let gate = HostHandshakeGate::from_host_config(
+        &host_state.config,
+        Arc::clone(&shared_acl),
+        Some(host_paths.acl()),
+        Arc::clone(&pairing),
+    )
+    .with_account(
+        Some(host_account.clone()),
+        Some(host_ep.id()),
+        Some(Arc::clone(&shared_host_peers)),
+        Some(host_paths.peers()),
+    );
+
+    // 1. Account auto-auth + bidirectional peer sync.
+    let g1 = gate.clone();
+    let h1 = host_ep.clone();
+    let host_task = tokio::spawn(async move {
+        let conn = h1.accept_connection(TEST_TIMEOUT).await?.unwrap();
+        host_handshake(conn, &g1).await
+    });
+
+    let exported_from_client = client_account.export_synced_peers(&client_state.peers);
+    let client_conn = client_ep
+        .connect(host_ep.addr(), TEST_TIMEOUT)
+        .await
+        .unwrap();
+    let outcome = client_handshake_with_options(
+        &client_conn,
+        "my-tablet",
+        vec![],
+        ClientHandshakeOptions {
+            account: Some(&client_account),
+            account_peers: exported_from_client,
+            ..Default::default()
+        },
+        TEST_TIMEOUT,
+    )
+    .await
+    .expect("account proof auto-auth succeeds");
+
+    let host_peer = host_task.await.unwrap().unwrap();
+    assert_eq!(host_peer.role, Role::Admin);
+    assert_eq!(host_peer.auth_source, AuthSource::Account);
+
+    // Client merges host's signed records into client's PeersStore.
+    let client_merged = merge_account_peers(
+        &client_account.account_id(),
+        &mut client_state.peers,
+        &outcome.welcome.account_peers,
+    )
+    .unwrap();
+    assert!(client_merged >= 1);
+    assert!(client_state.peers.get("lab-box").is_some());
+
+    // Host must now contain "build-server" in its shared PeersStore.
+    assert!(shared_host_peers.read().await.get("build-server").is_some());
+
+    client_conn.close(b"synced");
+    drop(host_peer);
+
+    // 2. Denylist blocks even a device holding the shared PersonalAccount key.
+    {
+        let mut acl = shared_acl.write().await;
+        acl.deny(client_ep.id());
+    }
+    {
+        let g2 = gate.clone();
+        let h2 = host_ep.clone();
+        let host_task2 = tokio::spawn(async move {
+            let conn = h2.accept_connection(TEST_TIMEOUT).await?.unwrap();
+            host_handshake(conn, &g2).await
+        });
+        let conn2 = client_ep
+            .connect(host_ep.addr(), TEST_TIMEOUT)
+            .await
+            .unwrap();
+        let err = client_handshake_with_options(
+            &conn2,
+            "my-tablet",
+            vec![],
+            ClientHandshakeOptions {
+                account: Some(&client_account),
+                ..Default::default()
+            },
+            TEST_TIMEOUT,
+        )
+        .await
+        .unwrap_err();
+        let _ = host_task2.await;
+        assert!(matches!(
+            err,
+            natmux_net::NetError::RemoteRejected {
+                code: ErrorCode::Unauthorized,
+                ..
+            }
+        ));
+    }
+
+    // 3. v0.1 client (proto_minor: 1, ticket-only Hello) receives proto_minor: 1 Welcome.
+    let ticket = pairing.create_ticket(Role::Terminal, None);
+    let g3 = gate.clone();
+    let h3 = host_ep.clone();
+    let host_task3 = tokio::spawn(async move {
+        let conn = h3.accept_connection(TEST_TIMEOUT).await?.unwrap();
+        host_handshake(conn, &g3).await
+    });
+    let legacy_conn = legacy_ep
+        .connect(host_ep.addr(), TEST_TIMEOUT)
+        .await
+        .unwrap();
+    let mut ctrl = legacy_conn
+        .open_bi_stream(StreamType::Control)
+        .await
+        .unwrap();
+    ctrl.send_control(&ControlFrame::Hello(Hello {
+        proto_minor: 1,
+        client_name: "v01-device".to_owned(),
+        features: vec![],
+        pair_secret: Some(ticket.secret.to_vec()),
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+    let frame = ctrl.recv_control().await.unwrap().unwrap();
+    match frame {
+        ControlFrame::Welcome(w) => {
+            assert_eq!(w.proto_minor, 1);
+            assert!(w.account_peers.is_empty());
+        }
+        other => panic!("expected Welcome, got {other:?}"),
+    }
+    let _legacy_peer = host_task3.await.unwrap().unwrap();
+
+    legacy_conn.close(b"done");
+    legacy_ep.close().await;
+    client_ep.close().await;
     host_ep.close().await;
 }
