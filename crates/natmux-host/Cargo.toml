@@ -11,6 +11,8 @@ bytes.workspace = true
 natmux-net = { path = "../natmux-net" }
 natmux-proto.workspace = true
 portable-pty.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 tracing.workspace = true
