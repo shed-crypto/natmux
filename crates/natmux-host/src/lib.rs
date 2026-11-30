@@ -6,6 +6,7 @@ pub mod audit;
 pub mod autostart;
 pub mod error;
 pub mod exec;
+pub mod fs;
 pub mod ipc;
 pub mod process_tree;
 pub mod pty;
@@ -18,6 +19,7 @@ pub use autostart::{
 };
 pub use error::HostError;
 pub use exec::{ExecSubsystem, decode_output_with_codepage, host_oem_codepage};
+pub use fs::{FsPeerPolicy, FsSubsystem};
 pub use ipc::{
     HostIpcContext, HostIpcEndpoint, HostIpcServer, host_ipc_endpoint, host_pair, host_peers_list,
     host_revoke_peer, host_set_peer_role, host_stop, send_host_request,
