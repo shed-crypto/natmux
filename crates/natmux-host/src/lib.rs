@@ -23,5 +23,5 @@ pub use ipc::{
     host_revoke_peer, host_set_peer_role, host_stop, send_host_request,
 };
 pub use process_tree::{ProcessTreeGuard, is_process_alive, wait_until_process_exits};
-pub use pty::PtySubsystem;
+pub use pty::{PtySession, PtySessionRegistry, PtySubsystem};
 pub use runtime::{HostRuntime, HostShutdownHandle};
