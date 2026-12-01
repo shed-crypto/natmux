@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use natmux_net::{FramedRecvStream, FramedSendStream, ShellsConfig};
+use natmux_net::{
+    AllowlistRule, ExecPolicyConfig, FramedRecvStream, FramedSendStream, ShellsConfig,
+};
 use natmux_proto::ErrorCode;
 use natmux_proto::constants::{
     DEFAULT_EXEC_TIMEOUT_MS, DEFAULT_MAX_EXEC_OUTPUT_BYTES, MAX_CONTROL_FRAME,
@@ -146,11 +148,32 @@ impl ExecSubsystem {
         }
     }
 
-    /// Accepts or rejects an `Exec` stream and runs the command with streaming I/O and timeout.
+    /// Accepts or rejects an `Exec` stream under unrestricted execution policy and runs the command.
     pub async fn handle_stream(
         &self,
         stream_id: u64,
         open: ExecOpen,
+        send: FramedSendStream,
+        recv: FramedRecvStream,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<(), HostError> {
+        self.handle_stream_with_policy(
+            stream_id,
+            open,
+            &ExecPolicyConfig::Allow,
+            send,
+            recv,
+            shutdown,
+        )
+        .await
+    }
+
+    /// Accepts or rejects an `Exec` stream enforcing `policy` and runs the command with streaming I/O.
+    pub async fn handle_stream_with_policy(
+        &self,
+        stream_id: u64,
+        open: ExecOpen,
+        policy: &ExecPolicyConfig,
         mut send: FramedSendStream,
         recv: FramedRecvStream,
         mut shutdown: watch::Receiver<bool>,
@@ -170,6 +193,11 @@ impl ExecSubsystem {
                 return Ok(());
             }
         };
+
+        if let Err((code, msg)) = check_exec_policy(policy, resolved_shell, &open) {
+            send_exec_rejected(&mut send, code, msg).await?;
+            return Ok(());
+        }
 
         let timeout = match parse_exec_timeout(open.timeout_ms) {
             Ok(d) => d,
@@ -703,6 +731,56 @@ async fn send_output_chunk(
     Ok(())
 }
 
+/// Validates an [`ExecOpen`] request against a peer's configured [`ExecPolicyConfig`].
+pub fn check_exec_policy(
+    policy: &ExecPolicyConfig,
+    resolved_shell: ExecShell,
+    open: &ExecOpen,
+) -> Result<(), (ErrorCode, String)> {
+    let rules = match policy {
+        ExecPolicyConfig::Allow => return Ok(()),
+        ExecPolicyConfig::Allowlist(rules) => rules,
+    };
+
+    if resolved_shell != ExecShell::None {
+        return Err((
+            ErrorCode::Forbidden,
+            format!(
+                "exec allowlist requires direct argv execution (`shell = none`), rejected `{}`",
+                resolved_shell.as_str()
+            ),
+        ));
+    }
+
+    let Some((program, args)) = open.argv.split_first() else {
+        return Err((
+            ErrorCode::InvalidArgument,
+            "argv must not be empty when shell = none".to_owned(),
+        ));
+    };
+
+    if rules.iter().any(|rule| matches_rule(rule, program, args)) {
+        return Ok(());
+    }
+
+    Err((
+        ErrorCode::Forbidden,
+        format!("command `{program}` is not permitted by peer exec allowlist"),
+    ))
+}
+
+fn matches_rule(rule: &AllowlistRule, program: &str, args: &[String]) -> bool {
+    let program_matches = if cfg!(windows) {
+        program.eq_ignore_ascii_case(&rule.program)
+    } else {
+        program == rule.program
+    };
+    if !program_matches {
+        return false;
+    }
+    args.len() >= rule.args_prefix.len() && args[..rule.args_prefix.len()] == rule.args_prefix[..]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -752,5 +830,72 @@ mod tests {
         };
         let (code, _) = build_exec_command(ExecShell::None, &invalid_none, &shells).unwrap_err();
         assert_eq!(code, ErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn allowlist_policy_rejects_shells_and_enforces_program_and_prefix() {
+        let policy = ExecPolicyConfig::Allowlist(vec![
+            AllowlistRule {
+                program: "git".to_owned(),
+                args_prefix: vec!["status".to_owned()],
+            },
+            AllowlistRule {
+                program: "cargo".to_owned(),
+                args_prefix: vec!["test".to_owned()],
+            },
+        ]);
+
+        let shell_req = ExecOpen {
+            command: Some("git status".to_owned()),
+            argv: Vec::new(),
+            shell: ExecShell::PowerShell as i32,
+            cwd: None,
+            env: Default::default(),
+            stdin: None,
+            timeout_ms: None,
+            max_output_bytes: None,
+            stream_stdin: false,
+        };
+        assert_eq!(
+            check_exec_policy(&policy, ExecShell::PowerShell, &shell_req)
+                .unwrap_err()
+                .0,
+            ErrorCode::Forbidden
+        );
+
+        let allowed_req = ExecOpen {
+            command: None,
+            argv: vec!["git".to_owned(), "status".to_owned(), "--short".to_owned()],
+            shell: ExecShell::None as i32,
+            cwd: None,
+            env: Default::default(),
+            stdin: None,
+            timeout_ms: None,
+            max_output_bytes: None,
+            stream_stdin: false,
+        };
+        assert!(check_exec_policy(&policy, ExecShell::None, &allowed_req).is_ok());
+
+        let bad_subcmd = ExecOpen {
+            argv: vec!["git".to_owned(), "push".to_owned()],
+            ..allowed_req.clone()
+        };
+        assert_eq!(
+            check_exec_policy(&policy, ExecShell::None, &bad_subcmd)
+                .unwrap_err()
+                .0,
+            ErrorCode::Forbidden
+        );
+
+        let bad_prog = ExecOpen {
+            argv: vec!["rm".to_owned(), "-rf".to_owned(), "/".to_owned()],
+            ..allowed_req
+        };
+        assert_eq!(
+            check_exec_policy(&policy, ExecShell::None, &bad_prog)
+                .unwrap_err()
+                .0,
+            ErrorCode::Forbidden
+        );
     }
 }

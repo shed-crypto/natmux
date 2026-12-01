@@ -2,24 +2,29 @@
 
 //! Host runtime, stream dispatcher, PTY/exec subsystems, local IPC, and autostart for `natmux`.
 
+pub mod audit;
 pub mod autostart;
 pub mod error;
 pub mod exec;
+pub mod fs;
 pub mod ipc;
 pub mod process_tree;
 pub mod pty;
 pub mod runtime;
 
+pub use audit::{AuditEvent, AuditEventKind, AuditLogger};
 pub use autostart::{
     AutostartSpec, AutostartTarget, BackgroundSpawnSpec, disable_autostart, enable_autostart,
     is_autostart_enabled, spawn_background,
 };
 pub use error::HostError;
 pub use exec::{ExecSubsystem, decode_output_with_codepage, host_oem_codepage};
+pub use fs::{FsPeerPolicy, FsSubsystem};
 pub use ipc::{
-    HostIpcContext, HostIpcEndpoint, HostIpcServer, host_ipc_endpoint, host_pair, host_peers_list,
-    host_revoke_peer, host_set_peer_role, host_stop, send_host_request,
+    HostIpcContext, HostIpcEndpoint, HostIpcServer, LocalAttachedPtyStream, host_attach_pty,
+    host_clear_password, host_ipc_endpoint, host_list_sessions, host_pair, host_peers_list,
+    host_revoke_peer, host_set_password, host_set_peer_role, host_stop, send_host_request,
 };
 pub use process_tree::{ProcessTreeGuard, is_process_alive, wait_until_process_exits};
-pub use pty::PtySubsystem;
+pub use pty::{PtySession, PtySessionRegistry, PtySubsystem};
 pub use runtime::{HostRuntime, HostShutdownHandle};
