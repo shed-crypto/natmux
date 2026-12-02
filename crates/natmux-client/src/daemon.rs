@@ -7,13 +7,16 @@ use std::time::{Duration, Instant};
 
 use iroh::RelayUrl;
 use natmux_net::{
-    ClientState, ConfigPaths, EndpointConfig, FramedBiStream, NatmuxEndpoint, init_client_state,
+    ClientState, ConfigPaths, EndpointConfig, FramedBiStream, NatmuxEndpoint, PersonalAccount,
+    init_client_state,
 };
 use natmux_proto::StreamType;
 use natmux_proto::wire::control::OpenAccepted;
 use natmux_proto::wire::local_ipc::{
-    DaemonStatusResponse, ListPeersResponse, PairResponse, PeerConnectionStatus, SavedPeerInfo,
+    AccountStatusResponse, DaemonStatusResponse, ListPeersResponse, PairByPasswordRequest,
+    PairResponse, PeerConnectionStatus, SavedPeerInfo,
 };
+use natmux_proto::wire::pty::PtySessionsList;
 use tokio::sync::{Notify, RwLock, watch};
 use tokio::task::JoinSet;
 use tracing::{debug, warn};
@@ -313,6 +316,102 @@ impl DaemonCore {
         self.pool.pair(ticket, name).await
     }
 
+    pub(crate) async fn handle_pair_by_password(
+        &self,
+        req: &PairByPasswordRequest,
+    ) -> Result<PairResponse, ClientError> {
+        self.pool.pair_by_password(req).await
+    }
+
+    pub(crate) async fn handle_remote_sessions_list(
+        &self,
+        peer: &str,
+    ) -> Result<PtySessionsList, ClientError> {
+        self.pool.list_remote_sessions(peer).await
+    }
+
+    pub(crate) async fn handle_account_init(&self) -> Result<AccountStatusResponse, ClientError> {
+        let state = self.state.read().await;
+        let paths = state.paths.clone();
+        let synced_peers = count_synced_peers(&state);
+        drop(state);
+
+        let (account, token) = PersonalAccount::init(&paths)?;
+        let account_id = account.account_id().to_string();
+        self.pool.set_account(Some(account)).await;
+        {
+            let mut guard = self.state.write().await;
+            guard.config.account_id = Some(account_id.clone());
+        }
+        Ok(AccountStatusResponse {
+            initialized: true,
+            account_id: Some(account_id),
+            key_token: Some(token),
+            synced_peers,
+        })
+    }
+
+    pub(crate) async fn handle_account_login(
+        &self,
+        key_or_phrase: &str,
+    ) -> Result<AccountStatusResponse, ClientError> {
+        let state = self.state.read().await;
+        let paths = state.paths.clone();
+        let synced_peers = count_synced_peers(&state);
+        drop(state);
+
+        let account = PersonalAccount::login(&paths, key_or_phrase)?;
+        let account_id = account.account_id().to_string();
+        let token = account.export_token();
+        self.pool.set_account(Some(account)).await;
+        {
+            let mut guard = self.state.write().await;
+            guard.config.account_id = Some(account_id.clone());
+        }
+        Ok(AccountStatusResponse {
+            initialized: true,
+            account_id: Some(account_id),
+            key_token: Some(token),
+            synced_peers,
+        })
+    }
+
+    pub(crate) async fn handle_account_status(&self) -> Result<AccountStatusResponse, ClientError> {
+        let state = self.state.read().await;
+        let synced_peers = count_synced_peers(&state);
+        let account = PersonalAccount::load(&state.paths)?;
+        drop(state);
+
+        match account {
+            Some(acc) => Ok(AccountStatusResponse {
+                initialized: true,
+                account_id: Some(acc.account_id().to_string()),
+                key_token: Some(acc.export_token()),
+                synced_peers,
+            }),
+            None => Ok(AccountStatusResponse {
+                initialized: false,
+                account_id: None,
+                key_token: None,
+                synced_peers,
+            }),
+        }
+    }
+
+    pub(crate) async fn handle_account_logout(&self) -> Result<(), ClientError> {
+        let state = self.state.read().await;
+        let paths = state.paths.clone();
+        drop(state);
+
+        PersonalAccount::logout(&paths)?;
+        self.pool.set_account(None).await;
+        {
+            let mut guard = self.state.write().await;
+            guard.config.account_id = None;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn handle_forget(&self, name: &str) -> Result<(), ClientError> {
         let (removed, still_referenced) = {
             let mut state = self.state.write().await;
@@ -494,4 +593,14 @@ fn default_client_name() -> String {
                 .filter(|s| !s.trim().is_empty())
         })
         .unwrap_or_else(|| "natmux-client".to_owned())
+}
+
+fn count_synced_peers(state: &ClientState) -> u32 {
+    let count = state
+        .peers
+        .peers
+        .values()
+        .filter(|p| p.account_synced)
+        .count();
+    u32::try_from(count).unwrap_or(u32::MAX)
 }
