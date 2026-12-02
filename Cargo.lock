@@ -1982,6 +1982,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "natmux-mcp"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "natmux-client",
+ "natmux-host",
+ "natmux-proto",
+ "prost",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "natmux-net"
 version = "0.1.0"
 dependencies = [
