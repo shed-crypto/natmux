@@ -16,3 +16,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "rt-multi-thread", "time"] }
 tracing.workspace = true
+
+[dev-dependencies]
+natmux-net = { path = "../natmux-net" }
+tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "sync", "time"] }
