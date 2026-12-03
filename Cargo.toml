@@ -5,6 +5,7 @@ members = [
     "crates/natmux-net",
     "crates/natmux-host",
     "crates/natmux-client",
+    "crates/natmux-mcp",
     "crates/natmux-cli",
 ]
 

@@ -7,11 +7,14 @@ use std::time::{Duration, Instant};
 use bytes::BytesMut;
 use natmux_net::ConfigPaths;
 use natmux_proto::wire::local_ipc::{
-    DaemonStatusResponse, ForgetRequest, ListPeersRequest, ListPeersResponse, LocalIpcFrame,
-    LocalRequest, LocalResponse, OpenStreamRequest, PairRequest, PairResponse, RenameRequest,
+    AccountInitRequest, AccountLoginRequest, AccountLogoutRequest, AccountStatusRequest,
+    AccountStatusResponse, DaemonStatusResponse, ForgetRequest, ListPeersRequest,
+    ListPeersResponse, LocalIpcFrame, LocalRequest, LocalResponse, OpenStreamRequest,
+    PairByPasswordRequest, PairRequest, PairResponse, RemoteSessionsListRequest, RenameRequest,
     SetAddrRequest, ShutdownRequest, StatusRequest, StreamOpenedResponse, local_request,
     local_response,
 };
+use natmux_proto::wire::pty::PtySessionsList;
 use natmux_proto::{ErrorCode, FrameDecoder, RawFrame, StreamType};
 use tokio::io::{AsyncWriteExt, ReadHalf, WriteHalf};
 
@@ -96,6 +99,79 @@ impl DaemonClient {
         match self.rpc(req).await? {
             local_response::Kind::Paired(paired) => Ok(paired),
             other => Err(unexpected_kind("Paired", &other)),
+        }
+    }
+
+    /// Pairs with a remote host using its endpoint ID and reusable host password.
+    pub async fn pair_by_password(
+        &self,
+        endpoint_id: &str,
+        password: &str,
+        name: Option<&str>,
+        relay_url: Option<&str>,
+        direct_addrs: Vec<String>,
+    ) -> Result<PairResponse, ClientError> {
+        let req = LocalRequest::new(local_request::Kind::PairByPassword(PairByPasswordRequest {
+            endpoint_id: endpoint_id.to_owned(),
+            password: password.to_owned(),
+            name: name.map(ToOwned::to_owned),
+            relay_url: relay_url.map(ToOwned::to_owned),
+            direct_addrs,
+        }));
+        match self.rpc(req).await? {
+            local_response::Kind::Paired(paired) => Ok(paired),
+            other => Err(unexpected_kind("Paired", &other)),
+        }
+    }
+
+    /// Initializes a new personal Ed25519 account identity via the running client daemon.
+    pub async fn account_init(&self) -> Result<AccountStatusResponse, ClientError> {
+        let req = LocalRequest::new(local_request::Kind::AccountInit(AccountInitRequest {}));
+        match self.rpc(req).await? {
+            local_response::Kind::AccountStatus(status) => Ok(status),
+            other => Err(unexpected_kind("AccountStatus", &other)),
+        }
+    }
+
+    /// Imports an existing `natmux-acc1...` token or recovery phrase into the daemon's state.
+    pub async fn account_login(
+        &self,
+        key_or_phrase: &str,
+    ) -> Result<AccountStatusResponse, ClientError> {
+        let req = LocalRequest::new(local_request::Kind::AccountLogin(AccountLoginRequest {
+            key_or_phrase: key_or_phrase.to_owned(),
+        }));
+        match self.rpc(req).await? {
+            local_response::Kind::AccountStatus(status) => Ok(status),
+            other => Err(unexpected_kind("AccountStatus", &other)),
+        }
+    }
+
+    /// Queries the current personal account configuration status.
+    pub async fn account_status(&self) -> Result<AccountStatusResponse, ClientError> {
+        let req = LocalRequest::new(local_request::Kind::AccountStatus(AccountStatusRequest {}));
+        match self.rpc(req).await? {
+            local_response::Kind::AccountStatus(status) => Ok(status),
+            other => Err(unexpected_kind("AccountStatus", &other)),
+        }
+    }
+
+    /// Removes the local personal account identity.
+    pub async fn account_logout(&self) -> Result<(), ClientError> {
+        let req = LocalRequest::new(local_request::Kind::AccountLogout(AccountLogoutRequest {}));
+        expect_ok(self.rpc(req).await?)
+    }
+
+    /// Lists active and detached PTY sessions on a saved or explicit remote host.
+    pub async fn remote_sessions_list(&self, peer: &str) -> Result<PtySessionsList, ClientError> {
+        let req = LocalRequest::new(local_request::Kind::RemoteSessionsList(
+            RemoteSessionsListRequest {
+                peer: peer.to_owned(),
+            },
+        ));
+        match self.rpc(req).await? {
+            local_response::Kind::Sessions(list) => Ok(list),
+            other => Err(unexpected_kind("Sessions", &other)),
         }
     }
 
