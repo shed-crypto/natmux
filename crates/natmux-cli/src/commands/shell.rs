@@ -273,11 +273,11 @@ where
     }
 }
 
-fn contains_dsr_query(bytes: &[u8]) -> bool {
+pub(crate) fn contains_dsr_query(bytes: &[u8]) -> bool {
     bytes.windows(4).any(|w| w == b"\x1b[6n")
 }
 
-fn strip_dsr_query(bytes: &[u8]) -> Vec<u8> {
+pub(crate) fn strip_dsr_query(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -291,7 +291,7 @@ fn strip_dsr_query(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-fn cursor_position_report() -> Vec<u8> {
+pub(crate) fn cursor_position_report() -> Vec<u8> {
     if std::io::stdout().is_terminal()
         && let Ok((col, row)) = crossterm::cursor::position()
     {
@@ -300,7 +300,7 @@ fn cursor_position_report() -> Vec<u8> {
     b"\x1b[1;1R".to_vec()
 }
 
-fn initial_terminal_size(is_tty: bool) -> (u16, u16) {
+pub(crate) fn initial_terminal_size(is_tty: bool) -> (u16, u16) {
     if is_tty
         && let Ok((cols, rows)) = crossterm::terminal::size()
         && cols > 0
@@ -311,7 +311,7 @@ fn initial_terminal_size(is_tty: bool) -> (u16, u16) {
     (DEFAULT_COLS, DEFAULT_ROWS)
 }
 
-fn spawn_crossterm_reader(tx: mpsc::Sender<ShellInputEvent>, stop: Arc<AtomicBool>) {
+pub(crate) fn spawn_crossterm_reader(tx: mpsc::Sender<ShellInputEvent>, stop: Arc<AtomicBool>) {
     std::thread::spawn(move || {
         while !stop.load(Ordering::Acquire) {
             match event::poll(EVENT_POLL_INTERVAL) {
@@ -350,7 +350,7 @@ fn spawn_crossterm_reader(tx: mpsc::Sender<ShellInputEvent>, stop: Arc<AtomicBoo
     });
 }
 
-fn spawn_piped_stdin_reader(tx: mpsc::Sender<ShellInputEvent>) {
+pub(crate) fn spawn_piped_stdin_reader(tx: mpsc::Sender<ShellInputEvent>) {
     tokio::spawn(async move {
         let mut stdin = tokio::io::stdin();
         let mut buf = vec![0u8; STDIN_READ_BUF_BYTES];
@@ -489,14 +489,14 @@ fn csi_tilde_key(code: u8, mods: KeyModifiers) -> Vec<u8> {
     }
 }
 
-struct RawTerminalGuard {
+pub(crate) struct RawTerminalGuard {
     enabled: bool,
     #[cfg(windows)]
     win_state: Option<win_vt::ConsoleModeState>,
 }
 
 impl RawTerminalGuard {
-    fn enter(is_tty: bool) -> Result<Self, CliError> {
+    pub(crate) fn enter(is_tty: bool) -> Result<Self, CliError> {
         if !is_tty {
             return Ok(Self {
                 enabled: false,

@@ -4,14 +4,35 @@ use natmux_proto::wire::local_ipc::{DaemonStatusResponse, ListPeersResponse};
 use serde::Serialize;
 
 use crate::cli::{ForgetArgs, PairArgs, PeersArgs, PeersCommand, RenameArgs, StatusArgs};
+use crate::commands::host::read_password_prompt;
 use crate::context::Context;
 use crate::error::CliError;
 use crate::output::emit;
 
-/// Pairs with a host using a one-time ticket and saves it under a local alias.
+/// Pairs with a host using a one-time ticket or endpoint ID + password and saves a local alias.
 pub async fn pair(ctx: &Context, args: PairArgs) -> Result<i32, CliError> {
     let client = ctx.daemon().await?;
-    let paired = client.pair(&args.ticket, args.name.as_deref()).await?;
+    let paired = if let Some(ticket) = args.ticket {
+        client.pair(&ticket, args.name.as_deref()).await?
+    } else if let Some(endpoint_id) = args.id {
+        let password = match args.password {
+            Some(pw) if !pw.is_empty() => pw,
+            Some(_) | None => read_password_prompt("Host password: ")?,
+        };
+        client
+            .pair_by_password(
+                &endpoint_id,
+                &password,
+                args.name.as_deref(),
+                args.relay.as_deref(),
+                args.addrs,
+            )
+            .await?
+    } else {
+        return Err(CliError::InvalidArgument(
+            "provide either a `natmux1...` pairing ticket or `--id <ENDPOINT_ID>`".to_owned(),
+        ));
+    };
     emit(
         ctx.format,
         &PairReport {
