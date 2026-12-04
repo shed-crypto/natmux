@@ -51,6 +51,14 @@ pub enum Commands {
     Shell(ShellArgs),
     /// Execute a non-interactive command on a remote host.
     Exec(ExecArgs),
+    /// List active and detached PTY sessions on a remote host.
+    Sessions(SessionsArgs),
+    /// Copy files or directories between the local machine and a remote host.
+    Cp(CpArgs),
+    /// List remote directory entries on a paired host.
+    Ls(LsArgs),
+    /// Start an MCP JSON-RPC 2.0 stdio server proxying to a remote host.
+    Mcp(McpArgs),
 }
 
 /// Arguments for `natmux account`.
@@ -314,6 +322,65 @@ pub struct ShellArgs {
     /// Named shell profile configured on the host (e.g. `pwsh`, `cmd`, `wsl`, `bash`).
     #[arg(long = "type", value_name = "PROFILE")]
     pub shell_type: Option<String>,
+
+    /// Existing remote PTY session ID to reattach to instead of spawning a new shell.
+    #[arg(long, value_name = "SESSION_ID")]
+    pub attach: Option<String>,
+
+    /// Observe session output without sending keyboard input or resize events.
+    #[arg(long)]
+    pub read_only: bool,
+}
+
+/// Arguments for `natmux sessions`.
+#[derive(Debug, Args)]
+pub struct SessionsArgs {
+    /// Target saved host alias or endpoint ID.
+    pub host: String,
+}
+
+/// Arguments for `natmux cp`.
+#[derive(Debug, Args)]
+pub struct CpArgs {
+    /// Copy directories recursively.
+    #[arg(short = 'r', long)]
+    pub recursive: bool,
+
+    /// Do not overwrite existing destination files.
+    #[arg(short = 'n', long)]
+    pub no_clobber: bool,
+
+    /// Follow symbolic links while copying directories recursively.
+    #[arg(short = 'L', long)]
+    pub follow_symlinks: bool,
+
+    /// Source local path or `<host>:<remote_path>`.
+    pub src: String,
+
+    /// Destination local path or `<host>:<remote_path>`.
+    pub dst: String,
+}
+
+/// Arguments for `natmux ls`.
+#[derive(Debug, Args)]
+pub struct LsArgs {
+    /// Remote target in `<host>:<remote_path>` form.
+    pub target: String,
+
+    /// Pagination cursor returned by a previous listing response.
+    #[arg(long, value_name = "CURSOR")]
+    pub cursor: Option<String>,
+
+    /// Maximum number of directory entries to return.
+    #[arg(long, value_name = "LIMIT")]
+    pub limit: Option<u32>,
+}
+
+/// Arguments for `natmux mcp`.
+#[derive(Debug, Args)]
+pub struct McpArgs {
+    /// Target saved host alias or endpoint ID.
+    pub host: String,
 }
 
 /// Arguments for `natmux exec`.
@@ -609,6 +676,79 @@ mod tests {
                 assert_eq!(args.relay.as_deref(), Some("https://relay.example.com"));
                 assert_eq!(args.addrs, vec!["127.0.0.1:47800"]);
             }
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_sessions_shell_attach_cp_ls_and_mcp_commands() {
+        let cli = Cli::try_parse_from(["natmux", "sessions", "home-pc"]).unwrap();
+        match cli.command {
+            Commands::Sessions(args) => assert_eq!(args.host, "home-pc"),
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "natmux",
+            "shell",
+            "home-pc",
+            "--attach",
+            "pty-4",
+            "--read-only",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Shell(args) => {
+                assert_eq!(args.host, "home-pc");
+                assert_eq!(args.attach.as_deref(), Some("pty-4"));
+                assert!(args.read_only);
+            }
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "natmux",
+            "cp",
+            "-r",
+            "-n",
+            "-L",
+            "./local-dir",
+            "home-pc:workspace/dir",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Cp(args) => {
+                assert!(args.recursive);
+                assert!(args.no_clobber);
+                assert!(args.follow_symlinks);
+                assert_eq!(args.src, "./local-dir");
+                assert_eq!(args.dst, "home-pc:workspace/dir");
+            }
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "natmux",
+            "ls",
+            "home-pc:workspace",
+            "--cursor",
+            "next-1",
+            "--limit",
+            "50",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Ls(args) => {
+                assert_eq!(args.target, "home-pc:workspace");
+                assert_eq!(args.cursor.as_deref(), Some("next-1"));
+                assert_eq!(args.limit, Some(50));
+            }
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["natmux", "mcp", "home-pc"]).unwrap();
+        match cli.command {
+            Commands::Mcp(args) => assert_eq!(args.host, "home-pc"),
             other => panic!("unexpected parsed command: {other:?}"),
         }
     }

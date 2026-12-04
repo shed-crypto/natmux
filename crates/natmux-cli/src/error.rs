@@ -2,6 +2,7 @@
 
 use natmux_client::ClientError;
 use natmux_host::HostError;
+use natmux_mcp::McpError;
 use natmux_net::NetError;
 use natmux_proto::{ErrorCode, ProtoError};
 
@@ -22,6 +23,10 @@ pub enum CliError {
     /// Client daemon, connection pool, or IPC failure.
     #[error(transparent)]
     Client(#[from] ClientError),
+
+    /// MCP server or tool execution failure.
+    #[error(transparent)]
+    Mcp(#[from] McpError),
 
     /// Network, ticket, key, or configuration failure.
     #[error(transparent)]
@@ -67,6 +72,7 @@ impl CliError {
         match self {
             Self::Host(err) => Some(err.error_code()),
             Self::Client(err) => Some(err.error_code()),
+            Self::Mcp(err) => err.protocol_code(),
             Self::Net(err) => err.error_code(),
             Self::Proto(ProtoError::LimitExceeded { .. }) => Some(ErrorCode::LimitExceeded),
             Self::Proto(ProtoError::UnknownStreamType(_)) => Some(ErrorCode::Unsupported),

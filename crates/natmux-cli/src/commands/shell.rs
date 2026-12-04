@@ -144,7 +144,8 @@ pub async fn run(ctx: &Context, args: ShellArgs) -> Result<i32, CliError> {
         rows: u32::from(rows),
         cwd: None,
         env: BTreeMap::new(),
-        ..Default::default()
+        attach_session_id: args.attach,
+        read_only: args.read_only,
     };
 
     let client = ctx.daemon().await?;
@@ -165,7 +166,8 @@ pub async fn run(ctx: &Context, args: ShellArgs) -> Result<i32, CliError> {
     let mut stdout = tokio::io::stdout();
     // Always answer ConPTY's initial ESC[6n DSR query because crossterm's Win32 event reader
     // does not forward local console DSR responses back into input events.
-    let res = run_pty_bridge(ipc_stream, input_rx, &mut stdout, true).await;
+    let res =
+        run_pty_bridge_with_options(ipc_stream, input_rx, &mut stdout, true, args.read_only).await;
     stop_flag.store(true, Ordering::Release);
     res
 }
@@ -174,9 +176,24 @@ pub async fn run(ctx: &Context, args: ShellArgs) -> Result<i32, CliError> {
 /// [`DetachDetector`] (`Enter ~ .`) and forwarding [`PtyResize`] frames.
 pub async fn run_pty_bridge<W>(
     ipc_stream: ClientIpcStream,
+    input_rx: mpsc::Receiver<ShellInputEvent>,
+    output: &mut W,
+    auto_reply_dsr: bool,
+) -> Result<i32, CliError>
+where
+    W: AsyncWrite + Unpin,
+{
+    run_pty_bridge_with_options(ipc_stream, input_rx, output, auto_reply_dsr, false).await
+}
+
+/// Bridges an opened `Pty` [`ClientIpcStream`] with `input_rx` and `output`, optionally
+/// suppressing keyboard input and resize events when `read_only` is true.
+pub async fn run_pty_bridge_with_options<W>(
+    ipc_stream: ClientIpcStream,
     mut input_rx: mpsc::Receiver<ShellInputEvent>,
     output: &mut W,
     auto_reply_dsr: bool,
+    read_only: bool,
 ) -> Result<i32, CliError>
 where
     W: AsyncWrite + Unpin,
@@ -220,8 +237,23 @@ where
                                 .map_err(|e| CliError::io("flush terminal output", e))?;
                         }
                     }
+                    PtyFrame::Snapshot(snap) => {
+                        if !snap.screen_ansi.is_empty() {
+                            output
+                                .write_all(&snap.screen_ansi)
+                                .await
+                                .map_err(|e| CliError::io("write PTY snapshot", e))?;
+                            output
+                                .flush()
+                                .await
+                                .map_err(|e| CliError::io("flush PTY snapshot", e))?;
+                        }
+                    }
                     PtyFrame::Exit(exit) => {
                         return Ok(exit.code);
+                    }
+                    PtyFrame::Close => {
+                        return Ok(0);
                     }
                     PtyFrame::Rejected(rej) => {
                         return Err(CliError::TransportAuth(format!(
@@ -241,7 +273,7 @@ where
                 match maybe_ev {
                     Some(ShellInputEvent::Data(bytes)) => {
                         let outcome = detector.feed(&bytes);
-                        if !outcome.forward.is_empty() {
+                        if !read_only && !outcome.forward.is_empty() {
                             for chunk in outcome.forward.chunks(MAX_PTY_FRAME) {
                                 let frame = PtyFrame::Data(Bytes::copy_from_slice(chunk))
                                     .encode_to_bytes()?;
@@ -249,13 +281,13 @@ where
                             }
                         }
                         if outcome.detach {
-                            let close = PtyFrame::Close.encode_to_bytes()?;
-                            let _ = ipc_tx.send_encoded(&close).await;
+                            let detach = PtyFrame::Detach.encode_to_bytes()?;
+                            let _ = ipc_tx.send_encoded(&detach).await;
                             return Ok(0);
                         }
                     }
                     Some(ShellInputEvent::Resize { cols, rows }) => {
-                        if cols > 0 && rows > 0 {
+                        if !read_only && cols > 0 && rows > 0 {
                             let frame = PtyFrame::Resize(PtyResize {
                                 cols: u32::from(cols),
                                 rows: u32::from(rows),
