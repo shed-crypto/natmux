@@ -14,6 +14,7 @@ bytes.workspace = true
 clap = { workspace = true, features = ["env"] }
 crossterm.workspace = true
 natmux-client = { path = "../natmux-client" }
+natmux-mcp = { path = "../natmux-mcp" }
 natmux-host = { path = "../natmux-host" }
 natmux-net = { path = "../natmux-net" }
 natmux-proto.workspace = true
