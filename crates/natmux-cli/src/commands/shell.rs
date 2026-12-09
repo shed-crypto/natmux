@@ -13,7 +13,7 @@ use natmux_proto::StreamType;
 use natmux_proto::constants::MAX_PTY_FRAME;
 use natmux_proto::wire::pty::{PtyFrame, PtyOpen, PtyResize};
 use prost::Message;
-use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 use crate::cli::ShellArgs;
@@ -383,27 +383,31 @@ pub(crate) fn spawn_crossterm_reader(tx: mpsc::Sender<ShellInputEvent>, stop: Ar
 }
 
 pub(crate) fn spawn_piped_stdin_reader(tx: mpsc::Sender<ShellInputEvent>) {
-    tokio::spawn(async move {
-        let mut stdin = tokio::io::stdin();
-        let mut buf = vec![0u8; STDIN_READ_BUF_BYTES];
-        loop {
-            match stdin.read(&mut buf).await {
-                Ok(0) | Err(_) => {
-                    let _ = tx.send(ShellInputEvent::Eof).await;
-                    break;
-                }
-                Ok(n) => {
-                    if tx
-                        .send(ShellInputEvent::Data(buf[..n].to_vec()))
-                        .await
-                        .is_err()
-                    {
+    // Use an OS thread rather than `tokio::io::stdin()` so a still-open stdin pipe does not
+    // stall async runtime shutdown after the remote shell detaches or exits.
+    let _ = std::thread::Builder::new()
+        .name("natmux-shell-stdin".to_owned())
+        .spawn(move || {
+            use std::io::Read;
+            let mut stdin = std::io::stdin().lock();
+            let mut buf = vec![0u8; STDIN_READ_BUF_BYTES];
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) | Err(_) => {
+                        let _ = tx.blocking_send(ShellInputEvent::Eof);
                         break;
+                    }
+                    Ok(n) => {
+                        if tx
+                            .blocking_send(ShellInputEvent::Data(buf[..n].to_vec()))
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
                 }
             }
-        }
-    });
+        });
 }
 
 /// Converts a `crossterm` [`KeyEvent`] into raw VT100/xterm terminal input bytes.

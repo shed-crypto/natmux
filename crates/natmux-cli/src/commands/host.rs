@@ -10,7 +10,7 @@ use natmux_host::{
     enable_autostart, host_attach_pty, host_clear_password, host_pair, host_peers_list,
     host_revoke_peer, host_set_password, host_set_peer_role, host_stop, spawn_background,
 };
-use natmux_net::{EndpointConfig, init_host_state, parse_duration, render_qr_ascii};
+use natmux_net::{EndpointConfig, init_host_state, parse_duration, render_qr_compact};
 use natmux_proto::constants::{MAX_PTY_FRAME, PAIR_TTL_SECS};
 use natmux_proto::wire::local_ipc::{HostPeersListRequest, LocalRequest, local_request};
 use natmux_proto::wire::pty::{PtyFrame, PtyResize};
@@ -203,13 +203,20 @@ async fn pair_host(ctx: &Context, args: HostPairArgs) -> Result<(), CliError> {
     };
 
     let response = host_pair(&ctx.paths, args.role.into(), Some(ttl_secs)).await?;
-    let text = format!(
-        "{}\n{}\nRole: {} (single use, expires in {ttl_secs}s)\nPair on the client with: natmux pair {}",
-        render_qr_ascii(&response.ticket)?,
-        response.ticket,
-        response.role,
-        response.ticket
-    );
+    let text = if args.no_qr {
+        format!(
+            "{}\nRole: {} (single use, expires in {ttl_secs}s)\nPair on the client with: natmux pair {}",
+            response.ticket, response.role, response.ticket
+        )
+    } else {
+        format!(
+            "{}\n{}\nRole: {} (single use, expires in {ttl_secs}s)\nPair on the client with: natmux pair {}",
+            render_qr_compact(&response.ticket)?,
+            response.ticket,
+            response.role,
+            response.ticket
+        )
+    };
     emit(
         ctx.format,
         &PairTicket {

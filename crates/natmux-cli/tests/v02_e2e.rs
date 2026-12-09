@@ -806,3 +806,73 @@ fn e2e_v02_mcp_stdio_child_process() {
     let status = child.wait().unwrap();
     assert!(status.success(), "mcp server exited with {status}");
 }
+
+#[test]
+fn e2e_v02_exec_exits_with_open_stdin_pipe_and_host_pair_qr_flags() {
+    let host = ManagedNode::new("qr-stdin-host", NodeKind::Host);
+    let client = ManagedNode::new("qr-stdin-client", NodeKind::Daemon);
+    let (_host_id, _host_addr, ticket) = start_loopback_host_and_probe(&host, "terminal");
+    client.run_ok_json(&["--json", "pair", &ticket, "--name", "open-stdin-box"]);
+
+    // 1. Default text `host pair` emits a compact QR code and `--no-qr` omits it completely.
+    let qr_out = host.run(&["host", "pair"]);
+    assert!(qr_out.status.success());
+    let qr_text = String::from_utf8_lossy(&qr_out.stdout);
+    let qr_lines = qr_text.lines().count();
+    assert!(
+        qr_lines <= 38,
+        "expected compact QR output <= 38 lines, got {qr_lines}:\n{qr_text}"
+    );
+
+    let no_qr_out = host.run(&["host", "pair", "--no-qr"]);
+    assert!(no_qr_out.status.success());
+    let no_qr_text = String::from_utf8_lossy(&no_qr_out.stdout);
+    assert!(
+        no_qr_text.lines().count() <= 4,
+        "expected `--no-qr` to omit QR block, got:\n{no_qr_text}"
+    );
+
+    // 2. `natmux exec` must exit immediately after the remote command completes even when the
+    // caller keeps the write end of stdin open without sending EOF.
+    let mut cmd = Command::new(natmux_bin());
+    cmd.arg("--config-dir")
+        .arg(client.path())
+        .args([
+            "--json",
+            "exec",
+            "open-stdin-box",
+            "--",
+            if cfg!(windows) { "cmd" } else { "sh" },
+            if cfg!(windows) { "/C" } else { "-c" },
+            "echo OPEN_STDIN_OK",
+        ])
+        .env("NATMUX_LOOPBACK", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn natmux exec");
+    let _open_stdin = child.stdin.take().expect("keep stdin open");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll natmux exec child") {
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "natmux exec hung waiting on open stdin after remote command finished"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert!(status.success(), "natmux exec exited with {status}");
+    drop(_open_stdin);
+    let out = child.wait_with_output().expect("collect exec output");
+    let json = parse_stdout_json(&out);
+    assert_eq!(json["exit_code"], 0);
+    assert!(
+        json["stdout"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("OPEN_STDIN_OK")
+    );
+}
