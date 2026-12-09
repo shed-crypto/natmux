@@ -185,6 +185,12 @@ impl PairingTicket {
         let encoded = self.encode()?;
         render_qr_ascii(&encoded)
     }
+
+    /// Encodes the ticket and renders a compact Unicode half-block QR code for terminal output.
+    pub fn to_qr_compact(&self) -> Result<String, NetError> {
+        let encoded = self.encode()?;
+        render_qr_compact(&encoded)
+    }
 }
 
 /// Renders an ASCII QR code for any ticket string using `#` and space characters.
@@ -196,6 +202,21 @@ pub fn render_qr_ascii(ticket: &str) -> Result<String, NetError> {
         .dark_color('#')
         .quiet_zone(true)
         .module_dimensions(2, 1)
+        .build();
+    Ok(rendered)
+}
+
+/// Renders a compact terminal QR code using Unicode half-blocks (`▀`, `▄`, `█`, ` `),
+/// reducing height and width roughly by half compared to [`render_qr_ascii`].
+pub fn render_qr_compact(ticket: &str) -> Result<String, NetError> {
+    use qrcode::render::unicode::Dense1x2;
+
+    let code = QrCode::new(ticket.as_bytes()).map_err(|e| NetError::QrRender(e.to_string()))?;
+    let rendered = code
+        .render::<Dense1x2>()
+        .dark_color(Dense1x2::Dark)
+        .light_color(Dense1x2::Light)
+        .quiet_zone(true)
         .build();
     Ok(rendered)
 }

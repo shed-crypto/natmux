@@ -34,4 +34,4 @@ pub use pairing::{CreatedPairing, PairingManager};
 pub use password::{
     PasswordAuthManager, clear_host_password, hash_password, set_host_password, verify_password,
 };
-pub use ticket::{PairingTicket, render_qr_ascii};
+pub use ticket::{PairingTicket, render_qr_ascii, render_qr_compact};
