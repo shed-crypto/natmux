@@ -68,6 +68,7 @@ struct PtySessionState {
 pub struct PtySession {
     session_id: String,
     profile: String,
+    owner_peer_key: Option<[u8; 32]>,
     state: Mutex<PtySessionState>,
     in_tx: Mutex<Option<mpsc::Sender<Bytes>>>,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
@@ -412,6 +413,20 @@ impl PtySessionRegistry {
         guard.len()
     }
 
+    /// Returns the number of live (active or detached) sessions owned by `peer_key`.
+    #[must_use]
+    pub fn live_count_for_peer(&self, peer_key: &[u8; 32]) -> usize {
+        let mut guard = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|_, s| !s.is_finished());
+        guard
+            .values()
+            .filter(|s| s.owner_peer_key.as_ref() == Some(peer_key))
+            .count()
+    }
+
     /// Terminates every active or detached PTY session immediately (used on host shutdown).
     pub fn shutdown_all(&self) {
         let drained = {
@@ -569,10 +584,33 @@ impl PtySubsystem {
 
     /// Accepts or rejects a `Pty` stream (spawning a new session or reattaching to an existing one)
     /// and bridges `PtyFrame`s until exit, close, detach, or connection shutdown.
+    /// Handles a single bidirectional PTY stream until EOF or shutdown.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HostError`] if framing fails or the PTY backend encounters an unrecoverable I/O error.
     pub async fn handle_stream(
         &self,
         stream_id: u64,
         open: PtyOpen,
+        send: FramedSendStream,
+        recv: FramedRecvStream,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<(), HostError> {
+        self.handle_stream_for_peer(stream_id, open, None, send, recv, shutdown)
+            .await
+    }
+
+    /// Handles a single bidirectional PTY stream on behalf of an optional peer key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HostError`] if framing fails or the PTY backend encounters an unrecoverable I/O error.
+    pub async fn handle_stream_for_peer(
+        &self,
+        stream_id: u64,
+        open: PtyOpen,
+        owner_peer_key: Option<[u8; 32]>,
         mut send: FramedSendStream,
         recv: FramedRecvStream,
         shutdown: watch::Receiver<bool>,
@@ -648,7 +686,7 @@ impl PtySubsystem {
             }
         };
 
-        let session = self.start_session(profile_name, size, spawned);
+        let session = self.start_session(profile_name, size, spawned, owner_peer_key);
         let sub = match session.subscribe(size.cols, size.rows, open.read_only, false) {
             Ok(sub) => sub,
             Err((code, msg)) => {
@@ -709,6 +747,7 @@ impl PtySubsystem {
         profile_name: &str,
         size: PtySize,
         spawned: SpawnedPty,
+        owner_peer_key: Option<[u8; 32]>,
     ) -> Arc<PtySession> {
         let session_id = self.registry.allocate_session_id();
         let (out_tx, mut out_rx) = mpsc::channel::<Bytes>(PTY_RAW_CHANNEL_CAPACITY);
@@ -721,6 +760,7 @@ impl PtySubsystem {
         let session = Arc::new(PtySession {
             session_id,
             profile: profile_name.to_owned(),
+            owner_peer_key,
             state: Mutex::new(PtySessionState {
                 parser: vt100::Parser::new(size.rows, size.cols, 0),
                 cols: size.cols,
@@ -1278,6 +1318,7 @@ mod tests {
         let session = PtySession {
             session_id: "pty-1".to_owned(),
             profile: "pwsh".to_owned(),
+            owner_peer_key: None,
             state: Mutex::new(PtySessionState {
                 parser: vt100::Parser::new(40, 120, 0),
                 cols: 120,

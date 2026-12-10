@@ -559,6 +559,21 @@ async fn dispatch_pty_stream(
         return;
     };
 
+    let is_new_session = open
+        .attach_session_id
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(str::is_empty);
+    if is_new_session && ctx.pty.registry().live_count_for_peer(&peer_key) >= ctx.limits.max_pty {
+        let _ = send_pty_rejected(
+            &mut send,
+            ErrorCode::LimitExceeded,
+            "maximum concurrent PTY sessions per peer exceeded",
+        )
+        .await;
+        return;
+    }
+
     ctx.audit.record(
         Some(&peer_ctx.id),
         Some(&peer_ctx.name),
@@ -573,7 +588,7 @@ async fn dispatch_pty_stream(
 
     if let Err(err) = ctx
         .pty
-        .handle_stream(stream_id, open, send, recv, cancel_rx)
+        .handle_stream_for_peer(stream_id, open, Some(peer_key), send, recv, cancel_rx)
         .await
     {
         warn!(stream_id, error = %err, "PTY stream terminated with error");
