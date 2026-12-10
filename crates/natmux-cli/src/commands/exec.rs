@@ -12,7 +12,6 @@ use natmux_proto::constants::MAX_CONTROL_FRAME;
 use natmux_proto::wire::exec::{ExecExit, ExecFrame, ExecOpen, ExecShell};
 use prost::Message;
 use serde::Serialize;
-use tokio::io::AsyncReadExt;
 
 use crate::cli::ExecArgs;
 use crate::context::Context;
@@ -120,27 +119,43 @@ pub fn build_exec_open(args: &ExecArgs) -> Result<ExecOpen, CliError> {
 }
 
 async fn forward_local_stdin(mut ipc_tx: ClientIpcSend) {
-    let mut stdin = tokio::io::stdin();
-    let mut buf = vec![0u8; STDIN_CHUNK_BYTES];
-    loop {
-        match stdin.read(&mut buf).await {
-            Ok(0) => {
-                if let Ok(eof) = ExecFrame::StdinEof.encode_to_bytes() {
-                    let _ = ipc_tx.send_encoded(&eof).await;
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+    // Read stdin on a dedicated OS thread rather than `tokio::io::stdin()` so a still-open pipe
+    // never blocks `tokio::runtime::Runtime` teardown once the remote command has exited.
+    let _ = std::thread::Builder::new()
+        .name("natmux-exec-stdin".to_owned())
+        .spawn(move || {
+            use std::io::Read;
+            let mut stdin = std::io::stdin().lock();
+            let mut buf = vec![0u8; STDIN_CHUNK_BYTES];
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) => {
+                        let _ = tx.blocking_send(Vec::new());
+                        break;
+                    }
+                    Ok(n) => {
+                        if tx.blocking_send(buf[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
                 }
-                break;
             }
-            Ok(n) => {
-                let Ok(frame) =
-                    ExecFrame::Stdin(Bytes::copy_from_slice(&buf[..n])).encode_to_bytes()
-                else {
-                    break;
-                };
-                if ipc_tx.send_encoded(&frame).await.is_err() {
-                    break;
-                }
+        });
+
+    while let Some(chunk) = rx.recv().await {
+        if chunk.is_empty() {
+            if let Ok(eof) = ExecFrame::StdinEof.encode_to_bytes() {
+                let _ = ipc_tx.send_encoded(&eof).await;
             }
-            Err(_) => break,
+            break;
+        }
+        let Ok(frame) = ExecFrame::Stdin(Bytes::from(chunk)).encode_to_bytes() else {
+            break;
+        };
+        if ipc_tx.send_encoded(&frame).await.is_err() {
+            break;
         }
     }
 }

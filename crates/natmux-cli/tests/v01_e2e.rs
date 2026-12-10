@@ -347,6 +347,7 @@ async fn e2e_cli_concurrent_exec_and_shell_json_timeout_forbidden_and_revoke() {
         rows: 24,
         cwd: None,
         env: BTreeMap::new(),
+        ..Default::default()
     }
     .encode_to_vec();
 
@@ -515,6 +516,7 @@ async fn e2e_cli_concurrent_exec_and_shell_json_timeout_forbidden_and_revoke() {
         rows: 24,
         cwd: None,
         env: BTreeMap::new(),
+        ..Default::default()
     }
     .encode_to_vec();
     let (_, revoke_pty_stream) = term_client
@@ -611,6 +613,7 @@ async fn e2e_interactive_pty_shell_bridge_cyrillic_resize_ctrl_c_and_detach() {
         rows: 24,
         cwd: None,
         env: BTreeMap::new(),
+        ..Default::default()
     };
     let (_, ipc_stream) = client
         .open_stream("pty-host", StreamType::Pty, open.encode_to_vec())

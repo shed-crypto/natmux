@@ -6,23 +6,27 @@ use std::time::Duration;
 
 use iroh::EndpointId;
 use natmux_proto::constants::{HELLO_TIMEOUT_SECS, MAX_UNAUTH_CONNS, PAIR_SECRET_LEN, PROTO_MINOR};
-use natmux_proto::wire::control::{ConnError, ControlFrame, Hello, ShellProfile, Welcome};
+use natmux_proto::wire::control::{
+    AccountPeerRecord, ConnError, ControlFrame, Hello, ShellProfile, Welcome,
+};
 use natmux_proto::{Capability, ErrorCode, Role, StreamType};
 use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore};
 
-use crate::config::{AclEntry, AclStore, HostConfig};
+use crate::account::{PersonalAccount, merge_account_peers, verify_account_proof};
+use crate::config::{AclEntry, AclStore, AuthSource, HostConfig, PeersStore};
 use crate::endpoint::{FramedBiStream, NatmuxConnection};
 use crate::error::NetError;
 use crate::pairing::PairingManager;
+use crate::password::PasswordAuthManager;
 
 const REJECT_CLOSE_GRACE: Duration = Duration::from_millis(250);
 
 /// Shared host handshake state enforcing `Hello` timeout, max unauthenticated connections,
-/// ACL lookup, and pairing secret redemption.
+/// ACL denylist/lookup, ticket redemption, password auth, account proof, and peer sync.
 #[derive(Debug, Clone)]
 pub struct HostHandshakeGate {
-    host_name: String,
-    shells: Vec<ShellProfile>,
+    host_config: Arc<RwLock<HostConfig>>,
+    shells_override: Option<Vec<ShellProfile>>,
     features: Vec<String>,
     oem_codepage: u32,
     hello_timeout: Duration,
@@ -30,6 +34,11 @@ pub struct HostHandshakeGate {
     acl: Arc<RwLock<AclStore>>,
     acl_path: Option<PathBuf>,
     pairing: Arc<PairingManager>,
+    password_auth: Arc<PasswordAuthManager>,
+    account: Option<PersonalAccount>,
+    host_id: Option<EndpointId>,
+    peers: Option<Arc<RwLock<PeersStore>>>,
+    peers_path: Option<PathBuf>,
 }
 
 impl HostHandshakeGate {
@@ -42,8 +51,8 @@ impl HostHandshakeGate {
         pairing: Arc<PairingManager>,
     ) -> Self {
         Self {
-            host_name: cfg.name.clone(),
-            shells: cfg.shells.to_welcome_profiles(),
+            host_config: Arc::new(RwLock::new(cfg.clone())),
+            shells_override: None,
             features: Vec::new(),
             oem_codepage: 0,
             hello_timeout: Duration::from_secs(HELLO_TIMEOUT_SECS),
@@ -51,7 +60,42 @@ impl HostHandshakeGate {
             acl,
             acl_path,
             pairing,
+            password_auth: Arc::new(PasswordAuthManager::new()),
+            account: None,
+            host_id: None,
+            peers: None,
+            peers_path: None,
         }
+    }
+
+    /// Attaches a live shared [`HostConfig`] handle so runtime password/account changes apply immediately.
+    #[must_use]
+    pub fn with_shared_host_config(mut self, host_config: Arc<RwLock<HostConfig>>) -> Self {
+        self.host_config = host_config;
+        self
+    }
+
+    /// Overrides the [`PasswordAuthManager`] instance (for example custom test lockout timings).
+    #[must_use]
+    pub fn with_password_auth(mut self, password_auth: Arc<PasswordAuthManager>) -> Self {
+        self.password_auth = password_auth;
+        self
+    }
+
+    /// Configures personal account authentication and optional peer synchronization stores.
+    #[must_use]
+    pub fn with_account(
+        mut self,
+        account: Option<PersonalAccount>,
+        host_id: Option<EndpointId>,
+        peers: Option<Arc<RwLock<PeersStore>>>,
+        peers_path: Option<PathBuf>,
+    ) -> Self {
+        self.account = account;
+        self.host_id = host_id;
+        self.peers = peers;
+        self.peers_path = peers_path;
+        self
     }
 
     /// Overrides the `Hello` handshake timeout (defaults to [`HELLO_TIMEOUT_SECS`]).
@@ -100,10 +144,22 @@ impl HostHandshakeGate {
         &self.acl
     }
 
+    /// Returns the shared host configuration store.
+    #[must_use]
+    pub fn host_config(&self) -> &Arc<RwLock<HostConfig>> {
+        &self.host_config
+    }
+
     /// Returns the shared pairing manager.
     #[must_use]
     pub fn pairing(&self) -> &Arc<PairingManager> {
         &self.pairing
+    }
+
+    /// Returns the shared password authentication and lockout manager.
+    #[must_use]
+    pub fn password_auth(&self) -> &Arc<PasswordAuthManager> {
+        &self.password_auth
     }
 }
 
@@ -118,10 +174,25 @@ pub struct AuthenticatedPeer {
     pub role: Role,
     /// Capabilities granted by `role`.
     pub capabilities: Vec<Capability>,
+    /// Mechanism that authorized this peer for the current session.
+    pub auth_source: AuthSource,
     /// Active `natmux/1` QUIC connection wrapper.
     pub connection: NatmuxConnection,
     /// Open `Control` bidirectional stream ready for post-handshake control traffic.
     pub control_stream: FramedBiStream,
+}
+
+/// Optional v0.1/v0.2 authentication and peer-sync parameters supplied by the client handshake.
+#[derive(Debug, Clone, Default)]
+pub struct ClientHandshakeOptions<'a> {
+    /// One-time 128-bit pairing secret redeemed from a `natmux1...` ticket.
+    pub pair_secret: Option<[u8; PAIR_SECRET_LEN]>,
+    /// Reusable host password for password-based pairing (`v0.2`).
+    pub password: Option<String>,
+    /// Personal master account identity used to sign proof and sync peer tables (`v0.2`).
+    pub account: Option<&'a PersonalAccount>,
+    /// Signed peer records offered by the client for bidirectional account sync (`v0.2`).
+    pub account_peers: Vec<AccountPeerRecord>,
 }
 
 /// Result returned to the client upon successful [`client_handshake`].
@@ -138,8 +209,9 @@ pub struct ClientHandshakeOutcome {
 /// Enforces:
 /// 1. Maximum concurrent unauthenticated connections semaphore ([`MAX_UNAUTH_CONNS`]).
 /// 2. `Hello` timeout ([`HELLO_TIMEOUT_SECS`]).
-/// 3. One-time pairing secret verification (saving newly paired peers to `acl.toml`) or ACL lookup.
-/// 4. Registration of the authenticated connection for live revocation.
+/// 3. Host denylist check prior to any credential check.
+/// 4. Authentication via one-time pairing secret, host password, personal account proof, or existing ACL entry.
+/// 5. Signed `account_peers` bidirectional merge when both peers belong to the same personal account.
 pub async fn host_handshake(
     conn: NatmuxConnection,
     gate: &HostHandshakeGate,
@@ -173,43 +245,72 @@ pub async fn host_handshake(
     }
 
     let remote_id = conn.remote_id();
-    let (peer_name, role) = if let Some(secret) = hello.pair_secret.as_deref() {
-        match gate.pairing.verify_and_consume(secret) {
-            Ok(role) => {
-                let assigned_name =
-                    persist_paired_peer(gate, remote_id, &hello.client_name, role).await?;
-                (assigned_name, role)
-            }
-            Err(pair_err) => {
-                let msg = pair_err.to_string();
-                send_conn_error_and_close(&conn, &mut control, ErrorCode::Unauthorized, &msg).await;
-                return Err(NetError::Pairing(pair_err));
-            }
-        }
-    } else {
+    {
         let acl_guard = gate.acl.read().await;
-        match acl_guard.find_by_id(&remote_id) {
-            Some(entry) => (entry.name.clone(), entry.role),
-            None => {
-                drop(acl_guard);
-                let msg = "peer is not authorized in host ACL";
-                send_conn_error_and_close(&conn, &mut control, ErrorCode::Unauthorized, msg).await;
-                return Err(NetError::RemoteRejected {
-                    code: ErrorCode::Unauthorized,
-                    message: msg.to_owned(),
-                });
+        if acl_guard.is_denied(&remote_id) {
+            drop(acl_guard);
+            let msg = "peer is explicitly denied by host ACL";
+            send_conn_error_and_close(&conn, &mut control, ErrorCode::Unauthorized, msg).await;
+            return Err(NetError::RemoteRejected {
+                code: ErrorCode::Unauthorized,
+                message: msg.to_owned(),
+            });
+        }
+    }
+
+    let host_cfg = gate.host_config.read().await.clone();
+    let (peer_name, role, auth_source, account_verified) =
+        authenticate_peer(&conn, &mut control, gate, &host_cfg, &hello, remote_id).await?;
+
+    let mut welcome_account_peers = Vec::new();
+    if hello.proto_minor >= 2
+        && account_verified
+        && let Some(host_account) = &gate.account
+        && let Some(peers_lock) = &gate.peers
+    {
+        let mut peers_guard = peers_lock.write().await;
+        if !hello.account_peers.is_empty() {
+            match merge_account_peers(
+                &host_account.account_id(),
+                &mut peers_guard,
+                &hello.account_peers,
+            ) {
+                Ok(changed) if changed > 0 => {
+                    if let Some(path) = &gate.peers_path {
+                        peers_guard.save(path)?;
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    drop(peers_guard);
+                    let msg = err.to_string();
+                    send_conn_error_and_close(
+                        &conn,
+                        &mut control,
+                        ErrorCode::InvalidArgument,
+                        &msg,
+                    )
+                    .await;
+                    return Err(err);
+                }
             }
         }
-    };
+        welcome_account_peers = host_account.export_synced_peers(&peers_guard);
+    }
 
     let capabilities = role.capabilities().to_vec();
+    let shells = gate
+        .shells_override
+        .clone()
+        .unwrap_or_else(|| host_cfg.shells.to_welcome_profiles());
     let welcome = Welcome {
-        host_name: gate.host_name.clone(),
+        host_name: host_cfg.name,
         caps: capabilities.iter().map(|c| c.as_str().to_owned()).collect(),
-        shells: gate.shells.clone(),
+        shells,
         features: gate.features.clone(),
         oem_codepage: gate.oem_codepage,
         proto_minor: hello.proto_minor.min(PROTO_MINOR),
+        account_peers: welcome_account_peers,
     };
 
     conn.register_active();
@@ -224,9 +325,157 @@ pub async fn host_handshake(
         name: peer_name,
         role,
         capabilities,
+        auth_source,
         connection: conn,
         control_stream: control,
     })
+}
+
+async fn authenticate_peer(
+    conn: &NatmuxConnection,
+    control: &mut FramedBiStream,
+    gate: &HostHandshakeGate,
+    host_cfg: &HostConfig,
+    hello: &Hello,
+    remote_id: EndpointId,
+) -> Result<(String, Role, AuthSource, bool), NetError> {
+    if let Some(secret) = hello.pair_secret.as_deref() {
+        return match gate.pairing.verify_and_consume(secret) {
+            Ok(role) => {
+                let source = AuthSource::Ticket;
+                let assigned =
+                    persist_paired_peer(gate, remote_id, &hello.client_name, role, source).await?;
+                Ok((assigned, role, source, false))
+            }
+            Err(pair_err) => {
+                let msg = pair_err.to_string();
+                send_conn_error_and_close(conn, control, ErrorCode::Unauthorized, &msg).await;
+                Err(NetError::Pairing(pair_err))
+            }
+        };
+    }
+
+    if let Some(password) = hello.password.as_deref() {
+        return match gate
+            .password_auth
+            .verify_attempt(remote_id, password, host_cfg)
+        {
+            Ok((role, generation)) => {
+                let source = AuthSource::Password { generation };
+                let assigned =
+                    persist_paired_peer(gate, remote_id, &hello.client_name, role, source).await?;
+                Ok((assigned, role, source, false))
+            }
+            Err(pw_err) => {
+                let err = NetError::Password(pw_err);
+                let code = err.error_code().unwrap_or(ErrorCode::Unauthorized);
+                let msg = err.to_string();
+                send_conn_error_and_close(conn, control, code, &msg).await;
+                Err(err)
+            }
+        };
+    }
+
+    if let Some(proof) = hello.account_proof.as_ref() {
+        let Some(host_account_id) = resolved_host_account_id(gate, host_cfg)? else {
+            let msg = "host is not linked to any personal account";
+            send_conn_error_and_close(conn, control, ErrorCode::Unauthorized, msg).await;
+            return Err(NetError::RemoteRejected {
+                code: ErrorCode::Unauthorized,
+                message: msg.to_owned(),
+            });
+        };
+        let host_id = match gate.host_id.or_else(|| conn.local_id()) {
+            Some(id) => id,
+            None => {
+                let msg = "host endpoint identity unavailable for account verification";
+                send_conn_error_and_close(conn, control, ErrorCode::Internal, msg).await;
+                return Err(NetError::RemoteRejected {
+                    code: ErrorCode::Internal,
+                    message: msg.to_owned(),
+                });
+            }
+        };
+        match verify_account_proof(proof, &remote_id, &host_id) {
+            Ok(claimed_account) if claimed_account == host_account_id => {
+                let source = AuthSource::Account;
+                let assigned =
+                    persist_paired_peer(gate, remote_id, &hello.client_name, Role::Admin, source)
+                        .await?;
+                return Ok((assigned, Role::Admin, source, true));
+            }
+            Ok(_) => {
+                let msg = "account proof does not match this host's personal account";
+                send_conn_error_and_close(conn, control, ErrorCode::Unauthorized, msg).await;
+                return Err(NetError::RemoteRejected {
+                    code: ErrorCode::Unauthorized,
+                    message: msg.to_owned(),
+                });
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                send_conn_error_and_close(conn, control, ErrorCode::Unauthorized, &msg).await;
+                return Err(err);
+            }
+        }
+    }
+
+    let existing = {
+        let acl_guard = gate.acl.read().await;
+        acl_guard.find_by_id(&remote_id).cloned()
+    };
+
+    let Some(entry) = existing else {
+        let msg = "peer is not authorized in host ACL";
+        send_conn_error_and_close(conn, control, ErrorCode::Unauthorized, msg).await;
+        return Err(NetError::RemoteRejected {
+            code: ErrorCode::Unauthorized,
+            message: msg.to_owned(),
+        });
+    };
+
+    if let AuthSource::Password { generation } = entry.auth_source
+        && (host_cfg.password_hash.is_none() || host_cfg.password_gen != generation)
+    {
+        let msg = "host password has changed; re-authenticate with the current password";
+        send_conn_error_and_close(conn, control, ErrorCode::Unauthorized, msg).await;
+        return Err(NetError::RemoteRejected {
+            code: ErrorCode::Unauthorized,
+            message: msg.to_owned(),
+        });
+    }
+
+    let same_account = entry.auth_source == AuthSource::Account
+        && resolved_host_account_id(gate, host_cfg)?.is_some();
+    if entry.auth_source == AuthSource::Account && !same_account {
+        let msg = "host personal account was unlinked; peer must re-authenticate";
+        send_conn_error_and_close(conn, control, ErrorCode::Unauthorized, msg).await;
+        return Err(NetError::RemoteRejected {
+            code: ErrorCode::Unauthorized,
+            message: msg.to_owned(),
+        });
+    }
+
+    Ok((entry.name, entry.role, entry.auth_source, same_account))
+}
+
+fn resolved_host_account_id(
+    gate: &HostHandshakeGate,
+    host_cfg: &HostConfig,
+) -> Result<Option<EndpointId>, NetError> {
+    if let Some(acc) = &gate.account {
+        return Ok(Some(acc.account_id()));
+    }
+    match &host_cfg.account_id {
+        Some(raw) => raw
+            .parse::<EndpointId>()
+            .map(Some)
+            .map_err(|err| NetError::InvalidConfig {
+                key: "account_id".to_owned(),
+                reason: format!("invalid host account_id `{raw}`: {err}"),
+            }),
+        None => Ok(None),
+    }
 }
 
 /// Executes the client-side `Control` handshake (`Hello` -> `Welcome`) within `timeout`.
@@ -237,12 +486,41 @@ pub async fn client_handshake(
     pair_secret: Option<[u8; PAIR_SECRET_LEN]>,
     timeout: Duration,
 ) -> Result<ClientHandshakeOutcome, NetError> {
+    client_handshake_with_options(
+        conn,
+        client_name,
+        features,
+        ClientHandshakeOptions {
+            pair_secret,
+            ..Default::default()
+        },
+        timeout,
+    )
+    .await
+}
+
+/// Executes the client-side `Control` handshake with full `v0.2` authentication and sync options.
+pub async fn client_handshake_with_options(
+    conn: &NatmuxConnection,
+    client_name: impl Into<String>,
+    features: Vec<String>,
+    options: ClientHandshakeOptions<'_>,
+    timeout: Duration,
+) -> Result<ClientHandshakeOutcome, NetError> {
     let mut control = conn.open_bi_stream(StreamType::Control).await?;
+    let account_proof = match (options.account, conn.local_id()) {
+        (Some(acc), Some(client_id)) => Some(acc.sign_proof(&client_id, &conn.remote_id())),
+        _ => None,
+    };
+
     let hello = Hello {
         proto_minor: PROTO_MINOR,
         client_name: client_name.into(),
         features,
-        pair_secret: pair_secret.map(|s| s.to_vec()),
+        pair_secret: options.pair_secret.map(|s| s.to_vec()),
+        password: options.password,
+        account_proof,
+        account_peers: options.account_peers,
     };
     control.send_control(&ControlFrame::Hello(hello)).await?;
 
@@ -295,12 +573,14 @@ async fn persist_paired_peer(
     endpoint_id: EndpointId,
     client_name: &str,
     role: Role,
+    auth_source: AuthSource,
 ) -> Result<String, NetError> {
     let mut acl = gate.acl.write().await;
     acl.upsert(AclEntry {
         name: client_name.to_owned(),
         endpoint_id,
         role,
+        auth_source,
         fs_roots: None,
         exec_policy: None,
     });

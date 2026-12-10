@@ -119,10 +119,46 @@ async fn execute_management_rpc(
         | local_request::Kind::HostPeersList(_)
         | local_request::Kind::HostRevoke(_)
         | local_request::Kind::HostSetRole(_)
-        | local_request::Kind::HostStop(_) => Ok(LocalResponse::error(
+        | local_request::Kind::HostStop(_)
+        | local_request::Kind::HostSetPassword(_)
+        | local_request::Kind::HostClearPassword(_)
+        | local_request::Kind::HostAttachPty(_)
+        | local_request::Kind::HostListSessions(_) => Ok(LocalResponse::error(
             ErrorCode::Unsupported,
             "host control command is not supported by client daemon",
         )),
+        local_request::Kind::AccountInit(_) => {
+            let status = core.handle_account_init().await?;
+            Ok(LocalResponse::new(local_response::Kind::AccountStatus(
+                status,
+            )))
+        }
+        local_request::Kind::AccountLogin(req) => {
+            let status = core.handle_account_login(&req.key_or_phrase).await?;
+            Ok(LocalResponse::new(local_response::Kind::AccountStatus(
+                status,
+            )))
+        }
+        local_request::Kind::AccountStatus(_) => {
+            let status = core.handle_account_status().await?;
+            Ok(LocalResponse::new(local_response::Kind::AccountStatus(
+                status,
+            )))
+        }
+        local_request::Kind::AccountLogout(_) => {
+            core.handle_account_logout().await?;
+            Ok(LocalResponse::ok(Some(
+                "logged out of personal account".to_owned(),
+            )))
+        }
+        local_request::Kind::PairByPassword(req) => {
+            let paired = core.handle_pair_by_password(&req).await?;
+            Ok(LocalResponse::new(local_response::Kind::Paired(paired)))
+        }
+        local_request::Kind::RemoteSessionsList(req) => {
+            let list = core.handle_remote_sessions_list(&req.peer).await?;
+            Ok(LocalResponse::new(local_response::Kind::Sessions(list)))
+        }
         local_request::Kind::OpenStream(_) | local_request::Kind::Shutdown(_) => {
             unreachable!("handled before execute_management_rpc")
         }

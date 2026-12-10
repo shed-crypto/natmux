@@ -7,21 +7,24 @@ use std::time::Duration;
 
 use natmux_net::{
     AclStore, ActiveConnectionRegistry, AuthenticatedPeer, ConfigPaths, EndpointConfig,
-    FramedRecvStream, FramedSendStream, HostConfig, HostHandshakeGate, HostState, NatmuxEndpoint,
-    PairingManager, host_handshake, init_host_state,
+    ExecPolicyConfig, FramedRecvStream, FramedSendStream, HostConfig, HostHandshakeGate, HostState,
+    NatmuxEndpoint, PairingManager, PeersStore, PersonalAccount, host_handshake, init_host_state,
 };
 use natmux_proto::constants::HELLO_TIMEOUT_SECS;
-use natmux_proto::wire::control::{ControlFrame, OpenRejected};
-use natmux_proto::wire::exec::ExecFrame;
+use natmux_proto::wire::control::{ControlFrame, OpenAccepted, OpenRejected};
+use natmux_proto::wire::exec::{ExecFrame, ExecShell};
+use natmux_proto::wire::fs::FsFrame;
 use natmux_proto::wire::pty::PtyFrame;
-use natmux_proto::{Capability, ErrorCode, ProtoError, RawFrame, StreamType};
+use natmux_proto::{Capability, ErrorCode, ProtoError, RawFrame, Role, StreamType};
 use tokio::sync::{RwLock, watch};
 use tracing::{debug, info, warn};
 
+use crate::audit::{AuditEventKind, AuditLogger};
 use crate::error::HostError;
-use crate::exec::{ExecSubsystem, host_oem_codepage, send_exec_rejected};
+use crate::exec::{ExecSubsystem, check_exec_policy, host_oem_codepage, send_exec_rejected};
+use crate::fs::{FsSubsystem, send_fs_rejected};
 use crate::ipc::{HostIpcContext, HostIpcEndpoint, HostIpcServer};
-use crate::pty::{PtySubsystem, send_pty_rejected};
+use crate::pty::{PtySessionRegistry, PtySubsystem, send_pty_rejected};
 
 const STREAM_OPEN_TIMEOUT: Duration = Duration::from_secs(HELLO_TIMEOUT_SECS);
 
@@ -44,16 +47,19 @@ impl HostShutdownHandle {
     }
 }
 
-/// Complete v0.1 host runtime owning the QUIC endpoint, handshake gate, IPC server, and subsystems.
+/// Complete v0.2 host runtime owning the QUIC endpoint, handshake gate, IPC server, and subsystems.
 pub struct HostRuntime {
     paths: ConfigPaths,
     config: HostConfig,
+    shared_config: Arc<RwLock<HostConfig>>,
     endpoint: NatmuxEndpoint,
     gate: HostHandshakeGate,
     acl: Arc<RwLock<AclStore>>,
     pairing: Arc<PairingManager>,
     pty: PtySubsystem,
     exec: ExecSubsystem,
+    fs: FsSubsystem,
+    audit: AuditLogger,
     limits: Arc<PeerLimitTracker>,
     ipc_server: Option<HostIpcServer>,
     shutdown_tx: watch::Sender<bool>,
@@ -76,6 +82,18 @@ impl HostRuntime {
         let endpoint = NatmuxEndpoint::bind(endpoint_cfg).await?;
         let acl = Arc::new(RwLock::new(state.acl));
         let pairing = Arc::new(PairingManager::new());
+        let shared_config = Arc::new(RwLock::new(state.config.clone()));
+        let audit = AuditLogger::open(state.paths.audit_log())?;
+        let detach_grace = state.config.limits.detach_grace_duration()?;
+
+        let account = PersonalAccount::load(&state.paths)?;
+        let peers_store = if account.is_some() {
+            Some(Arc::new(RwLock::new(PeersStore::load_or_init(
+                &state.paths.peers(),
+            )?)))
+        } else {
+            None
+        };
 
         let gate = HostHandshakeGate::from_host_config(
             &state.config,
@@ -83,43 +101,77 @@ impl HostRuntime {
             Some(state.paths.acl()),
             Arc::clone(&pairing),
         )
+        .with_shared_host_config(Arc::clone(&shared_config))
+        .with_account(
+            account,
+            Some(endpoint.id()),
+            peers_store,
+            Some(state.paths.peers()),
+        )
         .with_oem_codepage(host_oem_codepage());
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-
-        let ipc_server = HostIpcServer::bind(
-            &state.paths,
-            HostIpcContext {
-                endpoint: endpoint.clone(),
-                acl: Arc::clone(&acl),
-                acl_path: state.paths.acl(),
-                pairing: Arc::clone(&pairing),
-                shutdown_tx: shutdown_tx.clone(),
-            },
-        )?;
 
         let limits = Arc::new(PeerLimitTracker::new(
             state.config.limits.max_pty_per_peer,
             state.config.limits.max_exec_per_peer,
         ));
-        let pty = PtySubsystem::new(state.config.shells.clone());
+        let pty_registry = Arc::new(PtySessionRegistry::new(detach_grace));
+        let pty = PtySubsystem::with_registry(state.config.shells.clone(), pty_registry);
         let exec = ExecSubsystem::new(state.config.shells.clone());
+        let fs = FsSubsystem::new(state.config.fs.clone()).with_audit(audit.clone());
+
+        let ipc_server = HostIpcServer::bind(
+            &state.paths,
+            HostIpcContext {
+                endpoint: endpoint.clone(),
+                host_config: Arc::clone(&shared_config),
+                host_config_path: state.paths.host_config(),
+                acl: Arc::clone(&acl),
+                acl_path: state.paths.acl(),
+                pairing: Arc::clone(&pairing),
+                pty: pty.clone(),
+                audit: Some(audit.clone()),
+                shutdown_tx: shutdown_tx.clone(),
+            },
+        )?;
 
         Ok(Self {
             paths: state.paths,
             config: state.config,
+            shared_config,
             endpoint,
             gate,
             acl,
             pairing,
             pty,
             exec,
+            fs,
+            audit,
             limits,
             ipc_server: Some(ipc_server),
             shutdown_tx,
             shutdown_rx,
             next_stream_id: Arc::new(AtomicU64::new(1)),
         })
+    }
+
+    /// Returns the shared live host configuration store.
+    #[must_use]
+    pub fn shared_config(&self) -> &Arc<RwLock<HostConfig>> {
+        &self.shared_config
+    }
+
+    /// Returns the shared [`PtySubsystem`] and session registry.
+    #[must_use]
+    pub fn pty(&self) -> &PtySubsystem {
+        &self.pty
+    }
+
+    /// Returns the structured [`AuditLogger`].
+    #[must_use]
+    pub fn audit(&self) -> &AuditLogger {
+        &self.audit
     }
 
     /// Returns the host's configuration paths.
@@ -218,6 +270,8 @@ impl HostRuntime {
                         acl: Arc::clone(&self.acl),
                         pty: self.pty.clone(),
                         exec: self.exec.clone(),
+                        fs: self.fs.clone(),
+                        audit: self.audit.clone(),
                         limits: Arc::clone(&self.limits),
                         host_shutdown: self.shutdown_rx.clone(),
                         next_stream_id: Arc::clone(&self.next_stream_id),
@@ -238,6 +292,14 @@ impl HostRuntime {
                                 return;
                             }
                         };
+                        ctx.audit.record(
+                            Some(&peer.endpoint_id.to_string()),
+                            Some(&peer.name),
+                            AuditEventKind::Connection {
+                                accepted: true,
+                                detail: format!("role={} auth={:?}", peer.role, peer.auth_source),
+                            },
+                        );
                         serve_authenticated_peer(peer, ctx).await;
                     }));
                 }
@@ -245,6 +307,7 @@ impl HostRuntime {
         }
 
         let _ = self.shutdown_tx.send(true);
+        self.pty.registry().shutdown_all();
         self.endpoint.close().await;
 
         if let Some(handle) = ipc_task {
@@ -264,6 +327,8 @@ struct DispatcherContext {
     acl: Arc<RwLock<AclStore>>,
     pty: PtySubsystem,
     exec: ExecSubsystem,
+    fs: FsSubsystem,
+    audit: AuditLogger,
     limits: Arc<PeerLimitTracker>,
     host_shutdown: watch::Receiver<bool>,
     next_stream_id: Arc<AtomicU64>,
@@ -368,6 +433,15 @@ async fn serve_authenticated_peer(peer: AuthenticatedPeer, ctx: DispatcherContex
                     debug!(peer = %peer_name, "Exec stream task finished");
                 }));
             }
+            StreamType::Fs => {
+                let ctx = ctx.clone();
+                let cancel_rx = conn_cancel_rx.clone();
+                let peer_name = peer_name.clone();
+                stream_tasks.push(tokio::spawn(async move {
+                    dispatch_fs_stream(peer_key, framed_send, framed_recv, &ctx, cancel_rx).await;
+                    debug!(peer = %peer_name, "Fs stream task finished");
+                }));
+            }
             StreamType::Control => {
                 let mut ctrl_send = framed_send;
                 let _ = send_control_rejected(
@@ -427,24 +501,53 @@ async fn dispatch_pty_stream(
     ctx: &DispatcherContext,
     cancel_rx: watch::Receiver<bool>,
 ) {
-    // Read `PtyOpen` before sending any rejection so the client's write does not race `STOP_SENDING`.
-    let open = match read_open_frame(&mut recv, "PtyOpen", |raw| match PtyFrame::from_raw(raw)? {
-        PtyFrame::Open(open) => Ok(Some(open)),
-        _ => Ok(None),
-    })
-    .await
-    {
-        Ok(open) => open,
+    // Read first PTY frame (`PtyOpen` or `ListSessions`) before rejecting.
+    let first =
+        match read_open_frame(
+            &mut recv,
+            "PtyOpen/ListSessions",
+            |raw| match PtyFrame::from_raw(raw)? {
+                PtyFrame::Open(open) => Ok(Some(Ok(open))),
+                PtyFrame::ListSessions => Ok(Some(Err(()))),
+                _ => Ok(None),
+            },
+        )
+        .await
+        {
+            Ok(frame) => frame,
+            Err((code, msg)) => {
+                let _ = send_pty_rejected(&mut send, code, msg).await;
+                return;
+            }
+        };
+
+    let peer_ctx = match lookup_peer_capability(&ctx.acl, &peer_key, Capability::Pty).await {
+        Ok(p) => p,
         Err((code, msg)) => {
             let _ = send_pty_rejected(&mut send, code, msg).await;
             return;
         }
     };
 
-    if let Err((code, msg)) = check_peer_capability(&ctx.acl, &peer_key, Capability::Pty).await {
-        let _ = send_pty_rejected(&mut send, code, msg).await;
-        return;
-    }
+    let stream_id = ctx.next_stream_id.fetch_add(1, Ordering::Relaxed);
+    let open = match first {
+        Ok(open) => open,
+        Err(()) => {
+            let accepted = PtyFrame::Accepted(OpenAccepted {
+                stream_id,
+                detail: "sessions".to_owned(),
+            });
+            let list = PtyFrame::SessionsList(ctx.pty.registry().list_sessions());
+            if let Ok(a_bytes) = accepted.encode_to_bytes()
+                && send.send_encoded(&a_bytes).await.is_ok()
+                && let Ok(l_bytes) = list.encode_to_bytes()
+            {
+                let _ = send.send_encoded(&l_bytes).await;
+            }
+            let _ = send.finish();
+            return;
+        }
+    };
 
     let Some(_permit) = ctx.limits.try_acquire(peer_key, StreamLimitKind::Pty) else {
         let _ = send_pty_rejected(
@@ -456,7 +559,18 @@ async fn dispatch_pty_stream(
         return;
     };
 
-    let stream_id = ctx.next_stream_id.fetch_add(1, Ordering::Relaxed);
+    ctx.audit.record(
+        Some(&peer_ctx.id),
+        Some(&peer_ctx.name),
+        AuditEventKind::StreamOpen {
+            stream_type: "pty".to_owned(),
+            detail: open
+                .attach_session_id
+                .clone()
+                .unwrap_or_else(|| open.shell.clone()),
+        },
+    );
+
     if let Err(err) = ctx
         .pty
         .handle_stream(stream_id, open, send, recv, cancel_rx)
@@ -489,7 +603,34 @@ async fn dispatch_exec_stream(
         }
     };
 
-    if let Err((code, msg)) = check_peer_capability(&ctx.acl, &peer_key, Capability::Exec).await {
+    let peer_ctx = match lookup_peer_capability(&ctx.acl, &peer_key, Capability::Exec).await {
+        Ok(p) => p,
+        Err((code, msg)) => {
+            let _ = send_exec_rejected(&mut send, code, msg).await;
+            return;
+        }
+    };
+
+    let requested_shell = open.shell_kind().unwrap_or(ExecShell::Default);
+    let resolved_shell = ctx
+        .exec
+        .resolve_shell(requested_shell)
+        .unwrap_or(requested_shell);
+    let policy_allowed = check_exec_policy(&peer_ctx.exec_policy, resolved_shell, &open).is_ok();
+    let command_text = open.command.clone().unwrap_or_else(|| open.argv.join(" "));
+
+    ctx.audit.record(
+        Some(&peer_ctx.id),
+        Some(&peer_ctx.name),
+        AuditEventKind::Exec {
+            shell: resolved_shell.as_str().to_owned(),
+            command: command_text,
+            role: peer_ctx.role.as_str().to_owned(),
+            allowed: policy_allowed,
+        },
+    );
+
+    if let Err((code, msg)) = check_exec_policy(&peer_ctx.exec_policy, resolved_shell, &open) {
         let _ = send_exec_rejected(&mut send, code, msg).await;
         return;
     }
@@ -507,18 +648,86 @@ async fn dispatch_exec_stream(
     let stream_id = ctx.next_stream_id.fetch_add(1, Ordering::Relaxed);
     if let Err(err) = ctx
         .exec
-        .handle_stream(stream_id, open, send, recv, cancel_rx)
+        .handle_stream_with_policy(
+            stream_id,
+            open,
+            &peer_ctx.exec_policy,
+            send,
+            recv,
+            cancel_rx,
+        )
         .await
     {
         warn!(stream_id, error = %err, "Exec stream terminated with error");
     }
 }
 
-async fn check_peer_capability(
+async fn dispatch_fs_stream(
+    peer_key: [u8; 32],
+    mut send: FramedSendStream,
+    mut recv: FramedRecvStream,
+    ctx: &DispatcherContext,
+    cancel_rx: watch::Receiver<bool>,
+) {
+    let open = match read_open_frame(&mut recv, "FsOpen", |raw| match FsFrame::from_raw(raw)? {
+        FsFrame::Open(open) => Ok(Some(open)),
+        _ => Ok(None),
+    })
+    .await
+    {
+        Ok(open) => open,
+        Err((code, msg)) => {
+            let _ = send_fs_rejected(&mut send, code, msg).await;
+            return;
+        }
+    };
+
+    let op = match open.op() {
+        Ok(op) => op,
+        Err(err) => {
+            let _ = send_fs_rejected(&mut send, ErrorCode::InvalidArgument, err.to_string()).await;
+            return;
+        }
+    };
+    let req_cap = FsSubsystem::required_capability(op);
+
+    let peer_ctx = match lookup_peer_capability(&ctx.acl, &peer_key, req_cap).await {
+        Ok(p) => p,
+        Err((code, msg)) => {
+            let _ = send_fs_rejected(&mut send, code, msg).await;
+            return;
+        }
+    };
+
+    let policy = ctx.fs.policy_for_audited_peer(
+        peer_ctx.role,
+        peer_ctx.fs_roots,
+        peer_ctx.id,
+        peer_ctx.name,
+    );
+    let stream_id = ctx.next_stream_id.fetch_add(1, Ordering::Relaxed);
+    if let Err(err) = ctx
+        .fs
+        .handle_stream(stream_id, open, &policy, send, recv, cancel_rx)
+        .await
+    {
+        warn!(stream_id, error = %err, "Fs stream terminated with error");
+    }
+}
+
+struct PeerAclSnapshot {
+    id: String,
+    name: String,
+    role: Role,
+    fs_roots: Option<std::collections::BTreeMap<String, std::path::PathBuf>>,
+    exec_policy: ExecPolicyConfig,
+}
+
+async fn lookup_peer_capability(
     acl: &Arc<RwLock<AclStore>>,
     peer_key: &[u8; 32],
     cap: Capability,
-) -> Result<(), (ErrorCode, String)> {
+) -> Result<PeerAclSnapshot, (ErrorCode, String)> {
     let guard = acl.read().await;
     let Some(entry) = guard
         .peers
@@ -537,7 +746,13 @@ async fn check_peer_capability(
             format!("role `{}` lacks `{}` capability", entry.role, cap.as_str()),
         ));
     }
-    Ok(())
+    Ok(PeerAclSnapshot {
+        id: entry.endpoint_id.to_string(),
+        name: entry.name.clone(),
+        role: entry.role,
+        fs_roots: entry.fs_roots.clone(),
+        exec_policy: entry.exec_policy.clone().unwrap_or_default(),
+    })
 }
 
 async fn send_control_rejected(

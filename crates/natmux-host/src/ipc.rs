@@ -9,19 +9,26 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::BytesMut;
-use natmux_net::{AclStore, ConfigPaths, NatmuxEndpoint, PairingManager, PairingTicket};
-use natmux_proto::constants::MAX_CONTROL_FRAME;
-use natmux_proto::wire::local_ipc::{
-    HostPairRequest, HostPairResponse, HostPeerInfo, HostPeersListRequest, HostPeersListResponse,
-    HostRevokeRequest, HostSetRoleRequest, HostStopRequest, LocalIpcFrame, LocalRequest,
-    LocalResponse, local_request, local_response,
+use natmux_net::{
+    AclStore, ConfigPaths, HostConfig, NatmuxEndpoint, PairingManager, PairingTicket,
+    clear_host_password as net_clear_host_password, set_host_password as net_set_host_password,
 };
+use natmux_proto::constants::{MAX_CONTROL_FRAME, MAX_PTY_FRAME};
+use natmux_proto::wire::local_ipc::{
+    HostAttachPtyRequest, HostClearPasswordRequest, HostListSessionsRequest, HostPairRequest,
+    HostPairResponse, HostPeerInfo, HostPeersListRequest, HostPeersListResponse, HostRevokeRequest,
+    HostSetPasswordRequest, HostSetRoleRequest, HostStopRequest, LocalIpcFrame, LocalRequest,
+    LocalResponse, StreamOpenedResponse, local_request, local_response,
+};
+use natmux_proto::wire::pty::{PtyFrame, PtySessionsList, PtySnapshot};
 use natmux_proto::{ErrorCode, FrameDecoder, Role};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{RwLock, watch};
 use tracing::{debug, warn};
 
+use crate::audit::{AuditEventKind, AuditLogger};
 use crate::error::HostError;
+use crate::pty::{LocalPtyAttachment, PtySubsystem};
 
 const IPC_READ_BUF_BYTES: usize = 4096;
 #[cfg(windows)]
@@ -76,12 +83,20 @@ pub fn host_ipc_endpoint(paths: &ConfigPaths) -> HostIpcEndpoint {
 pub struct HostIpcContext {
     /// Active QUIC endpoint used for ticket construction and live connection revocation.
     pub endpoint: NatmuxEndpoint,
+    /// Shared host configuration store.
+    pub host_config: Arc<RwLock<HostConfig>>,
+    /// Filesystem path to `host.toml`.
+    pub host_config_path: PathBuf,
     /// Shared host ACL store.
     pub acl: Arc<RwLock<AclStore>>,
     /// Filesystem path to `acl.toml`.
     pub acl_path: PathBuf,
     /// Shared pairing ticket manager.
     pub pairing: Arc<PairingManager>,
+    /// Interactive PTY subsystem and session registry.
+    pub pty: PtySubsystem,
+    /// Optional structured audit logger.
+    pub audit: Option<AuditLogger>,
     /// Shutdown signal sender triggered by `HostStop`.
     pub shutdown_tx: watch::Sender<bool>,
 }
@@ -178,6 +193,11 @@ where
                 write_ipc_frame(&mut stream, &LocalIpcFrame::Response(err_resp)).await?;
                 continue;
             };
+
+            if let Ok(local_request::Kind::HostAttachPty(attach_req)) = req.kind() {
+                let attach_req = attach_req.clone();
+                return handle_local_pty_attach(stream, rx_buf, attach_req, ctx).await;
+            }
 
             let (resp, trigger_stop) = dispatch_host_request(&req, &ctx).await;
             write_ipc_frame(&mut stream, &LocalIpcFrame::Response(resp)).await?;
@@ -290,11 +310,128 @@ async fn dispatch_host_request(req: &LocalRequest, ctx: &HostIpcContext) -> (Loc
             let closed = ctx
                 .endpoint
                 .revoke_peer(&removed.endpoint_id, "peer revoked");
+            if let Some(audit) = &ctx.audit {
+                audit.record(
+                    Some(&removed.endpoint_id.to_string()),
+                    Some(&removed.name),
+                    AuditEventKind::Revocation {
+                        reason: "manual".to_owned(),
+                        closed_connections: closed,
+                    },
+                );
+            }
             (
                 LocalResponse::ok(Some(format!(
                     "revoked `{}` (closed {closed} active connection(s))",
                     removed.name
                 ))),
+                false,
+            )
+        }
+        local_request::Kind::HostSetPassword(pw_req) => {
+            let role = match pw_req.parsed_role() {
+                Ok(r) => r,
+                Err(err) => {
+                    return (
+                        LocalResponse::error(ErrorCode::InvalidArgument, err.to_string()),
+                        false,
+                    );
+                }
+            };
+            let mut cfg = ctx.host_config.write().await;
+            let mut acl = ctx.acl.write().await;
+            let (password_gen, revoked) =
+                match net_set_host_password(&mut cfg, &mut acl, &pw_req.password, role) {
+                    Ok(res) => res,
+                    Err(err) => {
+                        return (
+                            LocalResponse::error(ErrorCode::InvalidArgument, err.to_string()),
+                            false,
+                        );
+                    }
+                };
+            if let Err(err) = cfg.save(&ctx.host_config_path) {
+                return (
+                    LocalResponse::error(ErrorCode::Internal, err.to_string()),
+                    false,
+                );
+            }
+            if let Err(err) = acl.save(&ctx.acl_path) {
+                return (
+                    LocalResponse::error(ErrorCode::Internal, err.to_string()),
+                    false,
+                );
+            }
+            drop(acl);
+            drop(cfg);
+
+            let mut closed_total = 0usize;
+            for peer_id in &revoked {
+                closed_total += ctx.endpoint.revoke_peer(peer_id, "host password changed");
+            }
+            if let Some(audit) = &ctx.audit {
+                audit.record(
+                    None,
+                    None,
+                    AuditEventKind::Revocation {
+                        reason: "password_rotated".to_owned(),
+                        closed_connections: closed_total,
+                    },
+                );
+            }
+            (
+                LocalResponse::ok(Some(format!(
+                    "updated host password (role `{role}`, gen {password_gen}, revoked {} password peer(s))",
+                    revoked.len()
+                ))),
+                false,
+            )
+        }
+        local_request::Kind::HostClearPassword(_) => {
+            let mut cfg = ctx.host_config.write().await;
+            let mut acl = ctx.acl.write().await;
+            let (password_gen, revoked) = net_clear_host_password(&mut cfg, &mut acl);
+            if let Err(err) = cfg.save(&ctx.host_config_path) {
+                return (
+                    LocalResponse::error(ErrorCode::Internal, err.to_string()),
+                    false,
+                );
+            }
+            if let Err(err) = acl.save(&ctx.acl_path) {
+                return (
+                    LocalResponse::error(ErrorCode::Internal, err.to_string()),
+                    false,
+                );
+            }
+            drop(acl);
+            drop(cfg);
+
+            let mut closed_total = 0usize;
+            for peer_id in &revoked {
+                closed_total += ctx.endpoint.revoke_peer(peer_id, "host password cleared");
+            }
+            if let Some(audit) = &ctx.audit {
+                audit.record(
+                    None,
+                    None,
+                    AuditEventKind::Revocation {
+                        reason: "password_cleared".to_owned(),
+                        closed_connections: closed_total,
+                    },
+                );
+            }
+            (
+                LocalResponse::ok(Some(format!(
+                    "cleared host password (gen {password_gen}, revoked {} password peer(s))",
+                    revoked.len()
+                ))),
+                false,
+            )
+        }
+        local_request::Kind::HostListSessions(_) => {
+            let list = ctx.pty.registry().list_sessions();
+            (
+                LocalResponse::new(local_response::Kind::Sessions(list)),
                 false,
             )
         }
@@ -481,6 +618,303 @@ pub async fn host_stop(paths: &ConfigPaths) -> Result<String, HostError> {
     )
     .await?;
     expect_ok_response(resp, "HostStop")
+}
+
+/// Sets or rotates the host password via running host IPC, or updates `host.toml`/`acl.toml` when stopped.
+pub async fn host_set_password(
+    paths: &ConfigPaths,
+    password: &str,
+    role: Role,
+) -> Result<String, HostError> {
+    match send_host_request(
+        paths,
+        LocalRequest::new(local_request::Kind::HostSetPassword(
+            HostSetPasswordRequest {
+                password: password.to_owned(),
+                role: role.as_str().to_owned(),
+            },
+        )),
+    )
+    .await
+    {
+        Ok(resp) => expect_ok_response(resp, "HostSetPassword"),
+        Err(HostError::HostNotRunning { .. }) => {
+            let mut cfg = HostConfig::load_or_init(&paths.host_config())?;
+            let mut acl = AclStore::load_or_init(&paths.acl())?;
+            let (password_gen, revoked) =
+                net_set_host_password(&mut cfg, &mut acl, password, role)?;
+            cfg.save(&paths.host_config())?;
+            acl.save(&paths.acl())?;
+            Ok(format!(
+                "updated host password in host.toml (role `{role}`, gen {password_gen}, revoked {} password peer(s))",
+                revoked.len()
+            ))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Clears the host password via running host IPC, or updates `host.toml`/`acl.toml` when stopped.
+pub async fn host_clear_password(paths: &ConfigPaths) -> Result<String, HostError> {
+    match send_host_request(
+        paths,
+        LocalRequest::new(local_request::Kind::HostClearPassword(
+            HostClearPasswordRequest {},
+        )),
+    )
+    .await
+    {
+        Ok(resp) => expect_ok_response(resp, "HostClearPassword"),
+        Err(HostError::HostNotRunning { .. }) => {
+            let mut cfg = HostConfig::load_or_init(&paths.host_config())?;
+            let mut acl = AclStore::load_or_init(&paths.acl())?;
+            let (password_gen, revoked) = net_clear_host_password(&mut cfg, &mut acl);
+            cfg.save(&paths.host_config())?;
+            acl.save(&paths.acl())?;
+            Ok(format!(
+                "cleared host password in host.toml (gen {password_gen}, revoked {} password peer(s))",
+                revoked.len()
+            ))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Queries active and detached PTY sessions from a running host over local IPC.
+pub async fn host_list_sessions(paths: &ConfigPaths) -> Result<PtySessionsList, HostError> {
+    let resp = send_host_request(
+        paths,
+        LocalRequest::new(local_request::Kind::HostListSessions(
+            HostListSessionsRequest {},
+        )),
+    )
+    .await?;
+    match resp.kind()? {
+        local_response::Kind::Sessions(list) => Ok(list.clone()),
+        local_response::Kind::Error(err) => Err(HostError::IpcRejected {
+            code: err.error_code().unwrap_or(ErrorCode::Internal),
+            message: err.message.clone(),
+        }),
+        other => Err(HostError::IpcRejected {
+            code: ErrorCode::Internal,
+            message: format!("unexpected response to HostListSessions: {other:?}"),
+        }),
+    }
+}
+
+/// Connected local IPC client handle attached to a live host PTY session.
+pub struct LocalAttachedPtyStream {
+    stream: IpcClientStream,
+    rx_buf: BytesMut,
+    decoder: FrameDecoder,
+    /// Initial terminal snapshot captured when attaching.
+    pub snapshot: Option<PtySnapshot>,
+}
+
+impl LocalAttachedPtyStream {
+    /// Writes a [`PtyFrame`] (such as `Data`, `Resize`, or `Detach`) to the attached host session.
+    pub async fn send_frame(&mut self, frame: &PtyFrame) -> Result<(), HostError> {
+        let encoded = frame.encode_to_bytes()?;
+        self.stream
+            .write_all(&encoded)
+            .await
+            .map_err(|e| HostError::io("write attached PTY frame", e))?;
+        self.stream
+            .flush()
+            .await
+            .map_err(|e| HostError::io("flush attached PTY frame", e))?;
+        Ok(())
+    }
+
+    /// Reads the next [`PtyFrame`] emitted by the attached host session, returning `None` on EOF.
+    pub async fn recv_frame(&mut self) -> Result<Option<PtyFrame>, HostError> {
+        let mut chunk = [0u8; IPC_READ_BUF_BYTES];
+        loop {
+            if let Some(raw) = self.decoder.decode(&mut self.rx_buf)? {
+                return PtyFrame::from_raw(raw).map(Some).map_err(HostError::from);
+            }
+            let n = self
+                .stream
+                .read(&mut chunk)
+                .await
+                .map_err(|e| HostError::io("read attached PTY frame", e))?;
+            if n == 0 {
+                return Ok(None);
+            }
+            self.rx_buf.extend_from_slice(&chunk[..n]);
+        }
+    }
+}
+
+/// Attaches directly to a running host PTY session over local IPC (`natmux host attach`).
+pub async fn host_attach_pty(
+    paths: &ConfigPaths,
+    session_id: &str,
+    cols: u32,
+    rows: u32,
+    read_only: bool,
+) -> Result<LocalAttachedPtyStream, HostError> {
+    let endpoint = host_ipc_endpoint(paths);
+    let mut stream = connect_host_ipc(&endpoint).await?;
+    let req = LocalRequest::new(local_request::Kind::HostAttachPty(HostAttachPtyRequest {
+        session_id: session_id.to_owned(),
+        read_only,
+        cols,
+        rows,
+    }));
+    write_ipc_frame(&mut stream, &LocalIpcFrame::Request(req)).await?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| HostError::io("flush HostAttachPty request", e))?;
+
+    let ctrl_decoder = FrameDecoder::new(MAX_CONTROL_FRAME);
+    let mut rx_buf = BytesMut::with_capacity(IPC_READ_BUF_BYTES);
+    let mut chunk = [0u8; IPC_READ_BUF_BYTES];
+
+    loop {
+        if let Some(raw) = ctrl_decoder.decode(&mut rx_buf)? {
+            let frame = LocalIpcFrame::from_raw(raw)?;
+            match frame {
+                LocalIpcFrame::Response(resp) => match resp.kind()? {
+                    local_response::Kind::StreamOpened(_) => break,
+                    local_response::Kind::Error(err) => {
+                        return Err(HostError::IpcRejected {
+                            code: err.error_code().unwrap_or(ErrorCode::Internal),
+                            message: err.message.clone(),
+                        });
+                    }
+                    other => {
+                        return Err(HostError::IpcRejected {
+                            code: ErrorCode::Internal,
+                            message: format!("unexpected response to HostAttachPty: {other:?}"),
+                        });
+                    }
+                },
+                LocalIpcFrame::Request(_) => {
+                    return Err(HostError::IpcRejected {
+                        code: ErrorCode::InvalidArgument,
+                        message: "expected LocalResponse to HostAttachPty".to_owned(),
+                    });
+                }
+            }
+        }
+        let n = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|e| HostError::io("read HostAttachPty response", e))?;
+        if n == 0 {
+            return Err(HostError::IpcRejected {
+                code: ErrorCode::Internal,
+                message: "host IPC closed before HostAttachPty acknowledgement".to_owned(),
+            });
+        }
+        rx_buf.extend_from_slice(&chunk[..n]);
+    }
+
+    let pty_decoder = FrameDecoder::new(MAX_PTY_FRAME);
+    let mut client = LocalAttachedPtyStream {
+        stream,
+        rx_buf,
+        decoder: pty_decoder,
+        snapshot: None,
+    };
+
+    if let Some(PtyFrame::Snapshot(snap)) = client.recv_frame().await? {
+        client.snapshot = Some(snap);
+    }
+    Ok(client)
+}
+
+async fn handle_local_pty_attach<S>(
+    mut stream: S,
+    mut rx_buf: BytesMut,
+    req: HostAttachPtyRequest,
+    ctx: HostIpcContext,
+) -> Result<(), HostError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut attachment: LocalPtyAttachment =
+        match ctx
+            .pty
+            .attach_local(&req.session_id, req.cols, req.rows, req.read_only)
+        {
+            Ok(att) => att,
+            Err((code, msg)) => {
+                let err_resp = LocalResponse::error(code, msg);
+                write_ipc_frame(&mut stream, &LocalIpcFrame::Response(err_resp)).await?;
+                let _ = stream.flush().await;
+                return Ok(());
+            }
+        };
+
+    let opened = LocalResponse::new(local_response::Kind::StreamOpened(StreamOpenedResponse {
+        stream_id: 0,
+        welcome: None,
+    }));
+    write_ipc_frame(&mut stream, &LocalIpcFrame::Response(opened)).await?;
+
+    let snap_bytes = match attachment.snapshot.take() {
+        Some(snap) => PtyFrame::Snapshot(snap).encode_to_bytes()?,
+        None => PtyFrame::Snapshot(PtySnapshot {
+            cols: req.cols,
+            rows: req.rows,
+            screen_ansi: Vec::new(),
+        })
+        .encode_to_bytes()?,
+    };
+    stream
+        .write_all(&snap_bytes)
+        .await
+        .map_err(|e| HostError::io("write initial PTY snapshot to local attach", e))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| HostError::io("flush initial PTY snapshot", e))?;
+
+    let decoder = FrameDecoder::new(MAX_PTY_FRAME);
+    let mut chunk = [0u8; IPC_READ_BUF_BYTES];
+    let mut shutdown_rx = ctx.shutdown_tx.subscribe();
+
+    loop {
+        while let Some(raw) = decoder.decode(&mut rx_buf)? {
+            let frame = PtyFrame::from_raw(raw)?;
+            if !attachment.handle_inbound(frame).await? {
+                return Ok(());
+            }
+        }
+
+        tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            maybe_out = attachment.next_frame() => {
+                match maybe_out {
+                    Some(frame) => {
+                        let encoded = frame.encode_to_bytes()?;
+                        if stream.write_all(&encoded).await.is_err() || stream.flush().await.is_err() {
+                            break;
+                        }
+                        if matches!(frame, PtyFrame::Exit(_) | PtyFrame::Close) {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+            read_res = stream.read(&mut chunk) => {
+                match read_res {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => rx_buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn expect_ok_response(resp: LocalResponse, op: &str) -> Result<String, HostError> {

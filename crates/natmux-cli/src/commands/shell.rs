@@ -13,7 +13,7 @@ use natmux_proto::StreamType;
 use natmux_proto::constants::MAX_PTY_FRAME;
 use natmux_proto::wire::pty::{PtyFrame, PtyOpen, PtyResize};
 use prost::Message;
-use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 use crate::cli::ShellArgs;
@@ -144,6 +144,8 @@ pub async fn run(ctx: &Context, args: ShellArgs) -> Result<i32, CliError> {
         rows: u32::from(rows),
         cwd: None,
         env: BTreeMap::new(),
+        attach_session_id: args.attach,
+        read_only: args.read_only,
     };
 
     let client = ctx.daemon().await?;
@@ -164,7 +166,8 @@ pub async fn run(ctx: &Context, args: ShellArgs) -> Result<i32, CliError> {
     let mut stdout = tokio::io::stdout();
     // Always answer ConPTY's initial ESC[6n DSR query because crossterm's Win32 event reader
     // does not forward local console DSR responses back into input events.
-    let res = run_pty_bridge(ipc_stream, input_rx, &mut stdout, true).await;
+    let res =
+        run_pty_bridge_with_options(ipc_stream, input_rx, &mut stdout, true, args.read_only).await;
     stop_flag.store(true, Ordering::Release);
     res
 }
@@ -173,9 +176,24 @@ pub async fn run(ctx: &Context, args: ShellArgs) -> Result<i32, CliError> {
 /// [`DetachDetector`] (`Enter ~ .`) and forwarding [`PtyResize`] frames.
 pub async fn run_pty_bridge<W>(
     ipc_stream: ClientIpcStream,
+    input_rx: mpsc::Receiver<ShellInputEvent>,
+    output: &mut W,
+    auto_reply_dsr: bool,
+) -> Result<i32, CliError>
+where
+    W: AsyncWrite + Unpin,
+{
+    run_pty_bridge_with_options(ipc_stream, input_rx, output, auto_reply_dsr, false).await
+}
+
+/// Bridges an opened `Pty` [`ClientIpcStream`] with `input_rx` and `output`, optionally
+/// suppressing keyboard input and resize events when `read_only` is true.
+pub async fn run_pty_bridge_with_options<W>(
+    ipc_stream: ClientIpcStream,
     mut input_rx: mpsc::Receiver<ShellInputEvent>,
     output: &mut W,
     auto_reply_dsr: bool,
+    read_only: bool,
 ) -> Result<i32, CliError>
 where
     W: AsyncWrite + Unpin,
@@ -219,8 +237,23 @@ where
                                 .map_err(|e| CliError::io("flush terminal output", e))?;
                         }
                     }
+                    PtyFrame::Snapshot(snap) => {
+                        if !snap.screen_ansi.is_empty() {
+                            output
+                                .write_all(&snap.screen_ansi)
+                                .await
+                                .map_err(|e| CliError::io("write PTY snapshot", e))?;
+                            output
+                                .flush()
+                                .await
+                                .map_err(|e| CliError::io("flush PTY snapshot", e))?;
+                        }
+                    }
                     PtyFrame::Exit(exit) => {
                         return Ok(exit.code);
+                    }
+                    PtyFrame::Close => {
+                        return Ok(0);
                     }
                     PtyFrame::Rejected(rej) => {
                         return Err(CliError::TransportAuth(format!(
@@ -240,7 +273,7 @@ where
                 match maybe_ev {
                     Some(ShellInputEvent::Data(bytes)) => {
                         let outcome = detector.feed(&bytes);
-                        if !outcome.forward.is_empty() {
+                        if !read_only && !outcome.forward.is_empty() {
                             for chunk in outcome.forward.chunks(MAX_PTY_FRAME) {
                                 let frame = PtyFrame::Data(Bytes::copy_from_slice(chunk))
                                     .encode_to_bytes()?;
@@ -248,13 +281,13 @@ where
                             }
                         }
                         if outcome.detach {
-                            let close = PtyFrame::Close.encode_to_bytes()?;
-                            let _ = ipc_tx.send_encoded(&close).await;
+                            let detach = PtyFrame::Detach.encode_to_bytes()?;
+                            let _ = ipc_tx.send_encoded(&detach).await;
                             return Ok(0);
                         }
                     }
                     Some(ShellInputEvent::Resize { cols, rows }) => {
-                        if cols > 0 && rows > 0 {
+                        if !read_only && cols > 0 && rows > 0 {
                             let frame = PtyFrame::Resize(PtyResize {
                                 cols: u32::from(cols),
                                 rows: u32::from(rows),
@@ -272,11 +305,11 @@ where
     }
 }
 
-fn contains_dsr_query(bytes: &[u8]) -> bool {
+pub(crate) fn contains_dsr_query(bytes: &[u8]) -> bool {
     bytes.windows(4).any(|w| w == b"\x1b[6n")
 }
 
-fn strip_dsr_query(bytes: &[u8]) -> Vec<u8> {
+pub(crate) fn strip_dsr_query(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -290,7 +323,7 @@ fn strip_dsr_query(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-fn cursor_position_report() -> Vec<u8> {
+pub(crate) fn cursor_position_report() -> Vec<u8> {
     if std::io::stdout().is_terminal()
         && let Ok((col, row)) = crossterm::cursor::position()
     {
@@ -299,7 +332,7 @@ fn cursor_position_report() -> Vec<u8> {
     b"\x1b[1;1R".to_vec()
 }
 
-fn initial_terminal_size(is_tty: bool) -> (u16, u16) {
+pub(crate) fn initial_terminal_size(is_tty: bool) -> (u16, u16) {
     if is_tty
         && let Ok((cols, rows)) = crossterm::terminal::size()
         && cols > 0
@@ -310,7 +343,7 @@ fn initial_terminal_size(is_tty: bool) -> (u16, u16) {
     (DEFAULT_COLS, DEFAULT_ROWS)
 }
 
-fn spawn_crossterm_reader(tx: mpsc::Sender<ShellInputEvent>, stop: Arc<AtomicBool>) {
+pub(crate) fn spawn_crossterm_reader(tx: mpsc::Sender<ShellInputEvent>, stop: Arc<AtomicBool>) {
     std::thread::spawn(move || {
         while !stop.load(Ordering::Acquire) {
             match event::poll(EVENT_POLL_INTERVAL) {
@@ -349,28 +382,32 @@ fn spawn_crossterm_reader(tx: mpsc::Sender<ShellInputEvent>, stop: Arc<AtomicBoo
     });
 }
 
-fn spawn_piped_stdin_reader(tx: mpsc::Sender<ShellInputEvent>) {
-    tokio::spawn(async move {
-        let mut stdin = tokio::io::stdin();
-        let mut buf = vec![0u8; STDIN_READ_BUF_BYTES];
-        loop {
-            match stdin.read(&mut buf).await {
-                Ok(0) | Err(_) => {
-                    let _ = tx.send(ShellInputEvent::Eof).await;
-                    break;
-                }
-                Ok(n) => {
-                    if tx
-                        .send(ShellInputEvent::Data(buf[..n].to_vec()))
-                        .await
-                        .is_err()
-                    {
+pub(crate) fn spawn_piped_stdin_reader(tx: mpsc::Sender<ShellInputEvent>) {
+    // Use an OS thread rather than `tokio::io::stdin()` so a still-open stdin pipe does not
+    // stall async runtime shutdown after the remote shell detaches or exits.
+    let _ = std::thread::Builder::new()
+        .name("natmux-shell-stdin".to_owned())
+        .spawn(move || {
+            use std::io::Read;
+            let mut stdin = std::io::stdin().lock();
+            let mut buf = vec![0u8; STDIN_READ_BUF_BYTES];
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) | Err(_) => {
+                        let _ = tx.blocking_send(ShellInputEvent::Eof);
                         break;
+                    }
+                    Ok(n) => {
+                        if tx
+                            .blocking_send(ShellInputEvent::Data(buf[..n].to_vec()))
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
                 }
             }
-        }
-    });
+        });
 }
 
 /// Converts a `crossterm` [`KeyEvent`] into raw VT100/xterm terminal input bytes.
@@ -488,14 +525,14 @@ fn csi_tilde_key(code: u8, mods: KeyModifiers) -> Vec<u8> {
     }
 }
 
-struct RawTerminalGuard {
+pub(crate) struct RawTerminalGuard {
     enabled: bool,
     #[cfg(windows)]
     win_state: Option<win_vt::ConsoleModeState>,
 }
 
 impl RawTerminalGuard {
-    fn enter(is_tty: bool) -> Result<Self, CliError> {
+    pub(crate) fn enter(is_tty: bool) -> Result<Self, CliError> {
         if !is_tty {
             return Ok(Self {
                 enabled: false,

@@ -5,16 +5,22 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use natmux_host::{
-    BackgroundSpawnSpec, HostError, HostRuntime, decode_output_with_codepage, host_oem_codepage,
-    host_pair, host_peers_list, host_revoke_peer, host_set_peer_role, host_stop, is_process_alive,
+    BackgroundSpawnSpec, HostError, HostRuntime, decode_output_with_codepage, host_attach_pty,
+    host_clear_password, host_list_sessions, host_oem_codepage, host_pair, host_peers_list,
+    host_revoke_peer, host_set_password, host_set_peer_role, host_stop, is_process_alive,
     spawn_background, wait_until_process_exits,
 };
 use natmux_net::{
-    AclEntry, AclStore, ConfigPaths, EndpointConfig, NatmuxConnection, NatmuxEndpoint,
-    PairingTicket, client_handshake, init_client_state, init_host_state,
+    AclEntry, AclStore, AllowlistRule, AuthSource, ConfigPaths, EndpointConfig, ExecPolicyConfig,
+    NatmuxConnection, NatmuxEndpoint, PairingTicket, client_handshake, init_client_state,
+    init_host_state,
 };
 use natmux_proto::wire::control::ControlFrame;
 use natmux_proto::wire::exec::{ExecExit, ExecFrame, ExecOpen, ExecShell};
+use natmux_proto::wire::fs::{
+    FsDone, FsFrame, FsGetRequest, FsHashRequest, FsListRequest, FsMkdirRequest, FsOpen,
+    FsPutRequest, FsRemoveRequest, FsRenameRequest, FsStatRequest, fs_open,
+};
 use natmux_proto::wire::pty::{PtyFrame, PtyOpen, PtyResize};
 use natmux_proto::{Capability, ErrorCode, Role, StreamType};
 
@@ -263,6 +269,7 @@ async fn host_loopback_pair_pty_cyrillic_resize_and_exec() {
             rows: 24,
             cwd: None,
             env: BTreeMap::new(),
+            ..Default::default()
         })
         .encode_to_bytes()
         .unwrap();
@@ -626,6 +633,7 @@ async fn host_enforces_capabilities_limits_unknown_streams_and_live_revocation()
             name: "viewer-box".to_owned(),
             endpoint_id: viewer_ep.id(),
             role: Role::Viewer,
+            auth_source: natmux_net::AuthSource::Ticket,
             fs_roots: None,
             exec_policy: None,
         });
@@ -633,6 +641,7 @@ async fn host_enforces_capabilities_limits_unknown_streams_and_live_revocation()
             name: "term-box".to_owned(),
             endpoint_id: term_ep.id(),
             role: Role::Terminal,
+            auth_source: natmux_net::AuthSource::Ticket,
             fs_roots: None,
             exec_policy: None,
         });
@@ -676,6 +685,7 @@ async fn host_enforces_capabilities_limits_unknown_streams_and_live_revocation()
         rows: 24,
         cwd: None,
         env: BTreeMap::new(),
+        ..Default::default()
     })
     .encode_to_bytes()
     .unwrap();
@@ -719,6 +729,7 @@ async fn host_enforces_capabilities_limits_unknown_streams_and_live_revocation()
             rows: 24,
             cwd: None,
             env: BTreeMap::new(),
+            ..Default::default()
         })
         .encode_to_bytes()
         .unwrap(),
@@ -738,6 +749,7 @@ async fn host_enforces_capabilities_limits_unknown_streams_and_live_revocation()
             rows: 24,
             cwd: None,
             env: BTreeMap::new(),
+            ..Default::default()
         })
         .encode_to_bytes()
         .unwrap(),
@@ -868,6 +880,7 @@ async fn host_ipc_offline_acl_fallback_host_stop_and_background_spawn() {
         name: "offline-peer".to_owned(),
         endpoint_id: client_id,
         role: Role::Viewer,
+        auth_source: natmux_net::AuthSource::Ticket,
         fs_roots: None,
         exec_policy: None,
     });
@@ -915,4 +928,556 @@ async fn host_ipc_offline_acl_fallback_host_stop_and_background_spawn() {
     let pid = spawn_background(&spec).expect("spawn detached background process");
     assert!(pid > 0);
     assert!(wait_until_process_exits(pid, Duration::from_secs(5)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_fs_stream_upload_blake3_resume_download_and_security() {
+    let host_dir = NodeDir::new("fs-host");
+    let agent_dir = NodeDir::new("fs-agent");
+    let viewer_dir = NodeDir::new("fs-viewer");
+
+    let proj_root = host_dir.path().join("proj-root");
+    let outside_dir = host_dir.path().join("outside-secret");
+    std::fs::create_dir_all(&proj_root).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    std::fs::write(outside_dir.join("secret.txt"), b"top-secret").unwrap();
+
+    let (host_paths, runtime) = start_loopback_host(&host_dir, 4, 4).await;
+    let (_agent_paths, agent_ep) = connect_client(&agent_dir).await;
+    let (_viewer_paths, viewer_ep) = connect_client(&viewer_dir).await;
+
+    let mut roots = BTreeMap::new();
+    roots.insert("proj".to_owned(), proj_root.clone());
+    {
+        let mut acl = runtime.acl().write().await;
+        acl.upsert(AclEntry {
+            name: "agent-box".to_owned(),
+            endpoint_id: agent_ep.id(),
+            role: Role::Agent,
+            auth_source: AuthSource::Ticket,
+            fs_roots: Some(roots),
+            exec_policy: None,
+        });
+        acl.upsert(AclEntry {
+            name: "viewer-box".to_owned(),
+            endpoint_id: viewer_ep.id(),
+            role: Role::Viewer,
+            auth_source: AuthSource::Ticket,
+            fs_roots: None,
+            exec_policy: None,
+        });
+        acl.save(&host_paths.acl()).unwrap();
+    }
+
+    let host_addr = runtime.endpoint().addr();
+    let shutdown = runtime.shutdown_handle();
+    let host_task = tokio::spawn(async move { runtime.run().await });
+
+    let agent_conn = agent_ep
+        .connect(host_addr.clone(), TEST_TIMEOUT)
+        .await
+        .unwrap();
+    client_handshake(&agent_conn, "agent-box", vec![], None, TEST_TIMEOUT)
+        .await
+        .unwrap();
+
+    let viewer_conn = viewer_ep.connect(host_addr, TEST_TIMEOUT).await.unwrap();
+    client_handshake(&viewer_conn, "viewer-box", vec![], None, TEST_TIMEOUT)
+        .await
+        .unwrap();
+
+    // 1. Viewer lacks FsRead -> Rejected(Forbidden).
+    {
+        let mut s = viewer_conn.open_bi_stream(StreamType::Fs).await.unwrap();
+        s.send_encoded(
+            &FsFrame::Open(FsOpen::new(fs_open::Op::Stat(FsStatRequest {
+                path: "proj".to_owned(),
+            })))
+            .encode_to_bytes()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        match FsFrame::from_raw(s.recv_raw().await.unwrap().unwrap()).unwrap() {
+            FsFrame::Rejected(rej) => assert_eq!(rej.error_code().unwrap(), ErrorCode::Forbidden),
+            other => panic!("expected Forbidden, got {other:?}"),
+        }
+    }
+
+    // 2. Agent path traversal / reserved names are rejected with Forbidden.
+    for bad in [
+        "proj/../outside-secret/secret.txt",
+        "proj/NUL",
+        "proj/a:ads",
+    ] {
+        let mut s = agent_conn.open_bi_stream(StreamType::Fs).await.unwrap();
+        s.send_encoded(
+            &FsFrame::Open(FsOpen::new(fs_open::Op::Stat(FsStatRequest {
+                path: bad.to_owned(),
+            })))
+            .encode_to_bytes()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        match FsFrame::from_raw(s.recv_raw().await.unwrap().unwrap()).unwrap() {
+            FsFrame::Rejected(rej) => assert_eq!(
+                rej.error_code().unwrap(),
+                ErrorCode::Forbidden,
+                "expected Forbidden for {bad}"
+            ),
+            other => panic!("expected Rejected for {bad}, got {other:?}"),
+        }
+    }
+
+    // 3. Interrupted Put followed by Hash check and resumed Put + atomic rename.
+    let payload: Vec<u8> = (0..120_000usize).map(|i| ((i * 31) % 251) as u8).collect();
+    let split = 48_000usize;
+    let full_hash = blake3::hash(&payload).to_hex().to_string();
+    let partial_hash = blake3::hash(&payload[..split]).to_hex().to_string();
+
+    {
+        let mut s = agent_conn.open_bi_stream(StreamType::Fs).await.unwrap();
+        s.send_encoded(
+            &FsFrame::Open(FsOpen::new(fs_open::Op::Put(FsPutRequest {
+                path: "proj/sub/blob.bin".to_owned(),
+                size: payload.len() as u64,
+                offset: 0,
+                mtime_unix_secs: None,
+            })))
+            .encode_to_bytes()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            FsFrame::from_raw(s.recv_raw().await.unwrap().unwrap()).unwrap(),
+            FsFrame::Accepted(_)
+        ));
+        s.send_encoded(
+            &FsFrame::DataChunk(Bytes::copy_from_slice(&payload[..split]))
+                .encode_to_bytes()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        s.finish().unwrap();
+        // Wait for host to detect EOF cleanly and flush .natmux-part.
+        let _ = s.recv_raw().await;
+    }
+
+    let part_on_disk = proj_root.join("sub").join("blob.bin.natmux-part");
+    assert!(part_on_disk.is_file());
+    assert!(!proj_root.join("sub").join("blob.bin").exists());
+
+    // Verify prefix hash over FsHashRequest.
+    {
+        let mut s = agent_conn.open_bi_stream(StreamType::Fs).await.unwrap();
+        s.send_encoded(
+            &FsFrame::Open(FsOpen::new(fs_open::Op::Hash(FsHashRequest {
+                path: "proj/sub/blob.bin.natmux-part".to_owned(),
+                len: split as u64,
+            })))
+            .encode_to_bytes()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            FsFrame::from_raw(s.recv_raw().await.unwrap().unwrap()).unwrap(),
+            FsFrame::Accepted(_)
+        ));
+        match FsFrame::from_raw(s.recv_raw().await.unwrap().unwrap()).unwrap() {
+            FsFrame::HashResp(resp) => {
+                assert_eq!(resp.bytes_hashed, split as u64);
+                assert_eq!(resp.blake3_hex, partial_hash);
+            }
+            other => panic!("expected HashResp, got {other:?}"),
+        }
+    }
+
+    // Resume upload from offset = split.
+    {
+        let mut s = agent_conn.open_bi_stream(StreamType::Fs).await.unwrap();
+        s.send_encoded(
+            &FsFrame::Open(FsOpen::new(fs_open::Op::Put(FsPutRequest {
+                path: "proj/sub/blob.bin".to_owned(),
+                size: payload.len() as u64,
+                offset: split as u64,
+                mtime_unix_secs: None,
+            })))
+            .encode_to_bytes()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            FsFrame::from_raw(s.recv_raw().await.unwrap().unwrap()).unwrap(),
+            FsFrame::Accepted(_)
+        ));
+        s.send_encoded(
+            &FsFrame::DataChunk(Bytes::copy_from_slice(&payload[split..]))
+                .encode_to_bytes()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        s.send_encoded(
+            &FsFrame::Done(FsDone {
+                blake3_hex: full_hash.clone(),
+                bytes_transferred: (payload.len() - split) as u64,
+            })
+            .encode_to_bytes()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        match FsFrame::from_raw(s.recv_raw().await.unwrap().unwrap()).unwrap() {
+            FsFrame::Done(done) => {
+                assert_eq!(done.blake3_hex, full_hash);
+                assert_eq!(done.bytes_transferred, (payload.len() - split) as u64);
+            }
+            other => panic!("expected Done, got {other:?}"),
+        }
+    }
+
+    assert!(!part_on_disk.exists());
+    assert_eq!(
+        std::fs::read(proj_root.join("sub").join("blob.bin")).unwrap(),
+        payload
+    );
+
+    // 4. Download via Get, list, mkdir, rename, remove.
+    {
+        let mut s = agent_conn.open_bi_stream(StreamType::Fs).await.unwrap();
+        s.send_encoded(
+            &FsFrame::Open(FsOpen::new(fs_open::Op::Get(FsGetRequest {
+                path: "proj/sub/blob.bin".to_owned(),
+                offset: 0,
+                max_bytes: None,
+            })))
+            .encode_to_bytes()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            FsFrame::from_raw(s.recv_raw().await.unwrap().unwrap()).unwrap(),
+            FsFrame::Accepted(_)
+        ));
+        let mut downloaded = Vec::new();
+        loop {
+            match FsFrame::from_raw(s.recv_raw().await.unwrap().unwrap()).unwrap() {
+                FsFrame::DataChunk(c) => downloaded.extend_from_slice(&c),
+                FsFrame::Done(done) => {
+                    assert_eq!(done.blake3_hex, full_hash);
+                    break;
+                }
+                other => panic!("unexpected Get frame: {other:?}"),
+            }
+        }
+        assert_eq!(downloaded, payload);
+    }
+
+    for op in [
+        fs_open::Op::Mkdir(FsMkdirRequest {
+            path: "proj/extra".to_owned(),
+        }),
+        fs_open::Op::List(FsListRequest {
+            path: "proj/sub".to_owned(),
+            cursor: None,
+            limit: Some(100),
+        }),
+        fs_open::Op::Rename(FsRenameRequest {
+            from_path: "proj/sub/blob.bin".to_owned(),
+            to_path: "proj/extra/blob.bin".to_owned(),
+        }),
+        fs_open::Op::Remove(FsRemoveRequest {
+            path: "proj/extra".to_owned(),
+            recursive: true,
+        }),
+    ] {
+        let mut s = agent_conn.open_bi_stream(StreamType::Fs).await.unwrap();
+        s.send_encoded(&FsFrame::Open(FsOpen::new(op)).encode_to_bytes().unwrap())
+            .await
+            .unwrap();
+        assert!(matches!(
+            FsFrame::from_raw(s.recv_raw().await.unwrap().unwrap()).unwrap(),
+            FsFrame::Accepted(_)
+        ));
+        let second = FsFrame::from_raw(s.recv_raw().await.unwrap().unwrap()).unwrap();
+        assert!(matches!(second, FsFrame::Done(_) | FsFrame::ListResp(_)));
+    }
+
+    let audit_text = std::fs::read_to_string(host_paths.audit_log()).unwrap();
+    assert!(audit_text.contains("\"kind\":\"fs\""));
+
+    viewer_conn.close(b"done");
+    agent_conn.close(b"done");
+    viewer_ep.close().await;
+    agent_ep.close().await;
+    shutdown.shutdown();
+    host_task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_pty_detach_reattach_local_attach_exec_allowlist_and_password_ipc() {
+    let host_dir = NodeDir::new("pty2-host");
+    let term_dir = NodeDir::new("pty2-term");
+    let agent_dir = NodeDir::new("pty2-agent");
+
+    let (host_paths, runtime) = start_loopback_host(&host_dir, 4, 4).await;
+    let (_term_paths, term_ep) = connect_client(&term_dir).await;
+    let (_agent_paths, agent_ep) = connect_client(&agent_dir).await;
+
+    #[cfg(windows)]
+    let allowlist_rule = AllowlistRule {
+        program: "cmd.exe".to_owned(),
+        args_prefix: vec!["/d".to_owned(), "/c".to_owned(), "echo".to_owned()],
+    };
+    #[cfg(not(windows))]
+    let allowlist_rule = AllowlistRule {
+        program: "echo".to_owned(),
+        args_prefix: Vec::new(),
+    };
+
+    {
+        let mut acl = runtime.acl().write().await;
+        acl.upsert(AclEntry {
+            name: "term-box".to_owned(),
+            endpoint_id: term_ep.id(),
+            role: Role::Terminal,
+            auth_source: AuthSource::Ticket,
+            fs_roots: None,
+            exec_policy: None,
+        });
+        acl.upsert(AclEntry {
+            name: "restricted-agent".to_owned(),
+            endpoint_id: agent_ep.id(),
+            role: Role::Agent,
+            auth_source: AuthSource::Ticket,
+            fs_roots: None,
+            exec_policy: Some(ExecPolicyConfig::Allowlist(vec![allowlist_rule])),
+        });
+        acl.save(&host_paths.acl()).unwrap();
+    }
+
+    let host_addr = runtime.endpoint().addr();
+    let default_shell = runtime
+        .config()
+        .shells
+        .default_shell
+        .clone()
+        .expect("default shell");
+    let shutdown = runtime.shutdown_handle();
+    let host_task = tokio::spawn(async move { runtime.run().await });
+
+    // 1. Live IPC password set/clear works while host runs.
+    let set_msg = host_set_password(&host_paths, "live-pass-99", Role::Terminal)
+        .await
+        .unwrap();
+    assert!(set_msg.contains("gen 1"));
+    let clear_msg = host_clear_password(&host_paths).await.unwrap();
+    assert!(clear_msg.contains("gen 2"));
+
+    // 2. Allowlist policy blocks shell exec and disallowed argv, permits allowlisted argv,
+    //    and writes audit.jsonl entries without command stdout.
+    let agent_conn = agent_ep
+        .connect(host_addr.clone(), TEST_TIMEOUT)
+        .await
+        .unwrap();
+    client_handshake(&agent_conn, "restricted-agent", vec![], None, TEST_TIMEOUT)
+        .await
+        .unwrap();
+
+    let (shell_code, _) = run_exec_and_collect(
+        &agent_conn,
+        ExecOpen {
+            command: Some("echo NOPE".to_owned()),
+            argv: Vec::new(),
+            shell: ExecShell::Default as i32,
+            cwd: None,
+            env: BTreeMap::new(),
+            stdin: None,
+            timeout_ms: None,
+            max_output_bytes: None,
+            stream_stdin: false,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(shell_code, ErrorCode::Forbidden);
+
+    #[cfg(windows)]
+    let allowed_argv = vec![
+        "cmd.exe".to_owned(),
+        "/d".to_owned(),
+        "/c".to_owned(),
+        "echo".to_owned(),
+        "ALLOWLIST_SECRET_OUT".to_owned(),
+    ];
+    #[cfg(not(windows))]
+    let allowed_argv = vec!["echo".to_owned(), "ALLOWLIST_SECRET_OUT".to_owned()];
+
+    let (out, _, exit) = run_exec_and_collect(
+        &agent_conn,
+        ExecOpen {
+            command: None,
+            argv: allowed_argv,
+            shell: ExecShell::None as i32,
+            cwd: None,
+            env: BTreeMap::new(),
+            stdin: None,
+            timeout_ms: None,
+            max_output_bytes: None,
+            stream_stdin: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(exit.code, 0);
+    assert!(String::from_utf8_lossy(&out).contains("ALLOWLIST_SECRET_OUT"));
+
+    let audit_log = std::fs::read_to_string(host_paths.audit_log()).unwrap();
+    assert!(audit_log.contains("\"kind\":\"exec\""));
+    assert!(audit_log.contains("\"allowed\":false"));
+
+    // 3. Open PTY, write command, detach via PtyDetach, attach locally via host_attach_pty,
+    //    and reattach remotely, observing simultaneous multi-subscriber broadcast.
+    let term_conn = term_ep.connect(host_addr, TEST_TIMEOUT).await.unwrap();
+    client_handshake(&term_conn, "term-box", vec![], None, TEST_TIMEOUT)
+        .await
+        .unwrap();
+
+    let pty1 = term_conn.open_bi_stream(StreamType::Pty).await.unwrap();
+    let (mut pty1_send, mut pty1_recv) = pty1.into_split();
+    pty1_send
+        .send_encoded(
+            &PtyFrame::Open(PtyOpen {
+                shell: default_shell,
+                cols: 100,
+                rows: 30,
+                cwd: None,
+                env: BTreeMap::new(),
+                ..Default::default()
+            })
+            .encode_to_bytes()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let session_id = match PtyFrame::from_raw(pty1_recv.recv_raw().await.unwrap().unwrap()).unwrap()
+    {
+        PtyFrame::Accepted(acc) => acc.detail,
+        other => panic!("expected Pty Accepted, got {other:?}"),
+    };
+
+    let mut dsr_replied = false;
+    let mut pty1_acc = Vec::new();
+    // Drain ConPTY DSR before/during command execution.
+    pty1_send
+        .send_encoded(
+            &PtyFrame::Data(Bytes::from_static(b"echo BEFORE_DETACH\r\n"))
+                .encode_to_bytes()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let got_before = read_pty_until(
+        &mut pty1_recv,
+        &mut pty1_send,
+        &mut dsr_replied,
+        &mut pty1_acc,
+        TEST_TIMEOUT,
+        |clean| clean.contains("BEFORE_DETACH"),
+    )
+    .await;
+    assert!(
+        got_before,
+        "expected BEFORE_DETACH in PTY output, got:\n{}",
+        strip_vt_sequences(&String::from_utf8_lossy(&pty1_acc))
+    );
+
+    // Detach cleanly (session remains alive during detach_grace).
+    pty1_send
+        .send_encoded(&PtyFrame::Detach.encode_to_bytes().unwrap())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let listed = host_list_sessions(&host_paths).await.unwrap();
+    assert_eq!(listed.sessions.len(), 1);
+    assert_eq!(listed.sessions[0].session_id, session_id);
+    assert_eq!(listed.sessions[0].attached_clients, 0);
+    assert!(listed.sessions[0].detached_since_unix_ms.is_some());
+
+    // Local read-only attach receives vt100 snapshot and broadcasts.
+    let mut local_obs = host_attach_pty(&host_paths, &session_id, 100, 30, true)
+        .await
+        .unwrap();
+    assert!(local_obs.snapshot.is_some());
+
+    // Remote reattach via PtyOpen { attach_session_id: Some(session_id) } receives Snapshot and
+    // triggers resize arbitration + shared live output.
+    let mut pty2 = term_conn.open_bi_stream(StreamType::Pty).await.unwrap();
+    pty2.send_encoded(
+        &PtyFrame::Open(PtyOpen {
+            shell: String::new(),
+            cols: 80,
+            rows: 24,
+            cwd: None,
+            env: BTreeMap::new(),
+            attach_session_id: Some(session_id.clone()),
+            read_only: false,
+        })
+        .encode_to_bytes()
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        PtyFrame::from_raw(pty2.recv_raw().await.unwrap().unwrap()).unwrap(),
+        PtyFrame::Accepted(_)
+    ));
+    assert!(matches!(
+        PtyFrame::from_raw(pty2.recv_raw().await.unwrap().unwrap()).unwrap(),
+        PtyFrame::Snapshot(_)
+    ));
+
+    pty2.send_encoded(
+        &PtyFrame::Data(Bytes::from_static(b"echo SHARED_MULTI_SUB\r\n"))
+            .encode_to_bytes()
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let mut obs_out = String::new();
+    let deadline2 = tokio::time::Instant::now() + TEST_TIMEOUT;
+    while tokio::time::Instant::now() < deadline2
+        && !strip_vt_sequences(&obs_out).contains("SHARED_MULTI_SUB")
+    {
+        if let Ok(Ok(Some(PtyFrame::Data(bytes)))) =
+            tokio::time::timeout(Duration::from_secs(2), local_obs.recv_frame()).await
+        {
+            obs_out.push_str(&String::from_utf8_lossy(&bytes));
+        }
+    }
+    assert!(
+        strip_vt_sequences(&obs_out).contains("SHARED_MULTI_SUB"),
+        "expected SHARED_MULTI_SUB on local observer, got:\n{}",
+        strip_vt_sequences(&obs_out)
+    );
+
+    pty2.send_encoded(&PtyFrame::Close.encode_to_bytes().unwrap())
+        .await
+        .unwrap();
+    drop(local_obs);
+
+    term_conn.close(b"done");
+    agent_conn.close(b"done");
+    term_ep.close().await;
+    agent_ep.close().await;
+    shutdown.shutdown();
+    host_task.await.unwrap().unwrap();
 }

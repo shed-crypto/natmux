@@ -4,13 +4,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use iroh::{EndpointAddr, EndpointId};
+use iroh::{EndpointAddr, EndpointId, RelayUrl, TransportAddr};
 use natmux_net::{
-    ClientState, ConnectionStatsSummary, FramedBiStream, NatmuxConnection, NatmuxEndpoint,
-    PairingTicket, SavedPeer, client_handshake,
+    ClientHandshakeOptions, ClientState, ConnectionStatsSummary, FramedBiStream, NatmuxConnection,
+    NatmuxEndpoint, PairingTicket, PersonalAccount, SavedPeer, client_handshake_with_options,
+    merge_account_peers,
 };
 use natmux_proto::wire::control::{OpenAccepted, OpenRejected, Welcome};
-use natmux_proto::wire::local_ipc::PairResponse;
+use natmux_proto::wire::local_ipc::{PairByPasswordRequest, PairResponse};
+use natmux_proto::wire::pty::{PtyFrame, PtySessionsList};
 use natmux_proto::{ErrorCode, ProtoError, StreamType};
 use prost::Message;
 use tokio::sync::{Mutex, RwLock};
@@ -76,6 +78,7 @@ impl PooledHostConn {
 pub struct ConnectionPool {
     endpoint: NatmuxEndpoint,
     state: Arc<RwLock<ClientState>>,
+    account: Arc<RwLock<Option<PersonalAccount>>>,
     client_name: String,
     connect_timeout: Duration,
     conns: Arc<RwLock<HashMap<EndpointId, Arc<PooledHostConn>>>>,
@@ -91,14 +94,32 @@ impl ConnectionPool {
         client_name: impl Into<String>,
         connect_timeout: Duration,
     ) -> Self {
+        let initial_account = {
+            let guard = state.try_read().ok();
+            guard
+                .and_then(|s| PersonalAccount::load(&s.paths).ok())
+                .flatten()
+        };
         Self {
             endpoint,
             state,
+            account: Arc::new(RwLock::new(initial_account)),
             client_name: client_name.into(),
             connect_timeout,
             conns: Arc::new(RwLock::new(HashMap::new())),
             connect_locks: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Updates the active personal account key used during outgoing `Hello` handshakes.
+    pub async fn set_account(&self, account: Option<PersonalAccount>) {
+        *self.account.write().await = account;
+    }
+
+    /// Returns a cloned snapshot of the currently loaded personal account, if any.
+    #[must_use]
+    pub async fn account(&self) -> Option<PersonalAccount> {
+        self.account.read().await.clone()
     }
 
     /// Returns the local client [`EndpointId`].
@@ -145,6 +166,8 @@ impl ConnectionPool {
                     endpoint_id,
                     relay_url: None,
                     direct_addrs: Vec::new(),
+                    updated_at_unix_secs: None,
+                    account_synced: false,
                 },
             ));
         }
@@ -169,20 +192,55 @@ impl ConnectionPool {
 
         let addr = peer.to_endpoint_addr()?;
         let conn = self.endpoint.connect(addr, self.connect_timeout).await?;
-        let outcome = client_handshake(
+        let account = self.account.read().await.clone();
+        let account_peers = if let Some(ref acc) = account {
+            let state = self.state.read().await;
+            acc.export_synced_peers(&state.peers)
+        } else {
+            Vec::new()
+        };
+
+        let outcome = client_handshake_with_options(
             &conn,
             &self.client_name,
             Vec::new(),
-            None,
+            ClientHandshakeOptions {
+                account: account.as_ref(),
+                account_peers,
+                ..Default::default()
+            },
             self.connect_timeout,
         )
         .await?;
+
+        self.merge_welcome_account_peers(account.as_ref(), &outcome.welcome)
+            .await?;
 
         let pooled = self
             .store_connection(conn, outcome.welcome, outcome.control_stream)
             .await;
         self.refresh_saved_addrs(peer.endpoint_id).await?;
         Ok(pooled)
+    }
+
+    async fn merge_welcome_account_peers(
+        &self,
+        account: Option<&PersonalAccount>,
+        welcome: &Welcome,
+    ) -> Result<(), ClientError> {
+        let Some(acc) = account else {
+            return Ok(());
+        };
+        if welcome.account_peers.is_empty() {
+            return Ok(());
+        }
+        let mut state = self.state.write().await;
+        let changed =
+            merge_account_peers(&acc.account_id(), &mut state.peers, &welcome.account_peers)?;
+        if changed > 0 {
+            state.peers.save(&state.paths.peers())?;
+        }
+        Ok(())
     }
 
     /// Pairs with a host using a `natmux1...` ticket, saves it in `peers.toml`,
@@ -215,11 +273,16 @@ impl ConnectionPool {
             .endpoint
             .connect(ticket.to_endpoint_addr(), self.connect_timeout)
             .await?;
-        let outcome = client_handshake(
+        let account = self.account.read().await.clone();
+        let outcome = client_handshake_with_options(
             &conn,
             &self.client_name,
             Vec::new(),
-            Some(ticket.pair_secret),
+            ClientHandshakeOptions {
+                pair_secret: Some(ticket.pair_secret),
+                account: account.as_ref(),
+                ..Default::default()
+            },
             self.connect_timeout,
         )
         .await?;
@@ -235,12 +298,16 @@ impl ConnectionPool {
                 endpoint_id: ticket.endpoint_id,
                 relay_url: ticket.relay_url.as_ref().map(ToString::to_string),
                 direct_addrs: ticket.direct_addrs.clone(),
+                updated_at_unix_secs: None,
+                account_synced: account.is_some(),
             };
             state.peers.upsert(resolved_alias.clone(), saved);
             state.peers.save(&state.paths.peers())?;
             resolved_alias
         };
 
+        self.merge_welcome_account_peers(account.as_ref(), &outcome.welcome)
+            .await?;
         self.store_connection(conn, outcome.welcome, outcome.control_stream)
             .await;
         self.refresh_saved_addrs(ticket.endpoint_id).await?;
@@ -250,6 +317,154 @@ impl ConnectionPool {
             endpoint_id: ticket.endpoint_id.to_string(),
             host_name,
         })
+    }
+
+    /// Pairs with a host using endpoint ID, optional address hints, and reusable host password.
+    pub async fn pair_by_password(
+        &self,
+        req: &PairByPasswordRequest,
+    ) -> Result<PairResponse, ClientError> {
+        let endpoint_id: EndpointId = req.endpoint_id.trim().parse().map_err(|err| {
+            ClientError::InvalidArgument(format!(
+                "invalid endpoint id `{}`: {err}",
+                req.endpoint_id
+            ))
+        })?;
+        let requested_alias = req
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        if let Some(ref alias) = requested_alias {
+            let state = self.state.read().await;
+            if let Some(existing) = state.peers.peers.get(alias)
+                && existing.endpoint_id != endpoint_id
+            {
+                return Err(ClientError::InvalidArgument(format!(
+                    "peer alias `{alias}` already exists for another host"
+                )));
+            }
+        }
+
+        let mut addrs = Vec::with_capacity(req.direct_addrs.len() + 1);
+        let parsed_relay = match &req.relay_url {
+            Some(raw) if !raw.trim().is_empty() => {
+                let url: RelayUrl = raw.trim().parse().map_err(|err| {
+                    ClientError::InvalidArgument(format!("invalid relay URL `{raw}`: {err}"))
+                })?;
+                addrs.push(TransportAddr::Relay(url.clone()));
+                Some(url.to_string())
+            }
+            _ => None,
+        };
+        let mut parsed_ips = Vec::with_capacity(req.direct_addrs.len());
+        for raw in &req.direct_addrs {
+            let sock: std::net::SocketAddr = raw.trim().parse().map_err(|err| {
+                ClientError::InvalidArgument(format!("invalid socket address `{raw}`: {err}"))
+            })?;
+            parsed_ips.push(sock);
+            addrs.push(TransportAddr::Ip(sock));
+        }
+        let target_addr = EndpointAddr::from_parts(endpoint_id, addrs);
+
+        let lock = self.connect_lock_for(endpoint_id).await;
+        let _serial = lock.lock().await;
+
+        let conn = self
+            .endpoint
+            .connect(target_addr, self.connect_timeout)
+            .await?;
+        let account = self.account.read().await.clone();
+        let outcome = client_handshake_with_options(
+            &conn,
+            &self.client_name,
+            Vec::new(),
+            ClientHandshakeOptions {
+                password: Some(req.password.clone()),
+                account: account.as_ref(),
+                ..Default::default()
+            },
+            self.connect_timeout,
+        )
+        .await?;
+        let host_name = outcome.welcome.host_name.clone();
+
+        let alias = {
+            let mut state = self.state.write().await;
+            let resolved_alias = match requested_alias {
+                Some(explicit) => explicit,
+                None => unique_alias_for_peer(&state, &host_name, endpoint_id),
+            };
+            let saved = SavedPeer {
+                endpoint_id,
+                relay_url: parsed_relay,
+                direct_addrs: parsed_ips,
+                updated_at_unix_secs: None,
+                account_synced: account.is_some(),
+            };
+            state.peers.upsert(resolved_alias.clone(), saved);
+            state.peers.save(&state.paths.peers())?;
+            resolved_alias
+        };
+
+        self.merge_welcome_account_peers(account.as_ref(), &outcome.welcome)
+            .await?;
+        self.store_connection(conn, outcome.welcome, outcome.control_stream)
+            .await;
+        self.refresh_saved_addrs(endpoint_id).await?;
+
+        Ok(PairResponse {
+            name: alias,
+            endpoint_id: endpoint_id.to_string(),
+            host_name,
+        })
+    }
+
+    /// Queries active and detached PTY sessions on a remote host.
+    pub async fn list_remote_sessions(
+        &self,
+        target_host: &str,
+    ) -> Result<PtySessionsList, ClientError> {
+        let (_, peer) = self.resolve_target(target_host).await?;
+        let pooled = self.get_or_connect(&peer).await?;
+        let mut stream = pooled.connection().open_bi_stream(StreamType::Pty).await?;
+        let list_bytes = PtyFrame::ListSessions.encode_to_bytes()?;
+        stream.send_encoded(&list_bytes).await?;
+
+        let accepted_raw = tokio::time::timeout(self.connect_timeout, stream.recv_raw())
+            .await
+            .map_err(|_| ClientError::Timeout(self.connect_timeout))??
+            .ok_or(natmux_net::NetError::UnexpectedEof)?;
+
+        match PtyFrame::from_raw(accepted_raw)? {
+            PtyFrame::Accepted(_) => {}
+            PtyFrame::Rejected(rej) => {
+                let code = rej.error_code().unwrap_or(ErrorCode::Internal);
+                return Err(ClientError::RemoteRejected {
+                    code,
+                    message: rej.message,
+                });
+            }
+            other => {
+                return Err(ClientError::UnexpectedIpcResponse(format!(
+                    "expected Pty Accepted or Rejected, got {other:?}"
+                )));
+            }
+        }
+
+        let list_raw = tokio::time::timeout(self.connect_timeout, stream.recv_raw())
+            .await
+            .map_err(|_| ClientError::Timeout(self.connect_timeout))??
+            .ok_or(natmux_net::NetError::UnexpectedEof)?;
+
+        match PtyFrame::from_raw(list_raw)? {
+            PtyFrame::SessionsList(list) => Ok(list),
+            other => Err(ClientError::UnexpectedIpcResponse(format!(
+                "expected Pty SessionsList, got {other:?}"
+            ))),
+        }
     }
 
     /// Opens a prioritized bidirectional stream on `peer`, sends the initial `Open` payload,

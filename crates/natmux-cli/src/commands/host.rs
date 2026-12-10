@@ -1,17 +1,30 @@
 //! `natmux host` lifecycle, pairing, and ACL management handlers.
 
+use std::io::{IsTerminal, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use bytes::Bytes;
 use natmux_host::{
-    AutostartSpec, AutostartTarget, HostRuntime, disable_autostart, enable_autostart, host_pair,
-    host_peers_list, host_revoke_peer, host_set_peer_role, host_stop, spawn_background,
+    AutostartSpec, AutostartTarget, HostRuntime, LocalAttachedPtyStream, disable_autostart,
+    enable_autostart, host_attach_pty, host_clear_password, host_pair, host_peers_list,
+    host_revoke_peer, host_set_password, host_set_peer_role, host_stop, spawn_background,
 };
-use natmux_net::{EndpointConfig, init_host_state, parse_duration, render_qr_ascii};
-use natmux_proto::constants::PAIR_TTL_SECS;
-use natmux_proto::wire::local_ipc::LocalRequest;
-use natmux_proto::wire::local_ipc::{HostPeersListRequest, local_request};
+use natmux_net::{EndpointConfig, init_host_state, parse_duration, render_qr_compact};
+use natmux_proto::constants::{MAX_PTY_FRAME, PAIR_TTL_SECS};
+use natmux_proto::wire::local_ipc::{HostPeersListRequest, LocalRequest, local_request};
+use natmux_proto::wire::pty::{PtyFrame, PtyResize};
 use serde::Serialize;
+use tokio::io::AsyncWriteExt;
+use tokio::sync::mpsc;
 
 use crate::cli::{
-    HostArgs, HostAutostartCommand, HostCommand, HostPairArgs, HostPeersCommand, HostStartArgs,
+    HostArgs, HostAttachArgs, HostAutostartCommand, HostCommand, HostPairArgs, HostPeersCommand,
+    HostSetPasswordArgs, HostStartArgs,
+};
+use crate::commands::shell::{
+    DetachDetector, RawTerminalGuard, ShellInputEvent, initial_terminal_size,
+    spawn_crossterm_reader, spawn_piped_stdin_reader,
 };
 use crate::context::{Context, current_exe, path_arg, wait_ready};
 use crate::error::CliError;
@@ -27,6 +40,9 @@ pub async fn run(ctx: &Context, args: HostArgs) -> Result<i32, CliError> {
             HostAutostartCommand::Disable => set_autostart(ctx, false)?,
         },
         HostCommand::Pair(pair) => pair_host(ctx, pair).await?,
+        HostCommand::SetPassword(pw) => set_password_host(ctx, pw).await?,
+        HostCommand::ClearPassword => clear_password_host(ctx).await?,
+        HostCommand::Attach(attach) => return attach_host_pty(ctx, attach).await,
         HostCommand::Peers(peers) => match peers.command {
             HostPeersCommand::List => list_peers(ctx).await?,
             HostPeersCommand::Revoke { name } => revoke_peer(ctx, &name).await?,
@@ -187,13 +203,20 @@ async fn pair_host(ctx: &Context, args: HostPairArgs) -> Result<(), CliError> {
     };
 
     let response = host_pair(&ctx.paths, args.role.into(), Some(ttl_secs)).await?;
-    let text = format!(
-        "{}\n{}\nRole: {} (single use, expires in {ttl_secs}s)\nPair on the client with: natmux pair {}",
-        render_qr_ascii(&response.ticket)?,
-        response.ticket,
-        response.role,
-        response.ticket
-    );
+    let text = if args.no_qr {
+        format!(
+            "{}\nRole: {} (single use, expires in {ttl_secs}s)\nPair on the client with: natmux pair {}",
+            response.ticket, response.role, response.ticket
+        )
+    } else {
+        format!(
+            "{}\n{}\nRole: {} (single use, expires in {ttl_secs}s)\nPair on the client with: natmux pair {}",
+            render_qr_compact(&response.ticket)?,
+            response.ticket,
+            response.role,
+            response.ticket
+        )
+    };
     emit(
         ctx.format,
         &PairTicket {
@@ -260,4 +283,156 @@ async fn set_role(ctx: &Context, name: &str, role: natmux_proto::Role) -> Result
         },
         message,
     )
+}
+
+async fn set_password_host(ctx: &Context, args: HostSetPasswordArgs) -> Result<(), CliError> {
+    let password = match args.password {
+        Some(pw) if !pw.is_empty() => pw,
+        _ => read_password_prompt("New host password: ")?,
+    };
+    let message = host_set_password(&ctx.paths, &password, args.role.into()).await?;
+    emit(
+        ctx.format,
+        &MessageResult {
+            ok: true,
+            message: message.clone(),
+        },
+        message,
+    )
+}
+
+async fn clear_password_host(ctx: &Context) -> Result<(), CliError> {
+    let message = host_clear_password(&ctx.paths).await?;
+    emit(
+        ctx.format,
+        &MessageResult {
+            ok: true,
+            message: message.clone(),
+        },
+        message,
+    )
+}
+
+pub(crate) fn read_password_prompt(prompt: &str) -> Result<String, CliError> {
+    eprint!("{prompt}");
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .map_err(|e| CliError::io("read password input", e))?;
+    let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_owned();
+    if trimmed.is_empty() {
+        return Err(CliError::InvalidArgument(
+            "password must not be empty".to_owned(),
+        ));
+    }
+    Ok(trimmed)
+}
+
+async fn attach_host_pty(ctx: &Context, args: HostAttachArgs) -> Result<i32, CliError> {
+    let is_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let (cols, rows) = initial_terminal_size(is_tty);
+    let mut stream = host_attach_pty(
+        &ctx.paths,
+        &args.id,
+        u32::from(cols),
+        u32::from(rows),
+        args.read_only,
+    )
+    .await?;
+
+    let _raw_guard = RawTerminalGuard::enter(is_tty)?;
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let (input_tx, input_rx) = mpsc::channel::<ShellInputEvent>(64);
+    if is_tty {
+        spawn_crossterm_reader(input_tx, Arc::clone(&stop_flag));
+    } else {
+        spawn_piped_stdin_reader(input_tx);
+    }
+
+    let mut stdout = tokio::io::stdout();
+    if let Some(snap) = stream.snapshot.take()
+        && !snap.screen_ansi.is_empty()
+    {
+        stdout
+            .write_all(&snap.screen_ansi)
+            .await
+            .map_err(|e| CliError::io("write initial PTY snapshot", e))?;
+        stdout
+            .flush()
+            .await
+            .map_err(|e| CliError::io("flush initial PTY snapshot", e))?;
+    }
+
+    let res = bridge_local_attached(&mut stream, input_rx, &mut stdout, args.read_only).await;
+    stop_flag.store(true, Ordering::Release);
+    res
+}
+
+async fn bridge_local_attached<W: tokio::io::AsyncWrite + Unpin>(
+    stream: &mut LocalAttachedPtyStream,
+    mut input_rx: mpsc::Receiver<ShellInputEvent>,
+    output: &mut W,
+    read_only: bool,
+) -> Result<i32, CliError> {
+    let mut detector = DetachDetector::new();
+    let mut input_open = true;
+
+    loop {
+        tokio::select! {
+            biased;
+
+            inbound = stream.recv_frame() => {
+                match inbound? {
+                    Some(PtyFrame::Data(data)) => {
+                        if !data.is_empty() {
+                            output
+                                .write_all(&data)
+                                .await
+                                .map_err(|e| CliError::io("write attached terminal output", e))?;
+                            output
+                                .flush()
+                                .await
+                                .map_err(|e| CliError::io("flush attached terminal output", e))?;
+                        }
+                    }
+                    Some(PtyFrame::Exit(exit)) => return Ok(exit.code),
+                    Some(PtyFrame::Close) | None => return Ok(0),
+                    Some(_) => {}
+                }
+            }
+
+            maybe_ev = input_rx.recv(), if input_open => {
+                match maybe_ev {
+                    Some(ShellInputEvent::Data(bytes)) => {
+                        let outcome = detector.feed(&bytes);
+                        if !read_only && !outcome.forward.is_empty() {
+                            for chunk in outcome.forward.chunks(MAX_PTY_FRAME) {
+                                stream
+                                    .send_frame(&PtyFrame::Data(Bytes::copy_from_slice(chunk)))
+                                    .await?;
+                            }
+                        }
+                        if outcome.detach {
+                            let _ = stream.send_frame(&PtyFrame::Detach).await;
+                            return Ok(0);
+                        }
+                    }
+                    Some(ShellInputEvent::Resize { cols, rows }) => {
+                        if !read_only && cols > 0 && rows > 0 {
+                            stream
+                                .send_frame(&PtyFrame::Resize(PtyResize {
+                                    cols: u32::from(cols),
+                                    rows: u32::from(rows),
+                                }))
+                                .await?;
+                        }
+                    }
+                    Some(ShellInputEvent::Eof) | None => {
+                        input_open = false;
+                    }
+                }
+            }
+        }
+    }
 }

@@ -165,13 +165,104 @@ impl HostSetRoleRequest {
 #[derive(Clone, PartialEq, Eq, prost::Message)]
 pub struct HostStopRequest {}
 
+/// Host IPC request to configure or rotate the host password.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct HostSetPasswordRequest {
+    /// New plaintext password sent over the local host IPC socket.
+    #[prost(string, tag = "1")]
+    pub password: String,
+    /// Canonical [`Role`] name granted to password-paired clients.
+    #[prost(string, tag = "2")]
+    pub role: String,
+}
+
+impl HostSetPasswordRequest {
+    /// Parses [`Self::role`] into a typed [`Role`].
+    pub fn parsed_role(&self) -> Result<Role, ProtoError> {
+        self.role.parse()
+    }
+}
+
+/// Host IPC request to remove the host password and revoke password-paired clients.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct HostClearPasswordRequest {}
+
+/// Host IPC request to attach to a running PTY session locally.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct HostAttachPtyRequest {
+    /// Target PTY session identifier.
+    #[prost(string, tag = "1")]
+    pub session_id: String,
+    /// When true, input frames from the attached terminal are ignored.
+    #[prost(bool, tag = "2")]
+    pub read_only: bool,
+    /// Initial terminal width in columns.
+    #[prost(uint32, tag = "3")]
+    pub cols: u32,
+    /// Initial terminal height in rows.
+    #[prost(uint32, tag = "4")]
+    pub rows: u32,
+}
+
+/// Host IPC request to list active and detached PTY sessions hosted locally.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct HostListSessionsRequest {}
+
+/// IPC request to initialize a new personal Ed25519 account identity.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct AccountInitRequest {}
+
+/// IPC request to import an existing personal account key token or mnemonic phrase.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct AccountLoginRequest {
+    /// Encoded `natmux-acc1...` account key token or recovery phrase.
+    #[prost(string, tag = "1")]
+    pub key_or_phrase: String,
+}
+
+/// IPC request to inspect the current personal account configuration.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct AccountStatusRequest {}
+
+/// IPC request to remove the local personal account identity.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct AccountLogoutRequest {}
+
+/// Client daemon IPC request to pair with a host using endpoint ID and password.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct PairByPasswordRequest {
+    /// Target host Ed25519 endpoint ID.
+    #[prost(string, tag = "1")]
+    pub endpoint_id: String,
+    /// Plaintext host password for initial pairing.
+    #[prost(string, tag = "2")]
+    pub password: String,
+    /// Optional local alias override for the host.
+    #[prost(string, optional, tag = "3")]
+    pub name: Option<String>,
+    /// Optional relay URL hint for dialing the host.
+    #[prost(string, optional, tag = "4")]
+    pub relay_url: Option<String>,
+    /// Optional direct socket addresses (`ip:port`) for dialing the host.
+    #[prost(string, repeated, tag = "5")]
+    pub direct_addrs: Vec<String>,
+}
+
+/// Client daemon IPC request to query active and detached PTY sessions on a remote peer.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct RemoteSessionsListRequest {
+    /// Saved alias or endpoint ID of the remote host.
+    #[prost(string, tag = "1")]
+    pub peer: String,
+}
+
 /// Top-level local IPC request envelope shared by client daemon and host control channels.
 #[derive(Clone, PartialEq, Eq, prost::Message)]
 pub struct LocalRequest {
     /// Concrete RPC payload.
     #[prost(
         oneof = "local_request::Kind",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23"
     )]
     pub kind: Option<local_request::Kind>,
 }
@@ -222,6 +313,36 @@ pub mod local_request {
         /// Stop the running host process.
         #[prost(message, tag = "13")]
         HostStop(HostStopRequest),
+        /// Configure or rotate the host password.
+        #[prost(message, tag = "14")]
+        HostSetPassword(HostSetPasswordRequest),
+        /// Clear the host password and revoke password-paired clients.
+        #[prost(message, tag = "15")]
+        HostClearPassword(HostClearPasswordRequest),
+        /// Attach locally to a running PTY session on the host.
+        #[prost(message, tag = "16")]
+        HostAttachPty(HostAttachPtyRequest),
+        /// List active and detached PTY sessions on the host.
+        #[prost(message, tag = "17")]
+        HostListSessions(HostListSessionsRequest),
+        /// Initialize a new personal account identity.
+        #[prost(message, tag = "18")]
+        AccountInit(AccountInitRequest),
+        /// Import an existing personal account identity.
+        #[prost(message, tag = "19")]
+        AccountLogin(AccountLoginRequest),
+        /// Query local personal account status.
+        #[prost(message, tag = "20")]
+        AccountStatus(AccountStatusRequest),
+        /// Remove the local personal account identity.
+        #[prost(message, tag = "21")]
+        AccountLogout(AccountLogoutRequest),
+        /// Pair with a remote host using endpoint ID and password.
+        #[prost(message, tag = "22")]
+        PairByPassword(PairByPasswordRequest),
+        /// Query active and detached PTY sessions on a remote host.
+        #[prost(message, tag = "23")]
+        RemoteSessionsList(RemoteSessionsListRequest),
     }
 }
 
@@ -424,11 +545,28 @@ pub struct HostPeersListResponse {
     pub peers: Vec<HostPeerInfo>,
 }
 
+/// Response describing the local personal account state.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct AccountStatusResponse {
+    /// Whether a personal account identity is currently configured locally.
+    #[prost(bool, tag = "1")]
+    pub initialized: bool,
+    /// Public personal account identifier derived from the account Ed25519 key.
+    #[prost(string, optional, tag = "2")]
+    pub account_id: Option<String>,
+    /// Exportable `natmux-acc1...` account key token when explicitly returned by init/status.
+    #[prost(string, optional, tag = "3")]
+    pub key_token: Option<String>,
+    /// Number of saved peers tagged for synchronization with this account.
+    #[prost(uint32, tag = "4")]
+    pub synced_peers: u32,
+}
+
 /// Top-level local IPC response envelope shared by client daemon and host control channels.
 #[derive(Clone, PartialEq, Eq, prost::Message)]
 pub struct LocalResponse {
     /// Concrete response payload.
-    #[prost(oneof = "local_response::Kind", tags = "1, 2, 3, 4, 5, 6, 7, 8")]
+    #[prost(oneof = "local_response::Kind", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10")]
     pub kind: Option<local_response::Kind>,
 }
 
@@ -463,6 +601,12 @@ pub mod local_response {
         /// Host ACL client list.
         #[prost(message, tag = "8")]
         HostPeers(HostPeersListResponse),
+        /// Personal account configuration state.
+        #[prost(message, tag = "9")]
+        AccountStatus(AccountStatusResponse),
+        /// Active and detached PTY session inventory.
+        #[prost(message, tag = "10")]
+        Sessions(crate::wire::pty::PtySessionsList),
     }
 }
 

@@ -4,10 +4,13 @@
 pub const ALPN: &[u8] = b"natmux/1";
 
 /// Minor protocol version advertised in `Hello` and `Welcome`.
-pub const PROTO_MINOR: u32 = 1;
+pub const PROTO_MINOR: u32 = 2;
 
 /// Human-readable prefix for serialized pairing tickets.
 pub const TICKET_PREFIX: &str = "natmux1";
+
+/// Human-readable prefix for exported personal account master tokens.
+pub const ACCOUNT_TOKEN_PREFIX: &str = "natmux-acc1";
 
 /// Default UDP port on which `natmux host` listens for direct QUIC connections.
 pub const DEFAULT_LISTEN_PORT: u16 = 47800;
@@ -32,6 +35,12 @@ pub const MAX_UNAUTH_CONNS: usize = 8;
 
 /// Maximum failed pairing secret attempts before an active pairing ticket is invalidated.
 pub const MAX_PAIR_ATTEMPTS: u32 = 3;
+
+/// Maximum consecutive failed password attempts before password login is temporarily locked.
+pub const MAX_PASSWORD_ATTEMPTS: u32 = 5;
+
+/// Password lockout window in seconds after reaching [`MAX_PASSWORD_ATTEMPTS`].
+pub const PASSWORD_LOCKOUT_SECS: u64 = 900;
 
 /// Default time-to-live in seconds for a generated pairing ticket.
 pub const PAIR_TTL_SECS: u64 = 600;
@@ -89,3 +98,21 @@ pub const MAX_FS_CHUNK: usize = 256 * 1024;
 
 /// Maximum payload size in bytes for encoded video frames (16 MiB).
 pub const MAX_VIDEO_FRAME: usize = 16 * 1024 * 1024;
+
+/// Maximum bytes returned by a single MCP `read_file` call (256 KiB).
+pub const MCP_MAX_READ_BYTES: usize = 256 * 1024;
+
+/// Maximum bytes accepted by a single MCP `write_file` call (1 MiB).
+pub const MCP_MAX_WRITE_BYTES: usize = 1024 * 1024;
+
+/// Maximum directory entries returned by a single MCP `list_dir` page.
+pub const MCP_MAX_LIST_ENTRIES: usize = 1000;
+
+/// Maximum audit log file size in bytes before rotating to `audit.jsonl.1` (10 MiB).
+pub const AUDIT_MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Maximum concurrent parallel file transfer streams during recursive `cp`.
+pub const MAX_PARALLEL_FS_TRANSFERS: usize = 4;
+
+/// Temporary file suffix appended while writing partial file transfers.
+pub const FS_PART_SUFFIX: &str = ".natmux-part";

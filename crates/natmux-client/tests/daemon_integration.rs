@@ -120,6 +120,8 @@ async fn local_ipc_management_roundtrip_and_multi_node_isolation() {
             endpoint_id: fake_host_id,
             relay_url: None,
             direct_addrs: vec![],
+            updated_at_unix_secs: None,
+            account_synced: false,
         },
     );
     store.upsert(
@@ -128,6 +130,8 @@ async fn local_ipc_management_roundtrip_and_multi_node_isolation() {
             endpoint_id: other_host_id,
             relay_url: None,
             direct_addrs: vec![],
+            updated_at_unix_secs: None,
+            account_synced: false,
         },
     );
     store.save(&dir_c.paths().peers()).unwrap();
@@ -292,6 +296,7 @@ async fn active_stream_prevents_idle_shutdown_until_closed() {
         rows: 24,
         cwd: None,
         env: BTreeMap::new(),
+        ..Default::default()
     }
     .encode_to_vec();
     let (_, ipc_stream) = client
@@ -573,6 +578,7 @@ async fn end_to_end_pair_multiplexed_streams_and_lazy_reconnect() {
         rows: 40,
         cwd: None,
         env: BTreeMap::new(),
+        ..Default::default()
     }
     .encode_to_vec();
     let pty_open_b = PtyOpen {
@@ -581,6 +587,7 @@ async fn end_to_end_pair_multiplexed_streams_and_lazy_reconnect() {
         rows: 24,
         cwd: None,
         env: BTreeMap::new(),
+        ..Default::default()
     }
     .encode_to_vec();
     let exec_open = ExecOpen {
