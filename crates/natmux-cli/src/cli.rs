@@ -1,0 +1,464 @@
+//! Clap command-line interface definitions for the `natmux` binary.
+
+use std::path::PathBuf;
+
+use clap::builder::BoolishValueParser;
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use natmux_proto::Role;
+use natmux_proto::wire::exec::ExecShell;
+
+/// Environment variable enabling deterministic loopback-only networking for host and daemon
+/// processes, inherited by auto-spawned background children.
+pub const LOOPBACK_ENV: &str = "NATMUX_LOOPBACK";
+
+/// P2P remote terminal, command execution, and multiplexer CLI.
+#[derive(Debug, Parser)]
+#[command(name = "natmux", version, about = "P2P remote multiplexer over QUIC")]
+pub struct Cli {
+    /// Emit machine-readable JSON output on stdout (and JSON errors on stderr).
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    /// Override configuration and key storage directory (takes precedence over NATMUX_CONFIG_DIR).
+    #[arg(long, global = true, value_name = "PATH")]
+    pub config_dir: Option<PathBuf>,
+
+    /// Top-level command to execute.
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+/// Top-level `natmux` subcommands for v0.1.
+#[derive(Debug, Subcommand)]
+pub enum Commands {
+    /// Manage and run the local host agent.
+    Host(HostArgs),
+    /// Run or control the background client daemon.
+    Daemon(DaemonArgs),
+    /// Pair with a remote host using a `natmux1...` pairing ticket.
+    Pair(PairArgs),
+    /// List saved and discovered hosts, or update stored host addresses.
+    Peers(PeersArgs),
+    /// Rename a saved host alias.
+    Rename(RenameArgs),
+    /// Remove a saved host from local peer storage.
+    Forget(ForgetArgs),
+    /// Show connection path, latency, and address diagnostics for a saved host.
+    Status(StatusArgs),
+    /// Open an interactive raw-mode remote terminal session.
+    Shell(ShellArgs),
+    /// Execute a non-interactive command on a remote host.
+    Exec(ExecArgs),
+}
+
+/// Arguments for `natmux host`.
+#[derive(Debug, Args)]
+pub struct HostArgs {
+    /// Host management operation to perform.
+    #[command(subcommand)]
+    pub command: HostCommand,
+}
+
+/// Subcommands under `natmux host`.
+#[derive(Debug, Subcommand)]
+pub enum HostCommand {
+    /// Start the host runtime and local IPC server.
+    Start(HostStartArgs),
+    /// Gracefully stop the running local host process.
+    Stop,
+    /// Configure user-level login autostart for the host.
+    Autostart(HostAutostartArgs),
+    /// Generate a single-use pairing ticket and ASCII QR code.
+    Pair(HostPairArgs),
+    /// Inspect or modify authorized peers in the host ACL.
+    Peers(HostPeersArgs),
+}
+
+/// Arguments for `natmux host start`.
+#[derive(Debug, Args)]
+pub struct HostStartArgs {
+    /// Detach the host into a background process without blocking the terminal.
+    #[arg(long)]
+    pub background: bool,
+
+    /// Bind strictly to 127.0.0.1 with relays, DNS, and mDNS disabled.
+    #[arg(long, env = LOOPBACK_ENV, value_parser = BoolishValueParser::new())]
+    pub loopback: bool,
+}
+
+/// Arguments for `natmux host autostart`.
+#[derive(Debug, Args)]
+pub struct HostAutostartArgs {
+    /// Autostart action to perform.
+    #[command(subcommand)]
+    pub command: HostAutostartCommand,
+}
+
+/// Subcommands under `natmux host autostart`.
+#[derive(Debug, Subcommand)]
+pub enum HostAutostartCommand {
+    /// Register user-level autostart on login.
+    Enable,
+    /// Remove user-level autostart registration.
+    Disable,
+}
+
+/// Arguments for `natmux host pair`.
+#[derive(Debug, Args)]
+pub struct HostPairArgs {
+    /// Authorization role granted to the paired client.
+    #[arg(long, value_enum, default_value_t = RoleArg::Terminal)]
+    pub role: RoleArg,
+
+    /// Ticket lifetime (e.g. `10m`, `300s`, `1h`).
+    #[arg(long, value_name = "DURATION")]
+    pub ttl: Option<String>,
+}
+
+/// Arguments for `natmux host peers`.
+#[derive(Debug, Args)]
+pub struct HostPeersArgs {
+    /// ACL peer management action.
+    #[command(subcommand)]
+    pub command: HostPeersCommand,
+}
+
+/// Subcommands under `natmux host peers`.
+#[derive(Debug, Subcommand)]
+pub enum HostPeersCommand {
+    /// List authorized peers from the host ACL.
+    List,
+    /// Revoke an authorized peer and disconnect its active sessions immediately.
+    Revoke {
+        /// Peer alias or endpoint ID.
+        name: String,
+    },
+    /// Change an authorized peer's role.
+    SetRole {
+        /// Peer alias or endpoint ID.
+        name: String,
+        /// New role to assign.
+        #[arg(value_enum)]
+        role: RoleArg,
+    },
+}
+
+/// Arguments for `natmux daemon`.
+#[derive(Debug, Args)]
+#[command(args_conflicts_with_subcommands = true)]
+pub struct DaemonArgs {
+    /// Optional daemon control subcommand (`status` or `stop`).
+    #[command(subcommand)]
+    pub command: Option<DaemonCommand>,
+
+    /// Spawn the client daemon detached in the background.
+    #[arg(long)]
+    pub background: bool,
+
+    /// Bind strictly to 127.0.0.1 with relays, DNS, and mDNS disabled.
+    #[arg(long, env = LOOPBACK_ENV, value_parser = BoolishValueParser::new())]
+    pub loopback: bool,
+
+    /// Override daemon idle shutdown timeout (e.g. `10m`, `30s`).
+    #[arg(long, value_name = "DURATION")]
+    pub idle_timeout: Option<String>,
+}
+
+/// Subcommands under `natmux daemon`.
+#[derive(Debug, Subcommand)]
+pub enum DaemonCommand {
+    /// Query status of the running client daemon.
+    Status,
+    /// Gracefully shut down the running client daemon.
+    Stop,
+}
+
+/// Arguments for `natmux pair`.
+#[derive(Debug, Args)]
+pub struct PairArgs {
+    /// One-time `natmux1...` pairing ticket generated by the host.
+    pub ticket: String,
+
+    /// Local alias to save for the paired host.
+    #[arg(long, value_name = "NAME")]
+    pub name: Option<String>,
+}
+
+/// Arguments for `natmux peers`.
+#[derive(Debug, Args)]
+#[command(args_conflicts_with_subcommands = true)]
+pub struct PeersArgs {
+    /// Optional peer address management subcommand.
+    #[command(subcommand)]
+    pub command: Option<PeersCommand>,
+}
+
+/// Subcommands under `natmux peers`.
+#[derive(Debug, Subcommand)]
+pub enum PeersCommand {
+    /// Update stored relay URL or direct socket address hints for a saved host.
+    SetAddr {
+        /// Saved host alias.
+        name: String,
+        /// Replacement relay URL (pass empty string to clear).
+        #[arg(long, value_name = "URL")]
+        relay: Option<String>,
+        /// Direct socket address hint (`IP:port`); may be repeated.
+        #[arg(long = "addr", value_name = "IP:PORT")]
+        addrs: Vec<String>,
+    },
+}
+
+/// Arguments for `natmux rename`.
+#[derive(Debug, Args)]
+pub struct RenameArgs {
+    /// Existing saved host alias.
+    pub old: String,
+    /// New host alias.
+    pub new: String,
+}
+
+/// Arguments for `natmux forget`.
+#[derive(Debug, Args)]
+pub struct ForgetArgs {
+    /// Saved host alias to remove.
+    pub name: String,
+}
+
+/// Arguments for `natmux status`.
+#[derive(Debug, Args)]
+pub struct StatusArgs {
+    /// Target saved host alias or endpoint ID.
+    pub host: String,
+}
+
+/// Arguments for `natmux shell`.
+#[derive(Debug, Args)]
+pub struct ShellArgs {
+    /// Target saved host alias or endpoint ID.
+    pub host: String,
+
+    /// Named shell profile configured on the host (e.g. `pwsh`, `cmd`, `wsl`, `bash`).
+    #[arg(long = "type", value_name = "PROFILE")]
+    pub shell_type: Option<String>,
+}
+
+/// Arguments for `natmux exec`.
+#[derive(Debug, Args)]
+pub struct ExecArgs {
+    /// Target saved host alias or endpoint ID.
+    pub host: String,
+
+    /// Shell wrapper used to run the command (`default`, `none`, `powershell`, `pwsh`, `cmd`, `sh`, `bash`).
+    #[arg(long, value_enum, default_value_t = ExecShellArg::Default)]
+    pub shell: ExecShellArg,
+
+    /// Working directory on the remote host.
+    #[arg(long, value_name = "DIR")]
+    pub cwd: Option<String>,
+
+    /// Execution timeout duration (e.g. `30s`, `2m`, `500ms`).
+    #[arg(long, value_name = "DURATION")]
+    pub timeout: Option<String>,
+
+    /// Command string or executable argv (after `--` when using `--shell none`).
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+    pub command: Vec<String>,
+}
+
+/// CLI value enum mapping cleanly to [`Role`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum RoleArg {
+    /// Full access to all host capabilities.
+    Admin,
+    /// Interactive terminal and command execution (`pty`, `exec`).
+    Terminal,
+    /// Non-interactive execution and scoped filesystem access (`exec`, `fs.*`).
+    Agent,
+    /// Read-only screen viewing (`screen.view`).
+    Viewer,
+}
+
+impl From<RoleArg> for Role {
+    fn from(value: RoleArg) -> Self {
+        match value {
+            RoleArg::Admin => Self::Admin,
+            RoleArg::Terminal => Self::Terminal,
+            RoleArg::Agent => Self::Agent,
+            RoleArg::Viewer => Self::Viewer,
+        }
+    }
+}
+
+/// CLI value enum mapping cleanly to [`ExecShell`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ExecShellArg {
+    /// Use the host's configured `default_exec_shell`.
+    Default,
+    /// Run `argv[0]` directly with `argv[1..]` without invoking a shell.
+    None,
+    /// Windows PowerShell.
+    #[value(name = "powershell")]
+    PowerShell,
+    /// PowerShell 7+.
+    Pwsh,
+    /// Windows Command Prompt.
+    Cmd,
+    /// POSIX `sh`.
+    Sh,
+    /// Bourne-Again shell.
+    Bash,
+}
+
+impl From<ExecShellArg> for ExecShell {
+    fn from(value: ExecShellArg) -> Self {
+        match value {
+            ExecShellArg::Default => Self::Default,
+            ExecShellArg::None => Self::None,
+            ExecShellArg::PowerShell => Self::PowerShell,
+            ExecShellArg::Pwsh => Self::Pwsh,
+            ExecShellArg::Cmd => Self::Cmd,
+            ExecShellArg::Sh => Self::Sh,
+            ExecShellArg::Bash => Self::Bash,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_host_and_daemon_commands() {
+        let cli = Cli::try_parse_from([
+            "natmux",
+            "--config-dir",
+            "/tmp/nm",
+            "--json",
+            "host",
+            "pair",
+            "--role",
+            "agent",
+            "--ttl",
+            "5m",
+        ])
+        .unwrap();
+        assert!(cli.json);
+        assert_eq!(cli.config_dir, Some(PathBuf::from("/tmp/nm")));
+        match cli.command {
+            Commands::Host(HostArgs {
+                command: HostCommand::Pair(pair),
+            }) => {
+                assert_eq!(pair.role, RoleArg::Agent);
+                assert_eq!(pair.ttl.as_deref(), Some("5m"));
+            }
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
+
+        let cli =
+            Cli::try_parse_from(["natmux", "host", "start", "--background", "--loopback"]).unwrap();
+        match cli.command {
+            Commands::Host(HostArgs {
+                command: HostCommand::Start(start),
+            }) => {
+                assert!(start.background);
+                assert!(start.loopback);
+            }
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["natmux", "daemon", "status", "--json"]).unwrap();
+        assert!(cli.json);
+        assert!(matches!(
+            cli.command,
+            Commands::Daemon(DaemonArgs {
+                command: Some(DaemonCommand::Status),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn parses_peer_management_and_shell_commands() {
+        let cli = Cli::try_parse_from([
+            "natmux",
+            "peers",
+            "set-addr",
+            "home-pc",
+            "--relay",
+            "https://relay.example.com",
+            "--addr",
+            "192.168.1.42:47800",
+            "--addr",
+            "10.0.0.5:47800",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Peers(PeersArgs {
+                command: Some(PeersCommand::SetAddr { name, relay, addrs }),
+            }) => {
+                assert_eq!(name, "home-pc");
+                assert_eq!(relay.as_deref(), Some("https://relay.example.com"));
+                assert_eq!(addrs, vec!["192.168.1.42:47800", "10.0.0.5:47800"]);
+            }
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["natmux", "peers"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Peers(PeersArgs { command: None })
+        ));
+
+        let cli = Cli::try_parse_from(["natmux", "shell", "home-pc", "--type", "pwsh"]).unwrap();
+        match cli.command {
+            Commands::Shell(shell) => {
+                assert_eq!(shell.host, "home-pc");
+                assert_eq!(shell.shell_type.as_deref(), Some("pwsh"));
+            }
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_exec_shell_and_direct_argv_forms() {
+        let cli =
+            Cli::try_parse_from(["natmux", "exec", "home-pc", "--json", "docker ps"]).unwrap();
+        assert!(cli.json);
+        match cli.command {
+            Commands::Exec(exec) => {
+                assert_eq!(exec.host, "home-pc");
+                assert_eq!(exec.shell, ExecShellArg::Default);
+                assert_eq!(exec.command, vec!["docker ps"]);
+            }
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "natmux",
+            "exec",
+            "home-pc",
+            "--shell",
+            "none",
+            "--cwd",
+            "/repo",
+            "--timeout",
+            "15s",
+            "--",
+            "git",
+            "status",
+            "-s",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Exec(exec) => {
+                assert_eq!(exec.host, "home-pc");
+                assert_eq!(exec.shell, ExecShellArg::None);
+                assert_eq!(exec.cwd.as_deref(), Some("/repo"));
+                assert_eq!(exec.timeout.as_deref(), Some("15s"));
+                assert_eq!(exec.command, vec!["git", "status", "-s"]);
+            }
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
+    }
+}

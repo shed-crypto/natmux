@@ -1,0 +1,535 @@
+//! Local IPC Protobuf request/response envelopes for client daemon and host control.
+
+use bytes::{Bytes, BytesMut};
+
+use crate::constants::MAX_CONTROL_FRAME;
+use crate::error::ProtoError;
+use crate::framing::{RawFrame, decode_frame};
+use crate::types::{ErrorCode, Role, StreamType};
+use crate::wire::control::Welcome;
+use crate::wire::{decode_proto_payload, encode_proto_frame, frame_to_bytes};
+
+const TAG_REQUEST: u8 = 0x01;
+const TAG_RESPONSE: u8 = 0x02;
+
+/// Request to open a multiplexed QUIC stream to `target_host` through the client daemon.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct OpenStreamRequest {
+    /// Saved peer name or endpoint ID string.
+    #[prost(string, tag = "1")]
+    pub target_host: String,
+    /// Numeric [`StreamType`] discriminant.
+    #[prost(uint32, tag = "2")]
+    pub stream_type: u32,
+    /// Serialized stream-specific `Open` Protobuf payload.
+    #[prost(bytes = "vec", tag = "3")]
+    pub open_payload: Vec<u8>,
+}
+
+impl OpenStreamRequest {
+    /// Constructs an [`OpenStreamRequest`] from a typed [`StreamType`].
+    #[must_use]
+    pub fn new(
+        target_host: impl Into<String>,
+        stream_type: StreamType,
+        open_payload: impl Into<Vec<u8>>,
+    ) -> Self {
+        Self {
+            target_host: target_host.into(),
+            stream_type: u32::from(stream_type.as_u8()),
+            open_payload: open_payload.into(),
+        }
+    }
+
+    /// Parses [`Self::stream_type`] into a typed [`StreamType`].
+    pub fn parsed_stream_type(&self) -> Result<StreamType, ProtoError> {
+        let byte =
+            u8::try_from(self.stream_type).map_err(|_| ProtoError::UnknownStreamType(u8::MAX))?;
+        StreamType::try_from(byte)
+    }
+}
+
+/// Request for daemon status or connection diagnostics for a specific host.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct StatusRequest {
+    /// Target peer name (when omitted, returns overall daemon status).
+    #[prost(string, optional, tag = "1")]
+    pub target_host: Option<String>,
+}
+
+/// Request to list saved peers and optionally LAN-discovered hosts.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct ListPeersRequest {
+    /// Whether to include live mDNS-discovered hosts on the local network.
+    #[prost(bool, tag = "1")]
+    pub include_lan: bool,
+}
+
+/// Request to pair with a remote host using a `natmux1...` ticket.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct PairRequest {
+    /// Serialized pairing ticket string.
+    #[prost(string, tag = "1")]
+    pub ticket: String,
+    /// Optional local alias for the newly paired host.
+    #[prost(string, optional, tag = "2")]
+    pub name: Option<String>,
+}
+
+/// Request to remove a saved host from the client's peer store.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct ForgetRequest {
+    /// Saved host alias to remove.
+    #[prost(string, tag = "1")]
+    pub name: String,
+}
+
+/// Request to rename a saved host alias.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct RenameRequest {
+    /// Existing saved host alias.
+    #[prost(string, tag = "1")]
+    pub old_name: String,
+    /// New host alias.
+    #[prost(string, tag = "2")]
+    pub new_name: String,
+}
+
+/// Request to update stored relay or direct address hints for a saved host.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct SetAddrRequest {
+    /// Saved host alias.
+    #[prost(string, tag = "1")]
+    pub name: String,
+    /// Optional replacement relay URL.
+    #[prost(string, optional, tag = "2")]
+    pub relay_url: Option<String>,
+    /// Replacement direct socket addresses (`IP:port`).
+    #[prost(string, repeated, tag = "3")]
+    pub direct_addrs: Vec<String>,
+}
+
+/// Request to gracefully shut down the local client daemon.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct ShutdownRequest {}
+
+/// Host IPC request to generate a one-time pairing ticket.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct HostPairRequest {
+    /// Canonical [`Role`] name granted upon successful pairing.
+    #[prost(string, tag = "1")]
+    pub role: String,
+    /// Optional ticket lifetime in seconds (defaults to [`crate::constants::PAIR_TTL_SECS`]).
+    #[prost(uint64, optional, tag = "2")]
+    pub ttl_secs: Option<u64>,
+}
+
+impl HostPairRequest {
+    /// Parses [`Self::role`] into a typed [`Role`].
+    pub fn parsed_role(&self) -> Result<Role, ProtoError> {
+        self.role.parse()
+    }
+}
+
+/// Host IPC request to list authorized clients in the host ACL.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct HostPeersListRequest {}
+
+/// Host IPC request to revoke an authorized client and drop its active connections.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct HostRevokeRequest {
+    /// Client alias or endpoint ID to revoke.
+    #[prost(string, tag = "1")]
+    pub name: String,
+}
+
+/// Host IPC request to change an authorized client's role.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct HostSetRoleRequest {
+    /// Client alias or endpoint ID to update.
+    #[prost(string, tag = "1")]
+    pub name: String,
+    /// Canonical [`Role`] name.
+    #[prost(string, tag = "2")]
+    pub role: String,
+}
+
+impl HostSetRoleRequest {
+    /// Parses [`Self::role`] into a typed [`Role`].
+    pub fn parsed_role(&self) -> Result<Role, ProtoError> {
+        self.role.parse()
+    }
+}
+
+/// Host IPC request to gracefully stop the running host process.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct HostStopRequest {}
+
+/// Top-level local IPC request envelope shared by client daemon and host control channels.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct LocalRequest {
+    /// Concrete RPC payload.
+    #[prost(
+        oneof = "local_request::Kind",
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13"
+    )]
+    pub kind: Option<local_request::Kind>,
+}
+
+/// Oneof variants for [`LocalRequest`].
+pub mod local_request {
+    use super::*;
+
+    /// Concrete RPC request variant.
+    #[derive(Clone, PartialEq, Eq, prost::Oneof)]
+    pub enum Kind {
+        /// Open a multiplexed QUIC stream through the client daemon.
+        #[prost(message, tag = "1")]
+        OpenStream(OpenStreamRequest),
+        /// Query daemon or peer connection status.
+        #[prost(message, tag = "2")]
+        Status(StatusRequest),
+        /// List saved and discovered hosts.
+        #[prost(message, tag = "3")]
+        ListPeers(ListPeersRequest),
+        /// Pair with a host using a ticket.
+        #[prost(message, tag = "4")]
+        Pair(PairRequest),
+        /// Remove a saved host.
+        #[prost(message, tag = "5")]
+        Forget(ForgetRequest),
+        /// Rename a saved host.
+        #[prost(message, tag = "6")]
+        Rename(RenameRequest),
+        /// Override saved host address hints.
+        #[prost(message, tag = "7")]
+        SetAddr(SetAddrRequest),
+        /// Shut down the client daemon.
+        #[prost(message, tag = "8")]
+        Shutdown(ShutdownRequest),
+        /// Generate a pairing ticket on the running host.
+        #[prost(message, tag = "9")]
+        HostPair(HostPairRequest),
+        /// List ACL peers on the running host.
+        #[prost(message, tag = "10")]
+        HostPeersList(HostPeersListRequest),
+        /// Revoke a client on the running host.
+        #[prost(message, tag = "11")]
+        HostRevoke(HostRevokeRequest),
+        /// Update a client's role on the running host.
+        #[prost(message, tag = "12")]
+        HostSetRole(HostSetRoleRequest),
+        /// Stop the running host process.
+        #[prost(message, tag = "13")]
+        HostStop(HostStopRequest),
+    }
+}
+
+impl LocalRequest {
+    /// Wraps a [`local_request::Kind`] into a [`LocalRequest`].
+    #[must_use]
+    pub fn new(kind: local_request::Kind) -> Self {
+        Self { kind: Some(kind) }
+    }
+
+    /// Unwraps the inner request kind or returns [`ProtoError::MissingField`].
+    pub fn kind(&self) -> Result<&local_request::Kind, ProtoError> {
+        self.kind
+            .as_ref()
+            .ok_or(ProtoError::MissingField("LocalRequest.kind"))
+    }
+}
+
+/// Generic success acknowledgement for local IPC commands without structured output.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct LocalOk {
+    /// Optional human-readable confirmation detail.
+    #[prost(string, optional, tag = "1")]
+    pub message: Option<String>,
+}
+
+/// Structured error returned by the client daemon or host over local IPC.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct LocalError {
+    /// Numeric [`ErrorCode`] discriminant.
+    #[prost(uint32, tag = "1")]
+    pub code: u32,
+    /// Human-readable error message.
+    #[prost(string, tag = "2")]
+    pub message: String,
+}
+
+impl LocalError {
+    /// Constructs a [`LocalError`] from a typed [`ErrorCode`].
+    #[must_use]
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code: code.as_u32(),
+            message: message.into(),
+        }
+    }
+
+    /// Converts the numeric [`Self::code`] into [`ErrorCode`].
+    pub fn error_code(&self) -> Result<ErrorCode, ProtoError> {
+        ErrorCode::try_from(self.code)
+    }
+}
+
+/// Acknowledgement that the daemon opened the requested remote QUIC stream.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct StreamOpenedResponse {
+    /// Host-assigned stream or session identifier from `OpenAccepted`.
+    #[prost(uint64, tag = "1")]
+    pub stream_id: u64,
+    /// Host `Welcome` metadata from the underlying connection.
+    #[prost(message, optional, tag = "2")]
+    pub welcome: Option<Welcome>,
+}
+
+/// Connection diagnostics for a specific target host.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct PeerConnectionStatus {
+    /// Saved host alias.
+    #[prost(string, tag = "1")]
+    pub name: String,
+    /// Host Ed25519 endpoint ID.
+    #[prost(string, tag = "2")]
+    pub endpoint_id: String,
+    /// Whether an active QUIC connection is currently open.
+    #[prost(bool, tag = "3")]
+    pub connected: bool,
+    /// Active path classification (`"direct"`, `"relay"`, `"mixed"`, or `"disconnected"`).
+    #[prost(string, tag = "4")]
+    pub path_kind: String,
+    /// Smoothed round-trip time in milliseconds, when connected.
+    #[prost(uint64, optional, tag = "5")]
+    pub rtt_ms: Option<u64>,
+    /// Active or configured relay URL.
+    #[prost(string, optional, tag = "6")]
+    pub relay_url: Option<String>,
+    /// Known direct socket addresses (`IP:port`).
+    #[prost(string, repeated, tag = "7")]
+    pub direct_addrs: Vec<String>,
+}
+
+/// Daemon status response returned by [`StatusRequest`].
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct DaemonStatusResponse {
+    /// Always `true` when answered by a live daemon.
+    #[prost(bool, tag = "1")]
+    pub daemon_running: bool,
+    /// Client's Ed25519 endpoint ID.
+    #[prost(string, tag = "2")]
+    pub client_endpoint_id: String,
+    /// Daemon uptime in seconds.
+    #[prost(uint64, tag = "3")]
+    pub uptime_secs: u64,
+    /// Per-host connection details when [`StatusRequest::target_host`] was specified.
+    #[prost(message, optional, tag = "4")]
+    pub peer: Option<PeerConnectionStatus>,
+}
+
+/// Saved host entry returned by [`ListPeersResponse`].
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct SavedPeerInfo {
+    /// Saved local alias.
+    #[prost(string, tag = "1")]
+    pub name: String,
+    /// Host Ed25519 endpoint ID.
+    #[prost(string, tag = "2")]
+    pub endpoint_id: String,
+    /// Stored relay URL hint.
+    #[prost(string, optional, tag = "3")]
+    pub relay_url: Option<String>,
+    /// Stored direct address hints (`IP:port`).
+    #[prost(string, repeated, tag = "4")]
+    pub direct_addrs: Vec<String>,
+    /// Whether the daemon currently holds an active QUIC connection to this host.
+    #[prost(bool, tag = "5")]
+    pub connected: bool,
+}
+
+/// LAN mDNS-discovered host entry returned by [`ListPeersResponse`].
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct DiscoveredPeerInfo {
+    /// Discovered host Ed25519 endpoint ID.
+    #[prost(string, tag = "1")]
+    pub endpoint_id: String,
+    /// Discovered socket addresses.
+    #[prost(string, repeated, tag = "2")]
+    pub addrs: Vec<String>,
+}
+
+/// Response to [`ListPeersRequest`].
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct ListPeersResponse {
+    /// Hosts saved in `peers.toml`.
+    #[prost(message, repeated, tag = "1")]
+    pub saved: Vec<SavedPeerInfo>,
+    /// Hosts currently visible via mDNS on the local network.
+    #[prost(message, repeated, tag = "2")]
+    pub discovered: Vec<DiscoveredPeerInfo>,
+}
+
+/// Response confirming a successful client pairing operation.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct PairResponse {
+    /// Local alias saved for the paired host.
+    #[prost(string, tag = "1")]
+    pub name: String,
+    /// Host Ed25519 endpoint ID.
+    #[prost(string, tag = "2")]
+    pub endpoint_id: String,
+    /// Self-reported host name from `Welcome`.
+    #[prost(string, tag = "3")]
+    pub host_name: String,
+}
+
+/// Response containing a newly minted pairing ticket from the host.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct HostPairResponse {
+    /// Encoded `natmux1...` pairing ticket.
+    #[prost(string, tag = "1")]
+    pub ticket: String,
+    /// Expiration timestamp in Unix epoch seconds.
+    #[prost(uint64, tag = "2")]
+    pub expires_at_unix_secs: u64,
+    /// Canonical role string granted by this ticket.
+    #[prost(string, tag = "3")]
+    pub role: String,
+}
+
+/// Authorized client entry returned by [`HostPeersListResponse`].
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct HostPeerInfo {
+    /// Client display name recorded in the host ACL.
+    #[prost(string, tag = "1")]
+    pub name: String,
+    /// Client Ed25519 endpoint ID.
+    #[prost(string, tag = "2")]
+    pub endpoint_id: String,
+    /// Assigned [`Role`] name.
+    #[prost(string, tag = "3")]
+    pub role: String,
+    /// Whether this client currently has an active connection to the host.
+    #[prost(bool, tag = "4")]
+    pub connected: bool,
+}
+
+/// Response to [`HostPeersListRequest`].
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct HostPeersListResponse {
+    /// Authorized clients from the host ACL.
+    #[prost(message, repeated, tag = "1")]
+    pub peers: Vec<HostPeerInfo>,
+}
+
+/// Top-level local IPC response envelope shared by client daemon and host control channels.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct LocalResponse {
+    /// Concrete response payload.
+    #[prost(oneof = "local_response::Kind", tags = "1, 2, 3, 4, 5, 6, 7, 8")]
+    pub kind: Option<local_response::Kind>,
+}
+
+/// Oneof variants for [`LocalResponse`].
+pub mod local_response {
+    use super::*;
+
+    /// Concrete RPC response variant.
+    #[derive(Clone, PartialEq, Eq, prost::Oneof)]
+    pub enum Kind {
+        /// Generic success acknowledgement.
+        #[prost(message, tag = "1")]
+        Ok(LocalOk),
+        /// Structured protocol error.
+        #[prost(message, tag = "2")]
+        Error(LocalError),
+        /// Stream opened and ready for transparent frame relay.
+        #[prost(message, tag = "3")]
+        StreamOpened(StreamOpenedResponse),
+        /// Daemon and optional peer status.
+        #[prost(message, tag = "4")]
+        Status(DaemonStatusResponse),
+        /// Saved and discovered peer lists.
+        #[prost(message, tag = "5")]
+        Peers(ListPeersResponse),
+        /// Successful client pairing result.
+        #[prost(message, tag = "6")]
+        Paired(PairResponse),
+        /// Generated host pairing ticket.
+        #[prost(message, tag = "7")]
+        HostTicket(HostPairResponse),
+        /// Host ACL client list.
+        #[prost(message, tag = "8")]
+        HostPeers(HostPeersListResponse),
+    }
+}
+
+impl LocalResponse {
+    /// Wraps a [`local_response::Kind`] into a [`LocalResponse`].
+    #[must_use]
+    pub fn new(kind: local_response::Kind) -> Self {
+        Self { kind: Some(kind) }
+    }
+
+    /// Constructs a generic success acknowledgement.
+    #[must_use]
+    pub fn ok(message: Option<String>) -> Self {
+        Self::new(local_response::Kind::Ok(LocalOk { message }))
+    }
+
+    /// Constructs a structured [`LocalError`] response.
+    #[must_use]
+    pub fn error(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self::new(local_response::Kind::Error(LocalError::new(code, message)))
+    }
+
+    /// Unwraps the inner response kind or returns [`ProtoError::MissingField`].
+    pub fn kind(&self) -> Result<&local_response::Kind, ProtoError> {
+        self.kind
+            .as_ref()
+            .ok_or(ProtoError::MissingField("LocalResponse.kind"))
+    }
+}
+
+/// Typed frame envelope for local IPC control messages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalIpcFrame {
+    /// Client-to-server IPC request.
+    Request(LocalRequest),
+    /// Server-to-client IPC response.
+    Response(LocalResponse),
+}
+
+impl LocalIpcFrame {
+    /// Encodes this frame into `dst` enforcing [`MAX_CONTROL_FRAME`].
+    pub fn encode(&self, dst: &mut BytesMut) -> Result<(), ProtoError> {
+        match self {
+            Self::Request(msg) => encode_proto_frame(TAG_REQUEST, msg, MAX_CONTROL_FRAME, dst),
+            Self::Response(msg) => encode_proto_frame(TAG_RESPONSE, msg, MAX_CONTROL_FRAME, dst),
+        }
+    }
+
+    /// Encodes this frame into a newly allocated [`Bytes`] buffer.
+    pub fn encode_to_bytes(&self) -> Result<Bytes, ProtoError> {
+        frame_to_bytes(|dst| self.encode(dst))
+    }
+
+    /// Attempts to decode the next [`LocalIpcFrame`] from `src`.
+    pub fn decode(src: &mut BytesMut) -> Result<Option<Self>, ProtoError> {
+        match decode_frame(src, MAX_CONTROL_FRAME)? {
+            Some(raw) => Self::from_raw(raw).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Converts a decoded [`RawFrame`] into a typed [`LocalIpcFrame`].
+    pub fn from_raw(raw: RawFrame) -> Result<Self, ProtoError> {
+        match raw.tag {
+            TAG_REQUEST => decode_proto_payload(raw.payload).map(Self::Request),
+            TAG_RESPONSE => decode_proto_payload(raw.payload).map(Self::Response),
+            tag => Err(ProtoError::UnknownLocalIpcTag(tag)),
+        }
+    }
+}
