@@ -1,17 +1,35 @@
 //! Entrypoint for the `natmux` CLI binary.
 
+use std::io::Write;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::Parser;
 use natmux_cli::cli::Cli;
 use tracing_subscriber::EnvFilter;
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     disable_stdio_handle_inheritance();
     init_tracing();
     let cli = Cli::parse();
-    let code = natmux_cli::run(cli).await;
+
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("failed to initialize async runtime: {err}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let code = rt.block_on(natmux_cli::run(cli));
+    // Avoid blocking process exit on an uncancelled blocking OS stdin read when the caller keeps
+    // its write end of stdin open after the remote command has already finished.
+    rt.shutdown_timeout(Duration::from_millis(50));
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
     process_exit(code)
 }
 

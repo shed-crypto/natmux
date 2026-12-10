@@ -277,6 +277,10 @@ fn ticket_roundtrip_corruption_rejection_and_ascii_qr() {
     assert!(qr.contains('#'));
     assert!(qr.contains('\n'));
     assert!(!render_qr_ascii(&encoded).unwrap().is_empty());
+
+    let compact = ticket.to_qr_compact().expect("render compact QR");
+    assert!(!compact.trim().is_empty());
+    assert!(compact.lines().count() * 2 <= qr.lines().count() + 1);
 }
 
 #[test]

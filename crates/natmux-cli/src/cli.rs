@@ -177,6 +177,10 @@ pub struct HostPairArgs {
     /// Ticket lifetime (e.g. `10m`, `300s`, `1h`).
     #[arg(long, value_name = "DURATION")]
     pub ttl: Option<String>,
+
+    /// Suppress QR code output and print only the pairing ticket string.
+    #[arg(long)]
+    pub no_qr: bool,
 }
 
 /// Arguments for `natmux host peers`.
@@ -749,6 +753,30 @@ mod tests {
         let cli = Cli::try_parse_from(["natmux", "mcp", "home-pc"]).unwrap();
         match cli.command {
             Commands::Mcp(args) => assert_eq!(args.host, "home-pc"),
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
+
+        let cli =
+            Cli::try_parse_from(["natmux", "host", "pair", "--no-qr", "--ttl", "10m"]).unwrap();
+        match cli.command {
+            Commands::Host(HostArgs {
+                command: HostCommand::Pair(pair),
+            }) => {
+                assert!(pair.no_qr);
+                assert_eq!(pair.ttl.as_deref(), Some("10m"));
+            }
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["natmux", "host", "pair", "--no-qr", "--ttl", "10m"])
+            .unwrap();
+        match cli.command {
+            Commands::Host(HostArgs {
+                command: HostCommand::Pair(pair),
+            }) => {
+                assert!(pair.no_qr);
+                assert_eq!(pair.ttl.as_deref(), Some("10m"));
+            }
             other => panic!("unexpected parsed command: {other:?}"),
         }
     }
