@@ -768,8 +768,8 @@ mod tests {
             other => panic!("unexpected parsed command: {other:?}"),
         }
 
-        let cli = Cli::try_parse_from(["natmux", "host", "pair", "--no-qr", "--ttl", "10m"])
-            .unwrap();
+        let cli =
+            Cli::try_parse_from(["natmux", "host", "pair", "--no-qr", "--ttl", "10m"]).unwrap();
         match cli.command {
             Commands::Host(HostArgs {
                 command: HostCommand::Pair(pair),
