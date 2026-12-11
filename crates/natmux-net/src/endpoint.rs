@@ -457,18 +457,32 @@ impl NatmuxConnection {
     /// and applies the canonical send priority.
     pub async fn accept_bi_stream(&self) -> Result<FramedBiStream, NetError> {
         let (send, mut recv) = self.conn.accept_bi().await?;
-        let mut type_byte = [0u8; 1];
-        recv.read_exact(&mut type_byte)
-            .await
-            .map_err(|err| match err {
-                ReadExactError::FinishedEarly(_) => NetError::UnexpectedEof,
-                ReadExactError::ReadError(read_err) => NetError::StreamRead(read_err),
-            })?;
-        let stream_type = StreamType::try_from(type_byte[0])?;
+        let stream_type = read_stream_type(&mut recv).await?;
         if let Some(priority) = stream_type.priority() {
             send.set_priority(priority)?;
         }
         Ok(FramedBiStream::new(send, recv, stream_type))
+    }
+
+    /// Opens a unidirectional QUIC stream, applies `stream_type.priority()`, and writes its
+    /// 1-byte [`StreamType`] header.
+    pub async fn open_uni_stream(
+        &self,
+        stream_type: StreamType,
+    ) -> Result<FramedSendStream, NetError> {
+        let mut send = self.conn.open_uni().await?;
+        if let Some(priority) = stream_type.priority() {
+            send.set_priority(priority)?;
+        }
+        send.write_all(&[stream_type.as_u8()]).await?;
+        Ok(FramedSendStream::new(send, stream_type))
+    }
+
+    /// Accepts a unidirectional QUIC stream and reads its 1-byte [`StreamType`] discriminant.
+    pub async fn accept_uni_stream(&self) -> Result<FramedRecvStream, NetError> {
+        let mut recv = self.conn.accept_uni().await?;
+        let stream_type = read_stream_type(&mut recv).await?;
+        Ok(FramedRecvStream::new(recv, stream_type))
     }
 
     /// Returns path, RTT, and bandwidth diagnostics suitable for `natmux status`.
@@ -553,6 +567,17 @@ impl NatmuxConnection {
         self.unregister_active();
         reason
     }
+}
+
+async fn read_stream_type(recv: &mut RecvStream) -> Result<StreamType, NetError> {
+    let mut type_byte = [0u8; 1];
+    recv.read_exact(&mut type_byte)
+        .await
+        .map_err(|err| match err {
+            ReadExactError::FinishedEarly(_) => NetError::UnexpectedEof,
+            ReadExactError::ReadError(read_err) => NetError::StreamRead(read_err),
+        })?;
+    StreamType::try_from(type_byte[0]).map_err(Into::into)
 }
 
 /// Framed outbound half of a multiplexed QUIC stream enforcing [`StreamType`] size limits.

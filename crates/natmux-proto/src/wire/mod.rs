@@ -1,10 +1,14 @@
 //! Typed Protobuf wire messages and framed stream envelopes.
 
+pub mod clipboard;
 pub mod control;
 pub mod exec;
 pub mod fs;
+pub mod input;
 pub mod local_ipc;
 pub mod pty;
+pub mod screen;
+pub mod video;
 
 use bytes::{BufMut, Bytes, BytesMut};
 use prost::Message;
@@ -13,6 +17,7 @@ use crate::constants::FRAME_HEADER_LEN;
 use crate::error::ProtoError;
 use crate::framing::validate_payload_len;
 
+pub use clipboard::{ClipboardFrame, ClipboardText};
 pub use control::{
     AccountPeerRecord, AccountProof, ConnError, ControlFrame, Hello, OpenAccepted, OpenRejected,
     ShellProfile, Welcome,
@@ -23,20 +28,34 @@ pub use fs::{
     FsListResponse, FsMkdirRequest, FsOpen, FsPutRequest, FsRemoveRequest, FsRenameRequest,
     FsStatRequest, FsStatResponse, fs_open,
 };
+pub use input::{
+    InputFrame, InputStreamHeader, KeyEvent, LockStateEvent, MouseAbsEvent, MouseButtonEvent,
+    MouseWheelEvent,
+};
 pub use local_ipc::{
     AccountInitRequest, AccountLoginRequest, AccountLogoutRequest, AccountStatusRequest,
-    AccountStatusResponse, DaemonStatusResponse, DiscoveredPeerInfo, ForgetRequest,
-    HostAttachPtyRequest, HostClearPasswordRequest, HostListSessionsRequest, HostPairRequest,
-    HostPairResponse, HostPeerInfo, HostPeersListRequest, HostPeersListResponse, HostRevokeRequest,
-    HostSetPasswordRequest, HostSetRoleRequest, HostStopRequest, ListPeersRequest,
-    ListPeersResponse, LocalError, LocalIpcFrame, LocalOk, LocalRequest, LocalResponse,
-    OpenStreamRequest, PairByPasswordRequest, PairRequest, PairResponse, PeerConnectionStatus,
-    RemoteSessionsListRequest, RenameRequest, SavedPeerInfo, SetAddrRequest, ShutdownRequest,
-    StatusRequest, StreamOpenedResponse, local_request, local_response,
+    AccountStatusResponse, ConfirmationKind, DaemonStatusResponse, DiscoveredPeerInfo,
+    ForgetRequest, HostAttachPtyRequest, HostClearPasswordRequest, HostListSessionsRequest,
+    HostPairRequest, HostPairResponse, HostPeerInfo, HostPeersListRequest, HostPeersListResponse,
+    HostPendingConfirmationsRequest, HostPendingConfirmationsResponse, HostPtyEventInfo,
+    HostPtyEventKind, HostPtyEventsRequest, HostPtyEventsResponse, HostRespondConfirmationRequest,
+    HostRevokeRequest, HostSetPasswordRequest, HostSetRoleRequest, HostStopRequest,
+    ListPeersRequest, ListPeersResponse, LocalError, LocalIpcFrame, LocalOk, LocalRequest,
+    LocalResponse, OpenStreamRequest, PairByPasswordRequest, PairRequest, PairResponse,
+    PeerConnectionStatus, PendingConfirmationInfo, RemoteSessionsListRequest, RenameRequest,
+    SavedPeerInfo, SetAddrRequest, ShutdownRequest, StatusRequest, StreamOpenedResponse,
+    SubscribeVideoRequest, VideoBridgeResponse, local_request, local_response,
 };
 pub use pty::{
     PtyExit, PtyFrame, PtyOpen, PtyResize, PtySessionInfo, PtySessionsList, PtySnapshot,
 };
+pub use screen::{
+    CursorPosition, CursorShape, CursorVisibility, MonitorInfo, ScreenAccepted, ScreenFrame,
+    ScreenListSourcesRequest, ScreenMode, ScreenOpen, ScreenSnapshot, ScreenSnapshotRequest,
+    ScreenSourceKind, ScreenSourceRef, ScreenSourcesList, ScreenStartRequest, ScreenStop,
+    ScreenViewportUpdate, WindowInfo, screen_open,
+};
+pub use video::{VideoFrame, VideoFrameChunk, VideoStreamHeader};
 
 /// Encodes a Protobuf message directly into `dst` prefixed with `[tag: u8][len: u32 LE]`.
 ///
