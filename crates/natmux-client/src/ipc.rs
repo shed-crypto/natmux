@@ -159,6 +159,13 @@ async fn execute_management_rpc(
             let list = core.handle_remote_sessions_list(&req.peer).await?;
             Ok(LocalResponse::new(local_response::Kind::Sessions(list)))
         }
+        local_request::Kind::SubscribeVideo(_)
+        | local_request::Kind::HostPendingConfirmations(_)
+        | local_request::Kind::HostRespondConfirmation(_)
+        | local_request::Kind::HostPtyEvents(_) => Ok(LocalResponse::error(
+            ErrorCode::Unsupported,
+            "v0.3 GUI/host confirmation IPC requests are not yet wired in this daemon build",
+        )),
         local_request::Kind::OpenStream(_) | local_request::Kind::Shutdown(_) => {
             unreachable!("handled before execute_management_rpc")
         }

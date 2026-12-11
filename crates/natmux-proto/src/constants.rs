@@ -4,7 +4,7 @@
 pub const ALPN: &[u8] = b"natmux/1";
 
 /// Minor protocol version advertised in `Hello` and `Welcome`.
-pub const PROTO_MINOR: u32 = 2;
+pub const PROTO_MINOR: u32 = 3;
 
 /// Human-readable prefix for serialized pairing tickets.
 pub const TICKET_PREFIX: &str = "natmux1";
@@ -98,6 +98,15 @@ pub const MAX_FS_CHUNK: usize = 256 * 1024;
 
 /// Maximum payload size in bytes for encoded video frames (16 MiB).
 pub const MAX_VIDEO_FRAME: usize = 16 * 1024 * 1024;
+
+/// Maximum payload size in bytes for `Screen` control, snapshot, and cursor frames (16 MiB).
+pub const MAX_SCREEN_FRAME: usize = 16 * 1024 * 1024;
+
+/// Maximum UTF-8 clipboard text payload size in bytes (1 MiB).
+pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 1024 * 1024;
+
+/// Maximum payload size in bytes for `Clipboard` frames (1 MiB text + envelope overhead).
+pub const MAX_CLIPBOARD_FRAME: usize = MAX_CLIPBOARD_TEXT_BYTES + 4096;
 
 /// Maximum bytes returned by a single MCP `read_file` call (256 KiB).
 pub const MCP_MAX_READ_BYTES: usize = 256 * 1024;

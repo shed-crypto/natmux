@@ -506,6 +506,9 @@ fn unexpected_kind(expected: &str, actual: &local_response::Kind) -> ClientError
         local_response::Kind::HostPeers(_) => "HostPeers",
         local_response::Kind::AccountStatus(_) => "AccountStatus",
         local_response::Kind::Sessions(_) => "Sessions",
+        local_response::Kind::VideoBridge(_) => "VideoBridge",
+        local_response::Kind::PendingConfirmations(_) => "PendingConfirmations",
+        local_response::Kind::HostPtyEvents(_) => "HostPtyEvents",
     };
     ClientError::UnexpectedIpcResponse(format!(
         "expected `{expected}` response, got `{actual_name}`"
