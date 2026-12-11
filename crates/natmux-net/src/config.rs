@@ -550,6 +550,76 @@ pub struct HostConfig {
     /// Optional linked personal account identifier (public key string).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_id: Option<String>,
+    /// Require explicit human approval on the host before accepting peer connections (`v0.3`).
+    #[serde(default)]
+    pub confirm_connect: bool,
+    /// Host-side UI mirroring configuration (`v0.3`).
+    #[serde(default)]
+    pub host_ui: HostUiConfig,
+    /// Screen capture and streaming settings (`v0.3`).
+    #[serde(default)]
+    pub screen: ScreenConfig,
+}
+
+/// Host-side PTY mirroring mode in `natmux-gui`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MirrorPtyMode {
+    /// Do not open remote PTY sessions in `natmux-gui` automatically.
+    #[default]
+    Off,
+    /// Mirror remote PTY sessions read-only in `natmux-gui` tabs.
+    View,
+    /// Mirror remote PTY sessions interactively in `natmux-gui` tabs.
+    Interactive,
+}
+
+impl MirrorPtyMode {
+    /// Returns the canonical lowercase string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::View => "view",
+            Self::Interactive => "interactive",
+        }
+    }
+}
+
+/// Host UI configuration section (`[host_ui]`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct HostUiConfig {
+    /// Controls automatic tab mirroring of remote PTY sessions in `natmux-gui`.
+    #[serde(default)]
+    pub mirror_pty_to_gui: MirrorPtyMode,
+}
+
+/// Screen streaming configuration section (`[screen]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenConfig {
+    /// Upper bitrate cap in Mbps when streaming over a relay connection.
+    #[serde(default = "default_relay_max_bitrate_mbps")]
+    pub relay_max_bitrate_mbps: u32,
+    /// Maximum target capture/encode framerate.
+    #[serde(default = "default_screen_max_fps")]
+    pub max_fps: u32,
+}
+
+impl Default for ScreenConfig {
+    fn default() -> Self {
+        Self {
+            relay_max_bitrate_mbps: default_relay_max_bitrate_mbps(),
+            max_fps: default_screen_max_fps(),
+        }
+    }
+}
+
+const fn default_relay_max_bitrate_mbps() -> u32 {
+    4
+}
+
+const fn default_screen_max_fps() -> u32 {
+    60
 }
 
 impl Default for HostConfig {
@@ -567,6 +637,9 @@ impl Default for HostConfig {
             password_role: default_password_role(),
             password_gen: 0,
             account_id: None,
+            confirm_connect: false,
+            host_ui: HostUiConfig::default(),
+            screen: ScreenConfig::default(),
         }
     }
 }
@@ -729,6 +802,8 @@ pub enum ExecPolicyConfig {
     Allow,
     /// Restrict execution to `ExecShell::None` matching one of the allowlist rules.
     Allowlist(Vec<AllowlistRule>),
+    /// Prompt the host operator (`tray` / `natmux host approve`) before executing each command.
+    Ask,
 }
 
 /// Authorized client record stored in `acl.toml` (Section 4.6).

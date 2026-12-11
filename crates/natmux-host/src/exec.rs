@@ -738,7 +738,7 @@ pub fn check_exec_policy(
     open: &ExecOpen,
 ) -> Result<(), (ErrorCode, String)> {
     let rules = match policy {
-        ExecPolicyConfig::Allow => return Ok(()),
+        ExecPolicyConfig::Allow | ExecPolicyConfig::Ask => return Ok(()),
         ExecPolicyConfig::Allowlist(rules) => rules,
     };
 
