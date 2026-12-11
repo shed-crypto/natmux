@@ -1156,3 +1156,141 @@ async fn ticket_and_password_pair_with_matching_account_syncs_peers_immediately(
     client_ep.close().await;
     host_ep.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn uni_directional_video_and_input_streams_roundtrip_on_loopback() {
+    use natmux_proto::wire::input::{InputFrame, InputStreamHeader, KeyEvent};
+    use natmux_proto::wire::video::{VideoFrame, VideoFrameChunk, VideoStreamHeader};
+
+    let host_dir = NodeDir::new("uni-host");
+    let client_dir = NodeDir::new("uni-client");
+
+    let host_paths = ConfigPaths::from_dir(host_dir.path());
+    let client_paths = ConfigPaths::from_dir(client_dir.path());
+
+    let host_state = init_host_state(&host_paths).unwrap();
+    let client_state = init_client_state(&client_paths).unwrap();
+
+    let host_ep = NatmuxEndpoint::bind(EndpointConfig::loopback(host_state.secret_key))
+        .await
+        .unwrap();
+    let client_ep = NatmuxEndpoint::bind(EndpointConfig::loopback(client_state.secret_key))
+        .await
+        .unwrap();
+
+    let shared_acl = Arc::new(RwLock::new(host_state.acl));
+    let pairing = Arc::new(PairingManager::new());
+    let ticket = pairing.create_ticket(Role::Admin, None);
+    let gate = HostHandshakeGate::from_host_config(
+        &host_state.config,
+        Arc::clone(&shared_acl),
+        Some(host_paths.acl()),
+        Arc::clone(&pairing),
+    );
+
+    let g1 = gate.clone();
+    let h1 = host_ep.clone();
+    let host_task = tokio::spawn(async move {
+        let conn = h1.accept_connection(TEST_TIMEOUT).await?.unwrap();
+        let peer = host_handshake(conn.clone(), &g1).await?;
+
+        // Host opens unidirectional Video stream to client.
+        let mut video_send = conn.open_uni_stream(StreamType::Video).await?;
+        video_send
+            .send_encoded(
+                &VideoFrame::Header(VideoStreamHeader {
+                    session_id: "scr-1".to_owned(),
+                })
+                .encode_to_bytes()?,
+            )
+            .await?;
+        video_send
+            .send_encoded(
+                &VideoFrame::Frame(VideoFrameChunk {
+                    pts_us: 1000,
+                    width: 1280,
+                    height: 720,
+                    is_keyframe: true,
+                    annex_b: vec![0, 0, 0, 1, 0x67],
+                })
+                .encode_to_bytes()?,
+            )
+            .await?;
+        video_send.finish()?;
+
+        // Host accepts unidirectional Input stream from client.
+        let mut input_recv = conn.accept_uni_stream().await?;
+        assert_eq!(input_recv.stream_type(), StreamType::Input);
+        let f1 = InputFrame::from_raw(input_recv.recv_raw().await?.unwrap())?;
+        let f2 = InputFrame::from_raw(input_recv.recv_raw().await?.unwrap())?;
+        assert_eq!(
+            f1,
+            InputFrame::Header(InputStreamHeader {
+                session_id: "scr-1".to_owned(),
+            })
+        );
+        assert_eq!(
+            f2,
+            InputFrame::Key(KeyEvent {
+                hid_usage: 0x04,
+                pressed: true,
+            })
+        );
+        drop(peer);
+        Ok::<(), natmux_net::NetError>(())
+    });
+
+    let conn = client_ep
+        .connect(host_ep.addr(), TEST_TIMEOUT)
+        .await
+        .unwrap();
+    let _outcome = client_handshake_with_options(
+        &conn,
+        "uni-client",
+        vec![],
+        ClientHandshakeOptions {
+            pair_secret: Some(ticket.secret),
+            ..Default::default()
+        },
+        TEST_TIMEOUT,
+    )
+    .await
+    .unwrap();
+
+    let mut video_recv = conn.accept_uni_stream().await.unwrap();
+    assert_eq!(video_recv.stream_type(), StreamType::Video);
+    let vf1 = VideoFrame::from_raw(video_recv.recv_raw().await.unwrap().unwrap()).unwrap();
+    let vf2 = VideoFrame::from_raw(video_recv.recv_raw().await.unwrap().unwrap()).unwrap();
+    assert!(matches!(vf1, VideoFrame::Header(_)));
+    assert!(matches!(vf2, VideoFrame::Frame(_)));
+    assert!(video_recv.recv_raw().await.unwrap().is_none());
+
+    let mut input_send = conn.open_uni_stream(StreamType::Input).await.unwrap();
+    input_send
+        .send_encoded(
+            &InputFrame::Header(InputStreamHeader {
+                session_id: "scr-1".to_owned(),
+            })
+            .encode_to_bytes()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    input_send
+        .send_encoded(
+            &InputFrame::Key(KeyEvent {
+                hid_usage: 0x04,
+                pressed: true,
+            })
+            .encode_to_bytes()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    input_send.finish().unwrap();
+
+    host_task.await.unwrap().unwrap();
+    conn.close(b"done");
+    client_ep.close().await;
+    host_ep.close().await;
+}
