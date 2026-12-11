@@ -331,6 +331,28 @@ pub async fn host_handshake(
     })
 }
 
+fn verify_optional_account_proof(
+    conn: &NatmuxConnection,
+    gate: &HostHandshakeGate,
+    host_cfg: &HostConfig,
+    hello: &Hello,
+    remote_id: EndpointId,
+) -> Result<bool, NetError> {
+    let Some(proof) = hello.account_proof.as_ref() else {
+        return Ok(false);
+    };
+    let Some(host_account_id) = resolved_host_account_id(gate, host_cfg)? else {
+        return Ok(false);
+    };
+    let Some(host_id) = gate.host_id.or_else(|| conn.local_id()) else {
+        return Ok(false);
+    };
+    Ok(matches!(
+        verify_account_proof(proof, &remote_id, &host_id),
+        Ok(claimed) if claimed == host_account_id
+    ))
+}
+
 async fn authenticate_peer(
     conn: &NatmuxConnection,
     control: &mut FramedBiStream,
@@ -345,7 +367,9 @@ async fn authenticate_peer(
                 let source = AuthSource::Ticket;
                 let assigned =
                     persist_paired_peer(gate, remote_id, &hello.client_name, role, source).await?;
-                Ok((assigned, role, source, false))
+                let account_verified =
+                    verify_optional_account_proof(conn, gate, host_cfg, hello, remote_id)?;
+                Ok((assigned, role, source, account_verified))
             }
             Err(pair_err) => {
                 let msg = pair_err.to_string();
@@ -364,7 +388,9 @@ async fn authenticate_peer(
                 let source = AuthSource::Password { generation };
                 let assigned =
                     persist_paired_peer(gate, remote_id, &hello.client_name, role, source).await?;
-                Ok((assigned, role, source, false))
+                let account_verified =
+                    verify_optional_account_proof(conn, gate, host_cfg, hello, remote_id)?;
+                Ok((assigned, role, source, account_verified))
             }
             Err(pw_err) => {
                 let err = NetError::Password(pw_err);

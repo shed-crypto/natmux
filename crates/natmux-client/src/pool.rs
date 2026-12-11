@@ -10,7 +10,7 @@ use natmux_net::{
     NatmuxEndpoint, PairingTicket, PersonalAccount, SavedPeer, client_handshake_with_options,
     merge_account_peers,
 };
-use natmux_proto::wire::control::{OpenAccepted, OpenRejected, Welcome};
+use natmux_proto::wire::control::{AccountPeerRecord, OpenAccepted, OpenRejected, Welcome};
 use natmux_proto::wire::local_ipc::{PairByPasswordRequest, PairResponse};
 use natmux_proto::wire::pty::{PtyFrame, PtySessionsList};
 use natmux_proto::{ErrorCode, ProtoError, StreamType};
@@ -193,12 +193,7 @@ impl ConnectionPool {
         let addr = peer.to_endpoint_addr()?;
         let conn = self.endpoint.connect(addr, self.connect_timeout).await?;
         let account = self.account.read().await.clone();
-        let account_peers = if let Some(ref acc) = account {
-            let state = self.state.read().await;
-            acc.export_synced_peers(&state.peers)
-        } else {
-            Vec::new()
-        };
+        let account_peers = self.export_account_peers(account.as_ref()).await;
 
         let outcome = client_handshake_with_options(
             &conn,
@@ -221,6 +216,18 @@ impl ConnectionPool {
             .await;
         self.refresh_saved_addrs(peer.endpoint_id).await?;
         Ok(pooled)
+    }
+
+    async fn export_account_peers(
+        &self,
+        account: Option<&PersonalAccount>,
+    ) -> Vec<AccountPeerRecord> {
+        if let Some(acc) = account {
+            let state = self.state.read().await;
+            acc.export_synced_peers(&state.peers)
+        } else {
+            Vec::new()
+        }
     }
 
     async fn merge_welcome_account_peers(
@@ -274,6 +281,7 @@ impl ConnectionPool {
             .connect(ticket.to_endpoint_addr(), self.connect_timeout)
             .await?;
         let account = self.account.read().await.clone();
+        let account_peers = self.export_account_peers(account.as_ref()).await;
         let outcome = client_handshake_with_options(
             &conn,
             &self.client_name,
@@ -281,6 +289,7 @@ impl ConnectionPool {
             ClientHandshakeOptions {
                 pair_secret: Some(ticket.pair_secret),
                 account: account.as_ref(),
+                account_peers,
                 ..Default::default()
             },
             self.connect_timeout,
@@ -377,6 +386,7 @@ impl ConnectionPool {
             .connect(target_addr, self.connect_timeout)
             .await?;
         let account = self.account.read().await.clone();
+        let account_peers = self.export_account_peers(account.as_ref()).await;
         let outcome = client_handshake_with_options(
             &conn,
             &self.client_name,
@@ -384,6 +394,7 @@ impl ConnectionPool {
             ClientHandshakeOptions {
                 password: Some(req.password.clone()),
                 account: account.as_ref(),
+                account_peers,
                 ..Default::default()
             },
             self.connect_timeout,

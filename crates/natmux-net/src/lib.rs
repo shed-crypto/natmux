@@ -12,6 +12,8 @@ pub mod keys;
 pub mod pairing;
 pub mod password;
 pub mod ticket;
+#[cfg(windows)]
+pub mod win_pipe;
 
 pub use account::{PersonalAccount, merge_account_peers, verify_account_proof, verify_peer_record};
 pub use config::{
@@ -35,3 +37,5 @@ pub use password::{
     PasswordAuthManager, clear_host_password, hash_password, set_host_password, verify_password,
 };
 pub use ticket::{PairingTicket, render_qr_ascii, render_qr_compact};
+#[cfg(windows)]
+pub use win_pipe::create_owner_only_named_pipe;

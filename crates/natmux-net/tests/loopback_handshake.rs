@@ -991,3 +991,168 @@ async fn account_proof_auto_auth_bidirectional_peer_sync_and_v01_compat() {
     client_ep.close().await;
     host_ep.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ticket_and_password_pair_with_matching_account_syncs_peers_immediately() {
+    let host_dir = NodeDir::new("first-pair-sync-host");
+    let client_dir = NodeDir::new("first-pair-sync-client");
+    let client2_dir = NodeDir::new("first-pair-sync-client2");
+
+    let host_paths = ConfigPaths::from_dir(host_dir.path());
+    let client_paths = ConfigPaths::from_dir(client_dir.path());
+    let client2_paths = ConfigPaths::from_dir(client2_dir.path());
+
+    let mut host_state = init_host_state(&host_paths).unwrap();
+    let mut client_state = init_client_state(&client_paths).unwrap();
+    let client2_state = init_client_state(&client2_paths).unwrap();
+
+    set_host_password(
+        &mut host_state.config,
+        &mut host_state.acl,
+        "first-pair-pass",
+        Role::Terminal,
+    )
+    .unwrap();
+
+    let (host_account, token) = PersonalAccount::init(&host_paths).unwrap();
+    let client_account = PersonalAccount::login(&client_paths, &token).unwrap();
+
+    let lab_id = natmux_net::generate_secret_key().public();
+    let build_id = natmux_net::generate_secret_key().public();
+
+    let mut host_peers_store = PeersStore::load_or_init(&host_paths.peers()).unwrap();
+    host_peers_store.upsert(
+        "lab-box".to_owned(),
+        SavedPeer {
+            endpoint_id: lab_id,
+            relay_url: Some("https://relay.example.com".to_owned()),
+            direct_addrs: vec!["10.0.0.10:47800".parse().unwrap()],
+            updated_at_unix_secs: Some(100),
+            account_synced: true,
+        },
+    );
+
+    client_state.peers.upsert(
+        "build-server".to_owned(),
+        SavedPeer {
+            endpoint_id: build_id,
+            relay_url: None,
+            direct_addrs: vec!["10.0.0.20:47800".parse().unwrap()],
+            updated_at_unix_secs: Some(200),
+            account_synced: true,
+        },
+    );
+
+    let host_ep = NatmuxEndpoint::bind(EndpointConfig::loopback(host_state.secret_key))
+        .await
+        .unwrap();
+    let client_ep = NatmuxEndpoint::bind(EndpointConfig::loopback(client_state.secret_key))
+        .await
+        .unwrap();
+    let client2_ep = NatmuxEndpoint::bind(EndpointConfig::loopback(client2_state.secret_key))
+        .await
+        .unwrap();
+
+    let shared_acl = Arc::new(RwLock::new(host_state.acl));
+    let shared_host_peers = Arc::new(RwLock::new(host_peers_store));
+    let pairing = Arc::new(PairingManager::new());
+
+    let gate = HostHandshakeGate::from_host_config(
+        &host_state.config,
+        Arc::clone(&shared_acl),
+        Some(host_paths.acl()),
+        Arc::clone(&pairing),
+    )
+    .with_account(
+        Some(host_account.clone()),
+        Some(host_ep.id()),
+        Some(Arc::clone(&shared_host_peers)),
+        Some(host_paths.peers()),
+    );
+
+    // 1. First pair via ticket + matching PersonalAccount proof/peers syncs immediately.
+    let ticket = pairing.create_ticket(Role::Terminal, None);
+    let g1 = gate.clone();
+    let h1 = host_ep.clone();
+    let host_task1 = tokio::spawn(async move {
+        let conn = h1.accept_connection(TEST_TIMEOUT).await?.unwrap();
+        host_handshake(conn, &g1).await
+    });
+
+    let exported = client_account.export_synced_peers(&client_state.peers);
+    let conn1 = client_ep
+        .connect(host_ep.addr(), TEST_TIMEOUT)
+        .await
+        .unwrap();
+    let outcome1 = client_handshake_with_options(
+        &conn1,
+        "client-ticket",
+        vec![],
+        ClientHandshakeOptions {
+            pair_secret: Some(ticket.secret),
+            account: Some(&client_account),
+            account_peers: exported.clone(),
+            ..Default::default()
+        },
+        TEST_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    let host_peer1 = host_task1.await.unwrap().unwrap();
+    assert_eq!(host_peer1.auth_source, AuthSource::Ticket);
+    assert!(shared_host_peers.read().await.get("build-server").is_some());
+    assert!(
+        outcome1
+            .welcome
+            .account_peers
+            .iter()
+            .any(|p| p.name == "lab-box")
+    );
+    conn1.close(b"done1");
+    drop(host_peer1);
+
+    // 2. First pair via password + matching PersonalAccount proof/peers also syncs immediately.
+    let g2 = gate.clone();
+    let h2 = host_ep.clone();
+    let host_task2 = tokio::spawn(async move {
+        let conn = h2.accept_connection(TEST_TIMEOUT).await?.unwrap();
+        host_handshake(conn, &g2).await
+    });
+
+    let conn2 = client2_ep
+        .connect(host_ep.addr(), TEST_TIMEOUT)
+        .await
+        .unwrap();
+    let outcome2 = client_handshake_with_options(
+        &conn2,
+        "client-password",
+        vec![],
+        ClientHandshakeOptions {
+            password: Some("first-pair-pass".to_owned()),
+            account: Some(&client_account),
+            account_peers: exported,
+            ..Default::default()
+        },
+        TEST_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    let host_peer2 = host_task2.await.unwrap().unwrap();
+    assert!(matches!(
+        host_peer2.auth_source,
+        AuthSource::Password { .. }
+    ));
+    assert!(
+        outcome2
+            .welcome
+            .account_peers
+            .iter()
+            .any(|p| p.name == "lab-box")
+    );
+
+    conn2.close(b"done2");
+    drop(host_peer2);
+    client2_ep.close().await;
+    client_ep.close().await;
+    host_ep.close().await;
+}
