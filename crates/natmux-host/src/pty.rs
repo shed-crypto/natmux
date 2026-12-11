@@ -1,6 +1,6 @@
 //! Interactive PTY subsystem with `vt100` screen tracking, `detach_grace`, and multi-subscriber broadcast.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,6 +13,7 @@ use natmux_net::{FramedRecvStream, FramedSendStream, ShellProfileConfig, ShellsC
 use natmux_proto::ErrorCode;
 use natmux_proto::constants::{DETACH_GRACE_SECS, MAX_PTY_FRAME};
 use natmux_proto::wire::control::{OpenAccepted, OpenRejected};
+use natmux_proto::wire::local_ipc::{HostPtyEventInfo, HostPtyEventKind};
 use natmux_proto::wire::pty::{
     PtyExit, PtyFrame, PtyOpen, PtySessionInfo, PtySessionsList, PtySnapshot,
 };
@@ -350,10 +351,22 @@ fn broadcast_locked(subscribers: &mut HashMap<u64, SubscriberEntry>, msg: PtyBro
     });
 }
 
+#[derive(Debug, Clone)]
+struct RecordedPtyEvent {
+    seq: u64,
+    kind: HostPtyEventKind,
+    session_id: String,
+    profile: String,
+}
+
+const MAX_PTY_EVENT_HISTORY: usize = 256;
+
 /// Shared registry of active and detached PTY sessions with configurable `detach_grace`.
 #[derive(Debug)]
 pub struct PtySessionRegistry {
     sessions: Mutex<HashMap<String, Arc<PtySession>>>,
+    events: Mutex<VecDeque<RecordedPtyEvent>>,
+    next_event_seq: AtomicU64,
     next_session_seq: AtomicU64,
     detach_grace: Duration,
 }
@@ -364,6 +377,8 @@ impl PtySessionRegistry {
     pub fn new(detach_grace: Duration) -> Self {
         Self {
             sessions: Mutex::new(HashMap::new()),
+            events: Mutex::new(VecDeque::new()),
+            next_event_seq: AtomicU64::new(1),
             next_session_seq: AtomicU64::new(1),
             detach_grace,
         }
@@ -441,25 +456,76 @@ impl PtySessionRegistry {
         }
     }
 
+    /// Returns recorded PTY lifecycle events with `seq > after_seq`.
+    #[must_use]
+    pub fn events_since(&self, after_seq: u64, mirror_mode: &str) -> Vec<HostPtyEventInfo> {
+        let guard = self
+            .events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .iter()
+            .filter(|ev| ev.seq > after_seq)
+            .map(|ev| HostPtyEventInfo {
+                seq: ev.seq,
+                kind: ev.kind as i32,
+                session_id: ev.session_id.clone(),
+                profile: ev.profile.clone(),
+                mirror_mode: mirror_mode.to_owned(),
+            })
+            .collect()
+    }
+
+    fn record_event(&self, kind: HostPtyEventKind, session_id: &str, profile: &str) {
+        let seq = self.next_event_seq.fetch_add(1, Ordering::Relaxed);
+        let mut guard = self
+            .events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= MAX_PTY_EVENT_HISTORY {
+            guard.pop_front();
+        }
+        guard.push_back(RecordedPtyEvent {
+            seq,
+            kind,
+            session_id: session_id.to_owned(),
+            profile: profile.to_owned(),
+        });
+    }
+
     fn allocate_session_id(&self) -> String {
         let seq = self.next_session_seq.fetch_add(1, Ordering::Relaxed);
         format!("pty-{seq}")
     }
 
     fn insert(&self, session: Arc<PtySession>) {
-        let mut guard = self
-            .sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.insert(session.session_id.clone(), session);
+        let session_id = session.session_id.clone();
+        let profile = session.profile.clone();
+        {
+            let mut guard = self
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.insert(session_id.clone(), session);
+        }
+        self.record_event(HostPtyEventKind::Opened, &session_id, &profile);
     }
 
     fn remove(&self, session_id: &str) {
-        let mut guard = self
-            .sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.remove(session_id);
+        let removed = {
+            let mut guard = self
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.remove(session_id)
+        };
+        if let Some(session) = removed {
+            self.record_event(
+                HostPtyEventKind::Closed,
+                &session.session_id,
+                &session.profile,
+            );
+        }
     }
 
     fn unsubscribe(self: &Arc<Self>, session: &Arc<PtySession>, sub_id: u64, kill_session: bool) {
