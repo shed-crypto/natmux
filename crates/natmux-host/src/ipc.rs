@@ -1034,45 +1034,10 @@ async fn connect_host_ipc(endpoint: &HostIpcEndpoint) -> Result<IpcClientStream,
 
 #[cfg(windows)]
 mod win {
-    use std::ffi::c_void;
-    use std::mem::size_of;
-    use std::ptr;
-
-    use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
-    use windows_sys::Win32::Security::Authorization::{
-        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-        SDDL_REVISION_1,
-    };
-    use windows_sys::Win32::Security::{
-        GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
-        TokenUser,
-    };
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use natmux_net::create_owner_only_named_pipe;
+    use tokio::net::windows::named_pipe::NamedPipeServer;
 
     use crate::error::HostError;
-
-    struct OwnedLocalMem(*mut c_void);
-    impl Drop for OwnedLocalMem {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    LocalFree(self.0 as HLOCAL);
-                }
-            }
-        }
-    }
-
-    struct OwnedHandle(HANDLE);
-    impl Drop for OwnedHandle {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    CloseHandle(self.0);
-                }
-            }
-        }
-    }
 
     pub struct PipeServerListener {
         pipe_name: String,
@@ -1081,7 +1046,8 @@ mod win {
 
     impl PipeServerListener {
         pub fn bind(pipe_name: &str) -> Result<Self, HostError> {
-            let next_server = create_pipe_instance(pipe_name, true)?;
+            let next_server = create_owner_only_named_pipe(pipe_name, true)
+                .map_err(|e| HostError::io(format!("create Named Pipe `{pipe_name}`"), e))?;
             Ok(Self {
                 pipe_name: pipe_name.to_owned(),
                 next_server,
@@ -1093,112 +1059,10 @@ mod win {
                 .connect()
                 .await
                 .map_err(|e| HostError::io("accept Named Pipe client", e))?;
-            let replacement = create_pipe_instance(&self.pipe_name, false)?;
+            let replacement = create_owner_only_named_pipe(&self.pipe_name, false)
+                .map_err(|e| HostError::io(format!("create Named Pipe `{}`", self.pipe_name), e))?;
             Ok(std::mem::replace(&mut self.next_server, replacement))
         }
-    }
-
-    fn create_pipe_instance(pipe_name: &str, first: bool) -> Result<NamedPipeServer, HostError> {
-        let sd = current_user_security_descriptor()?;
-        let mut sa = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: sd.0,
-            bInheritHandle: 0,
-        };
-
-        let mut opts = ServerOptions::new();
-        opts.first_pipe_instance(first).reject_remote_clients(true);
-
-        // SAFETY: `sa` and its inner `SECURITY_DESCRIPTOR` remain valid for the synchronous
-        // `CreateNamedPipeW` call inside `create_with_security_attributes_raw`.
-        unsafe { opts.create_with_security_attributes_raw(pipe_name, (&raw mut sa).cast()) }
-            .map_err(|e| HostError::io(format!("create Named Pipe `{pipe_name}`"), e))
-    }
-
-    fn current_user_security_descriptor() -> Result<OwnedLocalMem, HostError> {
-        let mut token_handle: HANDLE = ptr::null_mut();
-        let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token_handle) };
-        if ok == 0 {
-            return Err(HostError::io(
-                "open process token for pipe ACL",
-                std::io::Error::last_os_error(),
-            ));
-        }
-        let _token_guard = OwnedHandle(token_handle);
-
-        let mut required_len: u32 = 0;
-        unsafe {
-            GetTokenInformation(
-                token_handle,
-                TokenUser,
-                ptr::null_mut(),
-                0,
-                &mut required_len,
-            );
-        }
-        if required_len == 0 {
-            return Err(HostError::io(
-                "query token user size for pipe ACL",
-                std::io::Error::last_os_error(),
-            ));
-        }
-
-        let mut buf = vec![0u8; required_len as usize];
-        let ok = unsafe {
-            GetTokenInformation(
-                token_handle,
-                TokenUser,
-                buf.as_mut_ptr().cast(),
-                required_len,
-                &mut required_len,
-            )
-        };
-        if ok == 0 {
-            return Err(HostError::io(
-                "read token user for pipe ACL",
-                std::io::Error::last_os_error(),
-            ));
-        }
-
-        let token_user = unsafe { &*buf.as_ptr().cast::<TOKEN_USER>() };
-        let mut sid_wide: *mut u16 = ptr::null_mut();
-        let ok = unsafe { ConvertSidToStringSidW(token_user.User.Sid, &mut sid_wide) };
-        if ok == 0 || sid_wide.is_null() {
-            return Err(HostError::io(
-                "convert user SID to string for pipe ACL",
-                std::io::Error::last_os_error(),
-            ));
-        }
-        let _sid_guard = OwnedLocalMem(sid_wide.cast());
-
-        let sid_len = unsafe {
-            let mut len = 0usize;
-            while *sid_wide.add(len) != 0 {
-                len += 1;
-            }
-            len
-        };
-        let sid_str =
-            String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(sid_wide, sid_len) });
-        // Protected DACL granting Generic All strictly to the current user SID.
-        let sddl_wide: Vec<u16> = format!("D:P(A;;GA;;;{sid_str})\0").encode_utf16().collect();
-
-        let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
-        let ok = unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                sddl_wide.as_ptr(),
-                SDDL_REVISION_1,
-                &mut sd,
-                ptr::null_mut(),
-            )
-        };
-        if ok == 0 || sd.is_null() {
-            return Err(HostError::io(
-                "build security descriptor for pipe ACL",
-                std::io::Error::last_os_error(),
-            ));
-        }
-        Ok(OwnedLocalMem(sd))
     }
 }
 

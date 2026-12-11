@@ -189,7 +189,8 @@ impl IpcListener {
         #[cfg(windows)]
         {
             let IpcEndpoint::NamedPipe(ref pipe_name) = endpoint;
-            let first = create_secure_pipe_instance(pipe_name, true)?;
+            let first = natmux_net::create_owner_only_named_pipe(pipe_name, true)
+                .map_err(|e| ClientError::io("create secure named pipe", e))?;
             Ok(Self {
                 endpoint,
                 current_pipe: Some(first),
@@ -244,7 +245,7 @@ impl IpcListener {
             };
             if let Err(err) = connect_res {
                 // Replace the failed instance before returning so the listener stays usable.
-                self.current_pipe = create_secure_pipe_instance(pipe_name, false).ok();
+                self.current_pipe = natmux_net::create_owner_only_named_pipe(pipe_name, false).ok();
                 return Err(ClientError::io("accept named pipe client", err));
             }
             let connected = self
@@ -252,7 +253,10 @@ impl IpcListener {
                 .take()
                 .ok_or_else(|| ClientError::DaemonUnavailable("named pipe missing".to_owned()))?;
             // Create the next listening instance immediately so concurrent clients do not race.
-            self.current_pipe = Some(create_secure_pipe_instance(pipe_name, false)?);
+            self.current_pipe = Some(
+                natmux_net::create_owner_only_named_pipe(pipe_name, false)
+                    .map_err(|e| ClientError::io("create secure named pipe", e))?,
+            );
             Ok(IpcStream::PipeServer(connected))
         }
 
@@ -274,148 +278,4 @@ impl Drop for IpcListener {
         let IpcEndpoint::UnixSocket(ref path) = self.endpoint;
         let _ = std::fs::remove_file(path);
     }
-}
-
-#[cfg(windows)]
-fn create_secure_pipe_instance(
-    pipe_name: &str,
-    first_instance: bool,
-) -> Result<tokio::net::windows::named_pipe::NamedPipeServer, ClientError> {
-    use std::ffi::c_void;
-    use tokio::net::windows::named_pipe::{PipeMode, ServerOptions};
-    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
-
-    let sd = build_current_user_security_descriptor()
-        .map_err(|e| ClientError::io("build named pipe security descriptor", e))?;
-    let mut sa = SECURITY_ATTRIBUTES {
-        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: sd.ptr(),
-        bInheritHandle: 0,
-    };
-
-    let mut opts = ServerOptions::new();
-    opts.pipe_mode(PipeMode::Byte)
-        .reject_remote_clients(true)
-        .first_pipe_instance(first_instance);
-
-    // Safety: `sa` points to a valid `SECURITY_ATTRIBUTES` whose descriptor outlives this call.
-    unsafe { opts.create_with_security_attributes_raw(pipe_name, (&raw mut sa).cast::<c_void>()) }
-        .map_err(|e| ClientError::io("create secure named pipe", e))
-}
-
-#[cfg(windows)]
-struct LocalAllocGuard(*mut std::ffi::c_void);
-
-#[cfg(windows)]
-impl LocalAllocGuard {
-    fn ptr(&self) -> *mut std::ffi::c_void {
-        self.0
-    }
-}
-
-#[cfg(windows)]
-impl Drop for LocalAllocGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                windows_sys::Win32::Foundation::LocalFree(self.0);
-            }
-        }
-    }
-}
-
-#[cfg(windows)]
-struct HandleGuard(windows_sys::Win32::Foundation::HANDLE);
-
-#[cfg(windows)]
-impl Drop for HandleGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                windows_sys::Win32::Foundation::CloseHandle(self.0);
-            }
-        }
-    }
-}
-
-#[cfg(windows)]
-fn build_current_user_security_descriptor() -> Result<LocalAllocGuard, std::io::Error> {
-    use std::ptr;
-    use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
-    use windows_sys::Win32::Security::Authorization::{
-        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-        SDDL_REVISION_1,
-    };
-    use windows_sys::Win32::Security::{
-        GetTokenInformation, PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER, TokenUser,
-    };
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
-    let mut token = ptr::null_mut();
-    let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
-    if ok == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let _token_guard = HandleGuard(token);
-
-    let mut needed = 0u32;
-    let ok = unsafe { GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut needed) };
-    if ok == 0 {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) {
-            return Err(err);
-        }
-    }
-
-    let mut buf = vec![0u8; needed as usize];
-    let ok = unsafe {
-        GetTokenInformation(
-            token,
-            TokenUser,
-            buf.as_mut_ptr().cast(),
-            needed,
-            &mut needed,
-        )
-    };
-    if ok == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-
-    // Safety: `GetTokenInformation(TokenUser)` initializes a `TOKEN_USER` at the start of `buf`.
-    let token_user = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
-    let mut sid_wstr: windows_sys::core::PWSTR = ptr::null_mut();
-    let ok = unsafe { ConvertSidToStringSidW(token_user.User.Sid, &mut sid_wstr) };
-    if ok == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let _sid_guard = LocalAllocGuard(sid_wstr.cast());
-
-    let sid_len = unsafe {
-        let mut len = 0usize;
-        while *sid_wstr.add(len) != 0 {
-            len += 1;
-        }
-        len
-    };
-    let sid_slice = unsafe { std::slice::from_raw_parts(sid_wstr, sid_len) };
-    let sid_str = String::from_utf16(sid_slice)
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid user SID"))?;
-
-    // Protected DACL granting Generic All exclusively to the current user SID.
-    let sddl = format!("D:P(A;;GA;;;{sid_str})\0");
-    let sddl_w: Vec<u16> = sddl.encode_utf16().collect();
-    let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
-    let ok = unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl_w.as_ptr(),
-            SDDL_REVISION_1,
-            &mut sd,
-            ptr::null_mut(),
-        )
-    };
-    if ok == 0 || sd.is_null() {
-        return Err(std::io::Error::last_os_error());
-    }
-
-    Ok(LocalAllocGuard(sd))
 }

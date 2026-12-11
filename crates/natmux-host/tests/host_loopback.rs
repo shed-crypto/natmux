@@ -736,10 +736,10 @@ async fn host_enforces_capabilities_limits_unknown_streams_and_live_revocation()
     )
     .await
     .unwrap();
-    assert!(matches!(
-        PtyFrame::from_raw(pty1.recv_raw().await.unwrap().unwrap()).unwrap(),
-        PtyFrame::Accepted(_)
-    ));
+    let session_id = match PtyFrame::from_raw(pty1.recv_raw().await.unwrap().unwrap()).unwrap() {
+        PtyFrame::Accepted(acc) => acc.detail,
+        other => panic!("expected Pty Accepted, got {other:?}"),
+    };
 
     let mut pty2 = term_conn.open_bi_stream(StreamType::Pty).await.unwrap();
     pty2.send_encoded(
@@ -760,6 +760,54 @@ async fn host_enforces_capabilities_limits_unknown_streams_and_live_revocation()
         PtyFrame::Rejected(rej) => assert_eq!(rej.error_code().unwrap(), ErrorCode::LimitExceeded),
         other => panic!("expected Pty LimitExceeded, got {other:?}"),
     }
+
+    // Detaching pty1 must still count toward max_pty_per_peer for new sessions,
+    // while reattaching to the detached session remains allowed.
+    pty1.send_encoded(&PtyFrame::Detach.encode_to_bytes().unwrap())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let mut pty3 = term_conn.open_bi_stream(StreamType::Pty).await.unwrap();
+    pty3.send_encoded(
+        &PtyFrame::Open(PtyOpen {
+            shell: shell_profile.to_owned(),
+            cols: 80,
+            rows: 24,
+            cwd: None,
+            env: BTreeMap::new(),
+            ..Default::default()
+        })
+        .encode_to_bytes()
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    match PtyFrame::from_raw(pty3.recv_raw().await.unwrap().unwrap()).unwrap() {
+        PtyFrame::Rejected(rej) => assert_eq!(rej.error_code().unwrap(), ErrorCode::LimitExceeded),
+        other => panic!("expected detached Pty LimitExceeded, got {other:?}"),
+    }
+
+    let mut pty4 = term_conn.open_bi_stream(StreamType::Pty).await.unwrap();
+    pty4.send_encoded(
+        &PtyFrame::Open(PtyOpen {
+            shell: String::new(),
+            cols: 80,
+            rows: 24,
+            cwd: None,
+            env: BTreeMap::new(),
+            attach_session_id: Some(session_id),
+            read_only: false,
+        })
+        .encode_to_bytes()
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        PtyFrame::from_raw(pty4.recv_raw().await.unwrap().unwrap()).unwrap(),
+        PtyFrame::Accepted(_)
+    ));
 
     // Hold 1 Exec open, verify 2nd fails with LimitExceeded.
     let mut exec1 = term_conn.open_bi_stream(StreamType::Exec).await.unwrap();

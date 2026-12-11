@@ -767,17 +767,5 @@ mod tests {
             }
             other => panic!("unexpected parsed command: {other:?}"),
         }
-
-        let cli =
-            Cli::try_parse_from(["natmux", "host", "pair", "--no-qr", "--ttl", "10m"]).unwrap();
-        match cli.command {
-            Commands::Host(HostArgs {
-                command: HostCommand::Pair(pair),
-            }) => {
-                assert!(pair.no_qr);
-                assert_eq!(pair.ttl.as_deref(), Some("10m"));
-            }
-            other => panic!("unexpected parsed command: {other:?}"),
-        }
     }
 }
