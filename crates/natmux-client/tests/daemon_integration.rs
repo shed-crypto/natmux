@@ -792,3 +792,168 @@ async fn end_to_end_pair_multiplexed_streams_and_lazy_reconnect() {
     host_ep.close().await;
     host_task.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn video_websocket_bridge_and_input_uni_stream_proxy_work() {
+    use futures_util::StreamExt;
+    use natmux_proto::wire::input::{InputFrame, InputStreamHeader, KeyEvent};
+    use natmux_proto::wire::video::{VideoFrame, VideoFrameChunk, VideoStreamHeader};
+    use tokio_tungstenite::connect_async;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let host_dir = NodeDir::new("v03-host");
+    let client_dir = NodeDir::new("v03-client");
+    let host_paths = host_dir.paths();
+    let client_paths = client_dir.paths();
+
+    let host_state = init_host_state(&host_paths).unwrap();
+    let _client_state = natmux_net::init_client_state(&client_paths).unwrap();
+
+    let host_ep = NatmuxEndpoint::bind(EndpointConfig::loopback(host_state.secret_key))
+        .await
+        .unwrap();
+    let shared_acl = Arc::new(RwLock::new(host_state.acl));
+    let pairing = Arc::new(PairingManager::new());
+    let ticket = pairing.create_ticket(Role::Admin, None);
+    let ticket_str = PairingTicket {
+        endpoint_id: host_ep.id(),
+        relay_url: None,
+        direct_addrs: host_ep.addr().ip_addrs().copied().collect(),
+        pair_secret: ticket.secret,
+    }
+    .encode()
+    .unwrap();
+
+    let gate = HostHandshakeGate::from_host_config(
+        &host_state.config,
+        Arc::clone(&shared_acl),
+        Some(host_paths.acl()),
+        Arc::clone(&pairing),
+    );
+
+    let (got_input_tx, got_input_rx) = tokio::sync::oneshot::channel();
+    let (send_video_tx, send_video_rx) = tokio::sync::oneshot::channel::<()>();
+    let host_ep_bg = host_ep.clone();
+    let host_task = tokio::spawn(async move {
+        let conn = host_ep_bg
+            .accept_connection(TEST_TIMEOUT)
+            .await
+            .unwrap()
+            .unwrap();
+        let peer = host_handshake(conn.clone(), &gate).await.unwrap();
+
+        // Wait until client has subscribed to `scr-1` before pushing Video uni-stream.
+        let _ = send_video_rx.await;
+        let mut video_send = conn.open_uni_stream(StreamType::Video).await.unwrap();
+        video_send
+            .send_encoded(
+                &VideoFrame::Header(VideoStreamHeader {
+                    session_id: "scr-1".to_owned(),
+                })
+                .encode_to_bytes()
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        video_send
+            .send_encoded(
+                &VideoFrame::Frame(VideoFrameChunk {
+                    pts_us: 42_000,
+                    width: 1280,
+                    height: 720,
+                    is_keyframe: true,
+                    annex_b: vec![0, 0, 0, 1, 0x65, 0x88],
+                })
+                .encode_to_bytes()
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        // Accept inbound Input uni-stream from daemon.
+        let mut input_recv = conn.accept_uni_stream().await.unwrap();
+        assert_eq!(input_recv.stream_type(), StreamType::Input);
+        let h = InputFrame::from_raw(input_recv.recv_raw().await.unwrap().unwrap()).unwrap();
+        assert_eq!(
+            h,
+            InputFrame::Header(InputStreamHeader {
+                session_id: "scr-1".to_owned()
+            })
+        );
+        let k = InputFrame::from_raw(input_recv.recv_raw().await.unwrap().unwrap()).unwrap();
+        let _ = got_input_tx.send(k);
+        drop(peer);
+    });
+
+    let mut daemon = ClientDaemon::start_with_options(
+        client_paths.clone(),
+        DaemonOptions {
+            loopback: true,
+            ..DaemonOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    let client = DaemonClient::new(client_paths);
+    let paired = client.pair(&ticket_str, Some("gui-host")).await.unwrap();
+    assert_eq!(paired.name, "gui-host");
+
+    let bridge = client.subscribe_video("gui-host", "scr-1").await.unwrap();
+    let _ = send_video_tx.send(());
+
+    // Wrong token must be rejected during WebSocket handshake.
+    let bad_url = format!("{}?token=wrong", bridge.ws_url);
+    assert!(connect_async(&bad_url).await.is_err());
+
+    // Valid token receives the encoded binary video packet.
+    let good_url = format!("{}?token={}", bridge.ws_url, bridge.token);
+    let (mut ws, _) = connect_async(&good_url).await.unwrap();
+    let msg = tokio::time::timeout(TEST_TIMEOUT, ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let Message::Binary(bin) = msg else {
+        panic!("expected binary WebSocket video message");
+    };
+    assert_eq!(u64::from_le_bytes(bin[0..8].try_into().unwrap()), 42_000);
+    assert_eq!(u32::from_le_bytes(bin[8..12].try_into().unwrap()), 1280);
+    assert_eq!(u32::from_le_bytes(bin[12..16].try_into().unwrap()), 720);
+    assert_eq!(bin[16], 1); // keyframe
+    assert_eq!(&bin[17..], &[0, 0, 0, 1, 0x65, 0x88]);
+
+    // Input uni-stream proxy forwards KeyEvent end-to-end.
+    let (_opened, mut input_stream) = client.open_input_stream("gui-host", "scr-1").await.unwrap();
+    input_stream
+        .send_encoded(
+            &InputFrame::Key(KeyEvent {
+                hid_usage: 0x2C,
+                pressed: true,
+            })
+            .encode_to_bytes()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    input_stream.finish_write().await.unwrap();
+
+    let got_key = tokio::time::timeout(TEST_TIMEOUT, got_input_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        got_key,
+        InputFrame::Key(KeyEvent {
+            hid_usage: 0x2C,
+            pressed: true,
+        })
+    );
+
+    client.shutdown().await.unwrap();
+    tokio::time::timeout(TEST_TIMEOUT, daemon.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    host_ep.close().await;
+    host_task.abort();
+}
