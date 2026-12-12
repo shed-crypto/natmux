@@ -6,16 +6,22 @@ use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
 use natmux_net::ConfigPaths;
+use natmux_proto::wire::input::InputStreamHeader;
 use natmux_proto::wire::local_ipc::{
     AccountInitRequest, AccountLoginRequest, AccountLogoutRequest, AccountStatusRequest,
     AccountStatusResponse, DaemonStatusResponse, ForgetRequest, ListPeersRequest,
     ListPeersResponse, LocalIpcFrame, LocalRequest, LocalResponse, OpenStreamRequest,
     PairByPasswordRequest, PairRequest, PairResponse, RemoteSessionsListRequest, RenameRequest,
-    SetAddrRequest, ShutdownRequest, StatusRequest, StreamOpenedResponse, local_request,
-    local_response,
+    SetAddrRequest, ShutdownRequest, StatusRequest, StreamOpenedResponse, SubscribeVideoRequest,
+    VideoBridgeResponse, local_request, local_response,
 };
 use natmux_proto::wire::pty::PtySessionsList;
+use natmux_proto::wire::screen::{
+    ScreenFrame, ScreenListSourcesRequest, ScreenOpen, ScreenSnapshot, ScreenSnapshotRequest,
+    ScreenSourceRef, ScreenSourcesList, screen_open,
+};
 use natmux_proto::{ErrorCode, FrameDecoder, RawFrame, StreamType};
+use prost::Message;
 use tokio::io::{AsyncWriteExt, ReadHalf, WriteHalf};
 
 use crate::error::ClientError;
@@ -211,6 +217,111 @@ impl DaemonClient {
     pub async fn shutdown(&self) -> Result<(), ClientError> {
         let req = LocalRequest::new(local_request::Kind::Shutdown(ShutdownRequest {}));
         expect_ok(self.rpc(req).await?)
+    }
+
+    /// Subscribes to a localhost WebSocket video bridge for an active remote screen session.
+    pub async fn subscribe_video(
+        &self,
+        target_host: &str,
+        session_id: &str,
+    ) -> Result<VideoBridgeResponse, ClientError> {
+        let req = LocalRequest::new(local_request::Kind::SubscribeVideo(SubscribeVideoRequest {
+            target_host: target_host.to_owned(),
+            session_id: session_id.to_owned(),
+        }));
+        match self.rpc(req).await? {
+            local_response::Kind::VideoBridge(resp) => Ok(resp),
+            other => Err(unexpected_kind("VideoBridge", &other)),
+        }
+    }
+
+    /// Opens a proxied bidirectional `Screen` control stream to `target_host`.
+    pub async fn open_screen_stream(
+        &self,
+        target_host: &str,
+        open: ScreenOpen,
+    ) -> Result<(StreamOpenedResponse, ClientIpcStream), ClientError> {
+        self.open_stream(target_host, StreamType::Screen, open.encode_to_vec())
+            .await
+    }
+
+    /// Opens a proxied unidirectional `Input` stream bound to `session_id` on `target_host`.
+    pub async fn open_input_stream(
+        &self,
+        target_host: &str,
+        session_id: &str,
+    ) -> Result<(StreamOpenedResponse, ClientIpcStream), ClientError> {
+        let header = InputStreamHeader {
+            session_id: session_id.to_owned(),
+        };
+        self.open_stream(target_host, StreamType::Input, header.encode_to_vec())
+            .await
+    }
+
+    /// Opens a proxied bidirectional `Clipboard` stream to `target_host`.
+    pub async fn open_clipboard_stream(
+        &self,
+        target_host: &str,
+    ) -> Result<(StreamOpenedResponse, ClientIpcStream), ClientError> {
+        self.open_stream(target_host, StreamType::Clipboard, Vec::new())
+            .await
+    }
+
+    /// Enumerates monitors and windows available on `target_host`.
+    pub async fn list_screen_sources(
+        &self,
+        target_host: &str,
+    ) -> Result<ScreenSourcesList, ClientError> {
+        let open = ScreenOpen {
+            op: Some(screen_open::Op::ListSources(ScreenListSourcesRequest {})),
+        };
+        let (_opened, mut stream) = self.open_screen_stream(target_host, open).await?;
+        stream.finish_write().await?;
+        while let Some(raw) = stream.recv_raw().await? {
+            match ScreenFrame::from_raw(raw)? {
+                ScreenFrame::Sources(sources) => return Ok(sources),
+                ScreenFrame::Rejected(rej) => {
+                    return Err(ClientError::RemoteRejected {
+                        code: rej.error_code().unwrap_or(ErrorCode::Internal),
+                        message: rej.message,
+                    });
+                }
+                ScreenFrame::Close => break,
+                _ => {}
+            }
+        }
+        Err(ClientError::UnexpectedIpcResponse(
+            "screen stream closed before returning sources".to_owned(),
+        ))
+    }
+
+    /// Captures a single PNG screenshot of a monitor or window on `target_host`.
+    pub async fn screenshot(
+        &self,
+        target_host: &str,
+        source: Option<ScreenSourceRef>,
+    ) -> Result<ScreenSnapshot, ClientError> {
+        let open = ScreenOpen {
+            op: Some(screen_open::Op::Snapshot(ScreenSnapshotRequest { source })),
+        };
+        let (_opened, mut stream) = self.open_screen_stream(target_host, open).await?;
+        stream.finish_write().await?;
+        while let Some(raw) = stream.recv_raw().await? {
+            match ScreenFrame::from_raw(raw)? {
+                ScreenFrame::Snapshot(snap) => return Ok(snap),
+                ScreenFrame::Rejected(rej) => {
+                    return Err(ClientError::RemoteRejected {
+                        code: rej.error_code().unwrap_or(ErrorCode::Internal),
+                        message: rej.message,
+                    });
+                }
+                ScreenFrame::Close => break,
+                _ => {}
+            }
+        }
+        Err(ClientError::UnexpectedIpcResponse(
+            "screen stream closed before returning snapshot".to_owned(),
+        ))
     }
 
     /// Opens a proxied bidirectional stream of `stream_type` to `target_host` with `open_payload`.
