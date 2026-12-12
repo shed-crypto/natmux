@@ -494,6 +494,28 @@ impl DaemonCore {
             .await
     }
 
+    pub(crate) async fn subscribe_video(
+        &self,
+        target_host: &str,
+        session_id: &str,
+    ) -> Result<tokio::sync::mpsc::Receiver<natmux_proto::wire::video::VideoFrameChunk>, ClientError>
+    {
+        let (_, peer) = self.pool.resolve_target(target_host).await?;
+        let pooled = self.pool.get_or_connect(&peer).await?;
+        Ok(pooled.subscribe_video(session_id).await)
+    }
+
+    pub(crate) async fn open_input_stream(
+        &self,
+        target_host: &str,
+        session_id: &str,
+    ) -> Result<(Arc<PooledHostConn>, natmux_net::FramedSendStream), ClientError> {
+        let (_, peer) = self.pool.resolve_target(target_host).await?;
+        let pooled = self.pool.get_or_connect(&peer).await?;
+        let send = pooled.open_input_stream(session_id).await?;
+        Ok((pooled, send))
+    }
+
     fn elapsed_ms(&self) -> u64 {
         u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
