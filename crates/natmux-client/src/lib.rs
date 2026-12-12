@@ -10,6 +10,7 @@ pub mod fs_transfer;
 mod ipc;
 pub mod ipc_transport;
 pub mod pool;
+pub mod video_bridge;
 
 pub use client_api::{
     ClientIpcRecv, ClientIpcSend, ClientIpcStream, DaemonClient, ensure_daemon_running,
