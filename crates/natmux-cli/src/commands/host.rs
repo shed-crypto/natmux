@@ -8,11 +8,14 @@ use bytes::Bytes;
 use natmux_host::{
     AutostartSpec, AutostartTarget, HostRuntime, LocalAttachedPtyStream, disable_autostart,
     enable_autostart, host_attach_pty, host_clear_password, host_pair, host_peers_list,
-    host_revoke_peer, host_set_password, host_set_peer_role, host_stop, spawn_background,
+    host_pending_confirmations, host_respond_confirmation, host_revoke_peer, host_set_password,
+    host_set_peer_role, host_stop, spawn_background,
 };
 use natmux_net::{EndpointConfig, init_host_state, parse_duration, render_qr_compact};
 use natmux_proto::constants::{MAX_PTY_FRAME, PAIR_TTL_SECS};
-use natmux_proto::wire::local_ipc::{HostPeersListRequest, LocalRequest, local_request};
+use natmux_proto::wire::local_ipc::{
+    ConfirmationKind, HostPeersListRequest, LocalRequest, local_request,
+};
 use natmux_proto::wire::pty::{PtyFrame, PtyResize};
 use serde::Serialize;
 use tokio::io::AsyncWriteExt;
@@ -43,6 +46,7 @@ pub async fn run(ctx: &Context, args: HostArgs) -> Result<i32, CliError> {
         HostCommand::SetPassword(pw) => set_password_host(ctx, pw).await?,
         HostCommand::ClearPassword => clear_password_host(ctx).await?,
         HostCommand::Attach(attach) => return attach_host_pty(ctx, attach).await,
+        HostCommand::Approve => approve_host(ctx).await?,
         HostCommand::Peers(peers) => match peers.command {
             HostPeersCommand::List => list_peers(ctx).await?,
             HostPeersCommand::Revoke { name } => revoke_peer(ctx, &name).await?,
@@ -75,7 +79,9 @@ async fn run_foreground_host(ctx: &Context, loopback: bool) -> Result<(), CliErr
         let endpoint_cfg = EndpointConfig::loopback(state.secret_key.clone());
         HostRuntime::bind(state, endpoint_cfg).await?
     } else {
-        HostRuntime::start_from_paths(&ctx.paths).await?
+        HostRuntime::start_from_paths(&ctx.paths)
+            .await?
+            .with_tray(cfg!(windows))
     };
 
     let endpoint_id = runtime.endpoint().id().to_string();
@@ -142,6 +148,60 @@ async fn spawn_detached_host(ctx: &Context, loopback: bool) -> Result<(), CliErr
 struct MessageResult {
     ok: bool,
     message: String,
+}
+
+async fn approve_host(ctx: &Context) -> Result<(), CliError> {
+    use std::collections::HashSet;
+    use tokio::io::AsyncBufReadExt;
+
+    let mut stderr = std::io::stderr();
+    let _ = writeln!(
+        stderr,
+        "natmux host approve active (waiting for prompts; press Ctrl+C to exit)"
+    );
+
+    let mut seen = HashSet::new();
+    let mut stdin_lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+
+    loop {
+        let items = host_pending_confirmations(&ctx.paths).await?;
+        for item in items {
+            if !seen.insert(item.id.clone()) {
+                continue;
+            }
+            let kind_str = match ConfirmationKind::try_from(item.kind) {
+                Ok(ConfirmationKind::Connect) => "connect",
+                Ok(ConfirmationKind::ExecCommand) => "exec",
+                _ => "action",
+            };
+            let _ = writeln!(
+                stderr,
+                "\n[{}] Peer `{}` ({}) requests approval{}",
+                kind_str,
+                item.peer_name,
+                item.peer_id,
+                if item.detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", item.detail)
+                }
+            );
+            let _ = write!(stderr, "Allow? [y/N]: ");
+            let _ = stderr.flush();
+
+            let allow = match stdin_lines.next_line().await {
+                Ok(Some(line)) => matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes"),
+                _ => false,
+            };
+            host_respond_confirmation(&ctx.paths, &item.id, allow).await?;
+        }
+
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(400)) => {}
+        }
+    }
+    Ok(())
 }
 
 async fn stop_host(ctx: &Context) -> Result<(), CliError> {

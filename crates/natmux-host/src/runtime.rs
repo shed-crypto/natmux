@@ -8,23 +8,30 @@ use std::time::Duration;
 use natmux_net::{
     AclStore, ActiveConnectionRegistry, AuthenticatedPeer, ConfigPaths, EndpointConfig,
     ExecPolicyConfig, FramedRecvStream, FramedSendStream, HostConfig, HostHandshakeGate, HostState,
-    NatmuxEndpoint, PairingManager, PeersStore, PersonalAccount, host_handshake, init_host_state,
+    NatmuxConnection, NatmuxEndpoint, PairingManager, PeersStore, PersonalAccount, host_handshake,
+    init_host_state,
 };
 use natmux_proto::constants::HELLO_TIMEOUT_SECS;
-use natmux_proto::wire::control::{ControlFrame, OpenAccepted, OpenRejected};
+use natmux_proto::wire::control::{ConnError, ControlFrame, OpenAccepted, OpenRejected};
 use natmux_proto::wire::exec::{ExecFrame, ExecShell};
 use natmux_proto::wire::fs::FsFrame;
+use natmux_proto::wire::local_ipc::ConfirmationKind;
 use natmux_proto::wire::pty::PtyFrame;
+use natmux_proto::wire::screen::ScreenFrame;
 use natmux_proto::{Capability, ErrorCode, ProtoError, RawFrame, Role, StreamType};
 use tokio::sync::{RwLock, watch};
 use tracing::{debug, info, warn};
 
 use crate::audit::{AuditEventKind, AuditLogger};
+use crate::clipboard::ClipboardSubsystem;
+use crate::confirm::{ApprovalRejectReason, ConfirmationGate, DEFAULT_APPROVAL_TIMEOUT};
 use crate::error::HostError;
 use crate::exec::{ExecSubsystem, check_exec_policy, host_oem_codepage, send_exec_rejected};
 use crate::fs::{FsSubsystem, send_fs_rejected};
 use crate::ipc::{HostIpcContext, HostIpcEndpoint, HostIpcServer};
 use crate::pty::{PtySessionRegistry, PtySubsystem, send_pty_rejected};
+use crate::screen::{ScreenSubsystem, enable_per_monitor_dpi_aware_v2, send_screen_rejected};
+use crate::tray::HostTrayHandle;
 
 const STREAM_OPEN_TIMEOUT: Duration = Duration::from_secs(HELLO_TIMEOUT_SECS);
 
@@ -59,7 +66,11 @@ pub struct HostRuntime {
     pty: PtySubsystem,
     exec: ExecSubsystem,
     fs: FsSubsystem,
+    screen: ScreenSubsystem,
+    clipboard: ClipboardSubsystem,
     audit: AuditLogger,
+    confirm: Arc<ConfirmationGate>,
+    enable_tray: bool,
     limits: Arc<PeerLimitTracker>,
     ipc_server: Option<HostIpcServer>,
     shutdown_tx: watch::Sender<bool>,
@@ -79,6 +90,7 @@ impl HostRuntime {
 
     /// Binds a [`HostRuntime`] using an explicit [`HostState`] and [`EndpointConfig`].
     pub async fn bind(state: HostState, endpoint_cfg: EndpointConfig) -> Result<Self, HostError> {
+        enable_per_monitor_dpi_aware_v2();
         let endpoint = NatmuxEndpoint::bind(endpoint_cfg).await?;
         let acl = Arc::new(RwLock::new(state.acl));
         let pairing = Arc::new(PairingManager::new());
@@ -120,6 +132,10 @@ impl HostRuntime {
         let pty = PtySubsystem::with_registry(state.config.shells.clone(), pty_registry);
         let exec = ExecSubsystem::new(state.config.shells.clone());
         let fs = FsSubsystem::new(state.config.fs.clone()).with_audit(audit.clone());
+        let screen = ScreenSubsystem::new(state.config.screen.clone()).with_audit(audit.clone());
+        let clipboard = ClipboardSubsystem::new();
+
+        let confirm = ConfirmationGate::new();
 
         let ipc_server = HostIpcServer::bind(
             &state.paths,
@@ -132,6 +148,7 @@ impl HostRuntime {
                 pairing: Arc::clone(&pairing),
                 pty: pty.clone(),
                 audit: Some(audit.clone()),
+                confirm: Arc::clone(&confirm),
                 shutdown_tx: shutdown_tx.clone(),
             },
         )?;
@@ -147,13 +164,30 @@ impl HostRuntime {
             pty,
             exec,
             fs,
+            screen,
+            clipboard,
             audit,
+            confirm,
+            enable_tray: false,
             limits,
             ipc_server: Some(ipc_server),
             shutdown_tx,
             shutdown_rx,
             next_stream_id: Arc::new(AtomicU64::new(1)),
         })
+    }
+
+    /// Enables or disables the Windows system tray approver/indicator for this runtime.
+    #[must_use]
+    pub fn with_tray(mut self, enabled: bool) -> Self {
+        self.enable_tray = enabled;
+        self
+    }
+
+    /// Returns a shared reference to the interactive [`ConfirmationGate`].
+    #[must_use]
+    pub fn confirmation_gate(&self) -> Arc<ConfirmationGate> {
+        Arc::clone(&self.confirm)
     }
 
     /// Returns the shared live host configuration store.
@@ -241,6 +275,18 @@ impl HostRuntime {
             })
         });
 
+        let _tray = if self.enable_tray {
+            let screen_for_tray = self.screen.clone();
+            Some(HostTrayHandle::spawn(
+                Arc::clone(&self.confirm),
+                self.screen.active_label_handle(),
+                Arc::new(move || screen_for_tray.disconnect_active()),
+                self.shutdown_rx.clone(),
+            ))
+        } else {
+            None
+        };
+
         info!(
             endpoint_id = %self.endpoint.id(),
             host_name = %self.config.name,
@@ -271,11 +317,15 @@ impl HostRuntime {
                         pty: self.pty.clone(),
                         exec: self.exec.clone(),
                         fs: self.fs.clone(),
+                        screen: self.screen.clone(),
+                        clipboard: self.clipboard.clone(),
                         audit: self.audit.clone(),
+                        confirm: Arc::clone(&self.confirm),
                         limits: Arc::clone(&self.limits),
                         host_shutdown: self.shutdown_rx.clone(),
                         next_stream_id: Arc::clone(&self.next_stream_id),
                     };
+                    let confirm_connect = self.config.confirm_connect;
 
                     conn_tasks.push(tokio::spawn(async move {
                         let conn = match endpoint.finish_incoming(incoming).await {
@@ -285,13 +335,44 @@ impl HostRuntime {
                                 return;
                             }
                         };
-                        let peer = match host_handshake(conn, &gate).await {
+                        let mut peer = match host_handshake(conn, &gate).await {
                             Ok(peer) => peer,
                             Err(err) => {
                                 debug!(error = %err, "host control handshake rejected peer");
                                 return;
                             }
                         };
+                        if confirm_connect
+                            && let Err(reason) = ctx
+                                .confirm
+                                .request_approval(
+                                    ConfirmationKind::Connect,
+                                    &peer.name,
+                                    &peer.endpoint_id.to_string(),
+                                    "incoming connection",
+                                    DEFAULT_APPROVAL_TIMEOUT,
+                                )
+                                .await
+                        {
+                            let msg = format_approval_rejection("connection", reason);
+                            ctx.audit.record(
+                                Some(&peer.endpoint_id.to_string()),
+                                Some(&peer.name),
+                                AuditEventKind::Connection {
+                                    accepted: false,
+                                    detail: msg.clone(),
+                                },
+                            );
+                            let _ = peer
+                                .control_stream
+                                .send_control(&ControlFrame::ConnError(ConnError {
+                                    code: ErrorCode::Forbidden as u32,
+                                    message: msg,
+                                }))
+                                .await;
+                            peer.connection.close(b"connection approval denied");
+                            return;
+                        }
                         ctx.audit.record(
                             Some(&peer.endpoint_id.to_string()),
                             Some(&peer.name),
@@ -328,10 +409,23 @@ struct DispatcherContext {
     pty: PtySubsystem,
     exec: ExecSubsystem,
     fs: FsSubsystem,
+    screen: ScreenSubsystem,
+    clipboard: ClipboardSubsystem,
     audit: AuditLogger,
+    confirm: Arc<ConfirmationGate>,
     limits: Arc<PeerLimitTracker>,
     host_shutdown: watch::Receiver<bool>,
     next_stream_id: Arc<AtomicU64>,
+}
+
+fn format_approval_rejection(action: &str, reason: ApprovalRejectReason) -> String {
+    match reason {
+        ApprovalRejectReason::NoApprover => {
+            format!("{action} rejected: no interactive approver is running on the host")
+        }
+        ApprovalRejectReason::Denied => format!("{action} denied by host operator"),
+        ApprovalRejectReason::TimedOut => format!("{action} approval timed out on the host"),
+    }
 }
 
 async fn serve_authenticated_peer(peer: AuthenticatedPeer, ctx: DispatcherContext) {
@@ -359,108 +453,176 @@ async fn serve_authenticated_peer(peer: AuthenticatedPeer, ctx: DispatcherContex
 
     loop {
         let mut cancel_wait = conn_cancel_rx.clone();
-        let accepted = tokio::select! {
+        tokio::select! {
             changed = cancel_wait.changed() => {
                 if changed.is_err() || *cancel_wait.borrow() {
                     break;
                 }
                 continue;
             }
-            res = conn.inner().accept_bi() => res,
-        };
+            res = conn.accept_uni_stream() => {
+                let mut uni = match res {
+                    Ok(uni) => uni,
+                    Err(err) => {
+                        debug!(peer = %peer_name, error = %err, "peer uni stream accept closed");
+                        break;
+                    }
+                };
+                stream_tasks.retain(|h: &tokio::task::JoinHandle<()>| !h.is_finished());
+                if uni.stream_type() == StreamType::Input {
+                    let ctx = ctx.clone();
+                    let cancel_rx = conn_cancel_rx.clone();
+                    let peer_name = peer_name.clone();
+                    stream_tasks.push(tokio::spawn(async move {
+                        if let Err((code, _)) =
+                            lookup_peer_capability(&ctx.acl, &peer_key, Capability::ScreenControl)
+                                .await
+                        {
+                            let _ = uni.stop(code);
+                            return;
+                        }
+                        if let Err(err) = ctx.screen.handle_input_stream(uni, cancel_rx).await {
+                            debug!(peer = %peer_name, error = %err, "input stream failed");
+                        }
+                    }));
+                } else {
+                    let _ = uni.stop(ErrorCode::Unsupported);
+                }
+            }
+            res = conn.inner().accept_bi() => {
+                let (send, mut recv) = match res {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        debug!(peer = %peer_name, error = %err, "peer connection closed");
+                        break;
+                    }
+                };
 
-        let (send, mut recv) = match accepted {
-            Ok(pair) => pair,
-            Err(err) => {
-                debug!(peer = %peer_name, error = %err, "peer connection closed");
-                break;
-            }
-        };
+                let mut type_byte = [0u8; 1];
+                match tokio::time::timeout(STREAM_OPEN_TIMEOUT, recv.read_exact(&mut type_byte)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        debug!(peer = %peer_name, error = %err, "failed to read stream type byte");
+                        continue;
+                    }
+                    Err(_) => {
+                        debug!(peer = %peer_name, "timed out reading stream type byte");
+                        continue;
+                    }
+                }
 
-        let mut type_byte = [0u8; 1];
-        match tokio::time::timeout(STREAM_OPEN_TIMEOUT, recv.read_exact(&mut type_byte)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => {
-                debug!(peer = %peer_name, error = %err, "failed to read stream type byte");
-                continue;
-            }
-            Err(_) => {
-                debug!(peer = %peer_name, "timed out reading stream type byte");
-                continue;
-            }
-        }
+                let stream_type = match StreamType::try_from(type_byte[0]) {
+                    Ok(st) => st,
+                    Err(_) => {
+                        let mut ctrl_send = FramedSendStream::new(send, StreamType::Control);
+                        let _ = send_control_rejected(
+                            &mut ctrl_send,
+                            ErrorCode::Unsupported,
+                            format!("unsupported stream type 0x{:02x}", type_byte[0]),
+                        )
+                        .await;
+                        drop(recv);
+                        continue;
+                    }
+                };
 
-        let stream_type = match StreamType::try_from(type_byte[0]) {
-            Ok(st) => st,
-            Err(_) => {
-                let mut ctrl_send = FramedSendStream::new(send, StreamType::Control);
-                let _ = send_control_rejected(
-                    &mut ctrl_send,
-                    ErrorCode::Unsupported,
-                    format!("unsupported stream type 0x{:02x}", type_byte[0]),
-                )
-                .await;
-                drop(recv);
-                continue;
-            }
-        };
+                if let Some(priority) = stream_type.priority() {
+                    let _ = send.set_priority(priority);
+                }
 
-        if let Some(priority) = stream_type.priority() {
-            let _ = send.set_priority(priority);
-        }
+                let framed_send = FramedSendStream::new(send, stream_type);
+                let framed_recv = FramedRecvStream::new(recv, stream_type);
 
-        let framed_send = FramedSendStream::new(send, stream_type);
-        let framed_recv = FramedRecvStream::new(recv, stream_type);
+                stream_tasks.retain(|h: &tokio::task::JoinHandle<()>| !h.is_finished());
 
-        stream_tasks.retain(|h: &tokio::task::JoinHandle<()>| !h.is_finished());
-
-        match stream_type {
-            StreamType::Pty => {
-                let ctx = ctx.clone();
-                let cancel_rx = conn_cancel_rx.clone();
-                let peer_name = peer_name.clone();
-                stream_tasks.push(tokio::spawn(async move {
-                    dispatch_pty_stream(peer_key, framed_send, framed_recv, &ctx, cancel_rx).await;
-                    debug!(peer = %peer_name, "PTY stream task finished");
-                }));
-            }
-            StreamType::Exec => {
-                let ctx = ctx.clone();
-                let cancel_rx = conn_cancel_rx.clone();
-                let peer_name = peer_name.clone();
-                stream_tasks.push(tokio::spawn(async move {
-                    dispatch_exec_stream(peer_key, framed_send, framed_recv, &ctx, cancel_rx).await;
-                    debug!(peer = %peer_name, "Exec stream task finished");
-                }));
-            }
-            StreamType::Fs => {
-                let ctx = ctx.clone();
-                let cancel_rx = conn_cancel_rx.clone();
-                let peer_name = peer_name.clone();
-                stream_tasks.push(tokio::spawn(async move {
-                    dispatch_fs_stream(peer_key, framed_send, framed_recv, &ctx, cancel_rx).await;
-                    debug!(peer = %peer_name, "Fs stream task finished");
-                }));
-            }
-            StreamType::Control => {
-                let mut ctrl_send = framed_send;
-                let _ = send_control_rejected(
-                    &mut ctrl_send,
-                    ErrorCode::Busy,
-                    "control stream is already open",
-                )
-                .await;
-                drop(framed_recv);
-            }
-            other => {
-                let mut ctrl_send = framed_send;
-                let _ = send_control_rejected(
-                    &mut ctrl_send,
-                    ErrorCode::Unsupported,
-                    format!("stream type `{other}` is not supported"),
-                )
-                .await;
-                drop(framed_recv);
+                match stream_type {
+                    StreamType::Pty => {
+                        let ctx = ctx.clone();
+                        let cancel_rx = conn_cancel_rx.clone();
+                        let peer_name = peer_name.clone();
+                        stream_tasks.push(tokio::spawn(async move {
+                            dispatch_pty_stream(peer_key, framed_send, framed_recv, &ctx, cancel_rx).await;
+                            debug!(peer = %peer_name, "PTY stream task finished");
+                        }));
+                    }
+                    StreamType::Exec => {
+                        let ctx = ctx.clone();
+                        let cancel_rx = conn_cancel_rx.clone();
+                        let peer_name = peer_name.clone();
+                        stream_tasks.push(tokio::spawn(async move {
+                            dispatch_exec_stream(peer_key, framed_send, framed_recv, &ctx, cancel_rx).await;
+                            debug!(peer = %peer_name, "Exec stream task finished");
+                        }));
+                    }
+                    StreamType::Fs => {
+                        let ctx = ctx.clone();
+                        let cancel_rx = conn_cancel_rx.clone();
+                        let peer_name = peer_name.clone();
+                        stream_tasks.push(tokio::spawn(async move {
+                            dispatch_fs_stream(peer_key, framed_send, framed_recv, &ctx, cancel_rx).await;
+                            debug!(peer = %peer_name, "Fs stream task finished");
+                        }));
+                    }
+                    StreamType::Screen => {
+                        let ctx = ctx.clone();
+                        let conn = conn.clone();
+                        let cancel_rx = conn_cancel_rx.clone();
+                        let peer_name = peer_name.clone();
+                        stream_tasks.push(tokio::spawn(async move {
+                            dispatch_screen_stream(
+                                peer_key,
+                                conn,
+                                framed_send,
+                                framed_recv,
+                                &ctx,
+                                cancel_rx,
+                            )
+                            .await;
+                            debug!(peer = %peer_name, "Screen stream task finished");
+                        }));
+                    }
+                    StreamType::Clipboard => {
+                        let ctx = ctx.clone();
+                        let cancel_rx = conn_cancel_rx.clone();
+                        let peer_name = peer_name.clone();
+                        stream_tasks.push(tokio::spawn(async move {
+                            if let Err((code, msg)) =
+                                lookup_peer_capability(&ctx.acl, &peer_key, Capability::Clipboard).await
+                            {
+                                let mut ctrl_send = framed_send;
+                                let _ = send_control_rejected(&mut ctrl_send, code, msg).await;
+                                return;
+                            }
+                            if let Err(err) = ctx
+                                .clipboard
+                                .handle_stream(framed_send, framed_recv, cancel_rx)
+                                .await
+                            {
+                                debug!(peer = %peer_name, error = %err, "Clipboard stream ended");
+                            }
+                        }));
+                    }
+                    StreamType::Control => {
+                        let mut ctrl_send = framed_send;
+                        let _ = send_control_rejected(
+                            &mut ctrl_send,
+                            ErrorCode::Busy,
+                            "control stream is already open",
+                        )
+                        .await;
+                        drop(framed_recv);
+                    }
+                    other => {
+                        let mut ctrl_send = framed_send;
+                        let _ = send_control_rejected(
+                            &mut ctrl_send,
+                            ErrorCode::Unsupported,
+                            format!("stream type `{other}` is not supported"),
+                        )
+                        .await;
+                        drop(framed_recv);
+                    }
+                }
             }
         }
     }
@@ -650,6 +812,29 @@ async fn dispatch_exec_stream(
         return;
     }
 
+    if matches!(peer_ctx.exec_policy, ExecPolicyConfig::Ask) {
+        let detail = open.command.clone().unwrap_or_else(|| open.argv.join(" "));
+        if let Err(reason) = ctx
+            .confirm
+            .request_approval(
+                ConfirmationKind::ExecCommand,
+                &peer_ctx.name,
+                &peer_ctx.id,
+                &detail,
+                DEFAULT_APPROVAL_TIMEOUT,
+            )
+            .await
+        {
+            let _ = send_exec_rejected(
+                &mut send,
+                ErrorCode::Forbidden,
+                format_approval_rejection("exec command", reason),
+            )
+            .await;
+            return;
+        }
+    }
+
     let Some(_permit) = ctx.limits.try_acquire(peer_key, StreamLimitKind::Exec) else {
         let _ = send_exec_rejected(
             &mut send,
@@ -674,6 +859,56 @@ async fn dispatch_exec_stream(
         .await
     {
         warn!(stream_id, error = %err, "Exec stream terminated with error");
+    }
+}
+
+async fn dispatch_screen_stream(
+    peer_key: [u8; 32],
+    conn: NatmuxConnection,
+    mut send: FramedSendStream,
+    mut recv: FramedRecvStream,
+    ctx: &DispatcherContext,
+    cancel_rx: watch::Receiver<bool>,
+) {
+    let open = match read_open_frame(&mut recv, "ScreenOpen", |raw| match ScreenFrame::from_raw(
+        raw,
+    )? {
+        ScreenFrame::Open(open) => Ok(Some(open)),
+        _ => Ok(None),
+    })
+    .await
+    {
+        Ok(open) => open,
+        Err((code, msg)) => {
+            let _ = send_screen_rejected(&mut send, code, msg).await;
+            return;
+        }
+    };
+
+    let peer_ctx = match lookup_peer_capability(&ctx.acl, &peer_key, Capability::ScreenView).await {
+        Ok(p) => p,
+        Err((code, msg)) => {
+            let _ = send_screen_rejected(&mut send, code, msg).await;
+            return;
+        }
+    };
+
+    let stream_id = ctx.next_stream_id.fetch_add(1, Ordering::Relaxed);
+    if let Err(err) = ctx
+        .screen
+        .handle_screen_stream(
+            stream_id,
+            open,
+            &peer_ctx.id,
+            &peer_ctx.name,
+            conn,
+            send,
+            recv,
+            cancel_rx,
+        )
+        .await
+    {
+        warn!(stream_id, error = %err, "Screen stream terminated with error");
     }
 }
 

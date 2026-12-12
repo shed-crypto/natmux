@@ -111,6 +111,8 @@ pub enum HostCommand {
     ClearPassword,
     /// Attach locally to a running host PTY session (`Ctrl+~ .` / `Enter ~ .` to detach).
     Attach(HostAttachArgs),
+    /// Wait for and interactively approve/deny incoming `confirm_connect` or `ask` prompts.
+    Approve,
     /// Inspect or modify authorized peers in the host ACL.
     Peers(HostPeersArgs),
 }
@@ -767,5 +769,13 @@ mod tests {
             }
             other => panic!("unexpected parsed command: {other:?}"),
         }
+
+        let cli = Cli::try_parse_from(["natmux", "host", "approve"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Host(HostArgs {
+                command: HostCommand::Approve
+            })
+        ));
     }
 }

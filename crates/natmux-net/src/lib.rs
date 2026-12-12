@@ -18,9 +18,10 @@ pub mod win_pipe;
 pub use account::{PersonalAccount, merge_account_peers, verify_account_proof, verify_peer_record};
 pub use config::{
     AclEntry, AclStore, AddressLookupMode, AllowlistRule, AuthSource, ClientConfig, ClientState,
-    ConfigPaths, ExecPolicyConfig, FsConfig, HostConfig, HostLimits, HostState, PeersStore,
-    RelayConfig, RelayModePreset, SavedPeer, ShellProfileConfig, ShellsConfig, init_client_state,
-    init_host_state, parse_duration, resolve_config_dir, write_atomic,
+    ConfigPaths, ExecPolicyConfig, FsConfig, HostConfig, HostLimits, HostState, HostUiConfig,
+    MirrorPtyMode, PeersStore, RelayConfig, RelayModePreset, SavedPeer, ScreenConfig,
+    ShellProfileConfig, ShellsConfig, init_client_state, init_host_state, parse_duration,
+    resolve_config_dir, write_atomic,
 };
 pub use endpoint::{
     ActiveConnectionRegistry, ConnectionStatsSummary, EndpointConfig, FramedBiStream,

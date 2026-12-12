@@ -191,7 +191,7 @@ async fn mcp_stdio_tools_limits_and_permissions_work_end_to_end() {
     )
     .await;
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 4);
+    assert_eq!(tools.len(), 6);
 
     // 2. write_file UTF-8 and base64.
     let wr_text = send_rpc(

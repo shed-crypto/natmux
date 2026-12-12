@@ -4,14 +4,19 @@ use std::collections::BTreeMap;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use natmux_client::{DaemonClient, remote_ls, remote_read_bytes, remote_write_bytes};
+use natmux_client::{ClientError, DaemonClient, remote_ls, remote_read_bytes, remote_write_bytes};
 use natmux_host::decode_output_with_codepage;
+use natmux_proto::ErrorCode;
 use natmux_proto::StreamType;
 use natmux_proto::constants::{
     DEFAULT_EXEC_TIMEOUT_MS, DEFAULT_MAX_EXEC_OUTPUT_BYTES, MCP_MAX_LIST_ENTRIES,
     MCP_MAX_READ_BYTES, MCP_MAX_WRITE_BYTES,
 };
 use natmux_proto::wire::exec::{ExecExit, ExecFrame, ExecOpen, ExecShell};
+use natmux_proto::wire::screen::{
+    ScreenFrame, ScreenListSourcesRequest, ScreenOpen, ScreenSnapshotRequest, ScreenSourceKind,
+    ScreenSourceRef, screen_open,
+};
 use prost::Message;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -91,6 +96,25 @@ pub fn tool_definitions() -> Value {
                 },
                 "required": ["path"]
             }
+        },
+        {
+            "name": "list_windows",
+            "description": "List available monitors and visible top-level windows on the remote host.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "screenshot",
+            "description": "Capture a single PNG screenshot of a remote monitor or window (returned as base64 PNG).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kind": { "type": "string", "enum": ["monitor", "window"], "description": "Source kind (defaults to monitor)." },
+                    "id": { "type": "string", "description": "Opaque monitor or window ID from list_windows (defaults to monitor:0)." }
+                }
+            }
         }
     ])
 }
@@ -151,6 +175,8 @@ pub async fn call_tool(
         "read_file" => call_read_file(client, target_host, arguments).await,
         "write_file" => call_write_file(client, target_host, arguments).await,
         "list_dir" => call_list_dir(client, target_host, arguments).await,
+        "list_windows" => call_list_windows(client, target_host).await,
+        "screenshot" => call_screenshot(client, target_host, arguments).await,
         _ => Err(McpError::UnknownTool(name.to_owned())),
     }
 }
@@ -363,6 +389,134 @@ async fn call_list_dir(
         "entries": entries,
         "next_cursor": resp.next_cursor,
     }))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ScreenshotToolArgs {
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+}
+
+async fn call_list_windows(
+    client: &DaemonClient,
+    target_host: &str,
+) -> Result<ToolOutput, McpError> {
+    let open = ScreenOpen {
+        op: Some(screen_open::Op::ListSources(ScreenListSourcesRequest {})),
+    };
+    let (_opened, mut stream) = client
+        .open_stream(target_host, StreamType::Screen, open.encode_to_vec())
+        .await?;
+    stream.finish_write().await?;
+
+    while let Some(raw) = stream.recv_raw().await? {
+        match ScreenFrame::from_raw(raw)? {
+            ScreenFrame::Sources(sources) => {
+                let monitors: Vec<Value> = sources
+                    .monitors
+                    .into_iter()
+                    .map(|m| {
+                        json!({
+                            "id": m.id,
+                            "name": m.name,
+                            "x": m.x,
+                            "y": m.y,
+                            "width": m.width,
+                            "height": m.height,
+                            "scale_milli": m.scale_milli,
+                            "is_primary": m.is_primary,
+                        })
+                    })
+                    .collect();
+                let windows: Vec<Value> = sources
+                    .windows
+                    .into_iter()
+                    .map(|w| {
+                        json!({
+                            "id": w.id,
+                            "title": w.title,
+                            "process_name": w.process_name,
+                            "width": w.width,
+                            "height": w.height,
+                            "is_minimized": w.is_minimized,
+                        })
+                    })
+                    .collect();
+                return ToolOutput::from_value(json!({
+                    "monitors": monitors,
+                    "windows": windows,
+                }));
+            }
+            ScreenFrame::Rejected(rej) => {
+                return Err(McpError::Client(ClientError::RemoteRejected {
+                    code: rej.error_code().unwrap_or(ErrorCode::Internal),
+                    message: rej.message,
+                }));
+            }
+            ScreenFrame::Close => break,
+            _ => {}
+        }
+    }
+    Err(McpError::Client(ClientError::UnexpectedIpcResponse(
+        "screen stream closed before returning sources".to_owned(),
+    )))
+}
+
+async fn call_screenshot(
+    client: &DaemonClient,
+    target_host: &str,
+    arguments: Value,
+) -> Result<ToolOutput, McpError> {
+    let args: ScreenshotToolArgs = serde_json::from_value(arguments)?;
+    let kind = match args.kind.as_deref().map(str::trim) {
+        None | Some("") | Some("monitor") => ScreenSourceKind::Monitor,
+        Some("window") => ScreenSourceKind::Window,
+        Some(other) => {
+            return Err(McpError::InvalidParams(format!(
+                "unsupported screenshot source kind `{other}`"
+            )));
+        }
+    };
+    let source = ScreenSourceRef {
+        kind: kind as i32,
+        id: args.id.unwrap_or_else(|| "monitor:0".to_owned()),
+    };
+    let open = ScreenOpen {
+        op: Some(screen_open::Op::Snapshot(ScreenSnapshotRequest {
+            source: Some(source),
+        })),
+    };
+    let (_opened, mut stream) = client
+        .open_stream(target_host, StreamType::Screen, open.encode_to_vec())
+        .await?;
+    stream.finish_write().await?;
+
+    while let Some(raw) = stream.recv_raw().await? {
+        match ScreenFrame::from_raw(raw)? {
+            ScreenFrame::Snapshot(snap) => {
+                let png_base64 = STANDARD.encode(&snap.png_bytes);
+                return ToolOutput::from_value(json!({
+                    "width": snap.width,
+                    "height": snap.height,
+                    "mime_type": "image/png",
+                    "png_base64": png_base64,
+                }));
+            }
+            ScreenFrame::Rejected(rej) => {
+                return Err(McpError::Client(ClientError::RemoteRejected {
+                    code: rej.error_code().unwrap_or(ErrorCode::Internal),
+                    message: rej.message,
+                }));
+            }
+            ScreenFrame::Close => break,
+            _ => {}
+        }
+    }
+    Err(McpError::Client(ClientError::UnexpectedIpcResponse(
+        "screen stream closed before returning snapshot".to_owned(),
+    )))
 }
 
 fn parse_exec_shell(raw: &str) -> Result<ExecShell, McpError> {
