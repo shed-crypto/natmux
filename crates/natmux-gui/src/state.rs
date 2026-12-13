@@ -98,7 +98,7 @@ impl GuiState {
 
     /// Ensures the local `natmux` client daemon is running and returns a [`DaemonClient`] reference.
     pub async fn ensure_daemon(&self) -> Result<&DaemonClient, String> {
-        ensure_daemon_running(&self.daemon_bin, self.paths.dir())
+        ensure_daemon_running(self.paths.dir(), &self.daemon_bin)
             .await
             .map_err(|e| e.to_string())?;
         Ok(&self.client)
