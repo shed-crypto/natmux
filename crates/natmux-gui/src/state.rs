@@ -44,6 +44,8 @@ pub struct GuiState {
     pub active_clipboard: Mutex<Option<ActiveClipboardSync>>,
     /// Last clipboard hash received from the remote host (echo suppression).
     pub last_remote_clip_hash: StdMutex<Option<[u8; 32]>>,
+    /// Generation counter to cancel stale clipboard polling tasks.
+    pub clipboard_gen: AtomicU64,
     next_tab_seq: AtomicU64,
 }
 
@@ -86,6 +88,7 @@ impl GuiState {
             active_screen: Mutex::new(None),
             active_clipboard: Mutex::new(None),
             last_remote_clip_hash: StdMutex::new(None),
+            clipboard_gen: AtomicU64::new(0),
             next_tab_seq: AtomicU64::new(1),
         })
     }

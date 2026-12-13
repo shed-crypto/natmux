@@ -26,7 +26,7 @@ use natmux_proto::wire::screen::{
 };
 use prost::Message;
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::mpsc;
 
 use crate::state::{ActiveClipboardSync, ActiveGuiScreen, GuiState, err_str};
@@ -530,6 +530,7 @@ pub async fn stop_screen_session(state: State<'_, GuiState>) -> Result<(), Strin
 }
 
 async fn stop_screen_session_inner(state: &GuiState) {
+    crate::win32::set_keyboard_capture(false, "right_ctrl");
     let prev = state.active_screen.lock().await.take();
     if let Some(mut active) = prev {
         if let Some(mut inp) = active.input_send {
@@ -671,46 +672,30 @@ pub async fn send_input_release_all(state: State<'_, GuiState>) -> Result<(), St
 }
 
 #[tauri::command]
-pub async fn start_clipboard_sync(
-    app: AppHandle,
+pub async fn set_keyboard_capture(
     state: State<'_, GuiState>,
-    target_host: String,
+    enabled: bool,
+    escape_mode: String,
 ) -> Result<(), String> {
-    let prev = state.active_clipboard.lock().await.take();
-    if let Some(mut p) = prev {
-        if let Ok(bytes) = ClipboardFrame::Close.encode_to_bytes() {
-            let _ = p.send.send_encoded(&bytes).await;
-        }
-        let _ = p.send.finish().await;
+    crate::win32::set_keyboard_capture(enabled, &escape_mode);
+    if !enabled {
+        let _ = send_input_frame(&state, InputFrame::ReleaseAll).await;
     }
-
-    let client = state.ensure_daemon().await?;
-    let (_, stream) = client
-        .open_clipboard_stream(&target_host)
-        .await
-        .map_err(err_str)?;
-    let (send, mut recv) = stream.into_split();
-    *state.active_clipboard.lock().await = Some(ActiveClipboardSync { send, next_seq: 1 });
-
-    let app_ev = app.clone();
-    tokio::spawn(async move {
-        while let Ok(Some(raw)) = recv.recv_raw().await {
-            let Ok(frame) = ClipboardFrame::from_raw(raw) else {
-                break;
-            };
-            match frame {
-                ClipboardFrame::Text(item) => {
-                    let _ = app_ev.emit("clipboard-text", item.utf8_text);
-                }
-                ClipboardFrame::Close => break,
-            }
-        }
-    });
     Ok(())
 }
 
-#[tauri::command]
-pub async fn send_clipboard_text(state: State<'_, GuiState>, text: String) -> Result<(), String> {
+pub async fn forward_hook_key(state: &GuiState, hid_usage: u32, pressed: bool) {
+    let _ = send_input_frame(state, InputFrame::Key(KeyEvent { hid_usage, pressed })).await;
+}
+
+pub async fn forward_hook_release_all(state: &GuiState) {
+    let _ = send_input_frame(state, InputFrame::ReleaseAll).await;
+}
+
+async fn send_clipboard_text_inner(state: &GuiState, text: String) -> Result<(), String> {
+    if text.len() > 1024 * 1024 {
+        return Ok(());
+    }
     let hash = *blake3::hash(text.as_bytes()).as_bytes();
     {
         let mut last = state
@@ -737,6 +722,105 @@ pub async fn send_clipboard_text(state: State<'_, GuiState>, text: String) -> Re
         active.send.send_encoded(&bytes).await.map_err(err_str)?;
     }
     Ok(())
+}
+
+#[tauri::command]
+pub async fn stop_clipboard_sync(state: State<'_, GuiState>) -> Result<(), String> {
+    state
+        .clipboard_gen
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let prev = state.active_clipboard.lock().await.take();
+    if let Some(mut p) = prev {
+        if let Ok(bytes) = ClipboardFrame::Close.encode_to_bytes() {
+            let _ = p.send.send_encoded(&bytes).await;
+        }
+        let _ = p.send.finish().await;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn start_clipboard_sync(
+    app: AppHandle,
+    state: State<'_, GuiState>,
+    target_host: String,
+) -> Result<(), String> {
+    let gen_id = state
+        .clipboard_gen
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        + 1;
+    let prev = state.active_clipboard.lock().await.take();
+    if let Some(mut p) = prev {
+        if let Ok(bytes) = ClipboardFrame::Close.encode_to_bytes() {
+            let _ = p.send.send_encoded(&bytes).await;
+        }
+        let _ = p.send.finish().await;
+    }
+
+    let client = state.ensure_daemon().await?;
+    let (_, stream) = client
+        .open_clipboard_stream(&target_host)
+        .await
+        .map_err(err_str)?;
+    let (send, mut recv) = stream.into_split();
+    *state.active_clipboard.lock().await = Some(ActiveClipboardSync { send, next_seq: 1 });
+
+    // Seed hash with current local clipboard so opening a session does not push stale local text unless changed,
+    // or push current local text on focus/change.
+    if let Some(initial) = crate::win32::read_clipboard_text() {
+        let hash = *blake3::hash(initial.as_bytes()).as_bytes();
+        *state
+            .last_remote_clip_hash
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hash);
+    }
+
+    let app_ev = app.clone();
+    tokio::spawn(async move {
+        while let Ok(Some(raw)) = recv.recv_raw().await {
+            let Ok(frame) = ClipboardFrame::from_raw(raw) else {
+                break;
+            };
+            match frame {
+                ClipboardFrame::Text(item) => {
+                    let gui_state = app_ev.state::<GuiState>();
+                    let hash = *blake3::hash(item.utf8_text.as_bytes()).as_bytes();
+                    *gui_state
+                        .last_remote_clip_hash
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hash);
+                    let _ = crate::win32::write_clipboard_text(&item.utf8_text);
+                    let _ = app_ev.emit("clipboard-text", item.utf8_text);
+                }
+                ClipboardFrame::Close => break,
+            }
+        }
+    });
+
+    let app_poll = app.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_millis(400));
+        loop {
+            interval.tick().await;
+            let gui_state = app_poll.state::<GuiState>();
+            if gui_state
+                .clipboard_gen
+                .load(std::sync::atomic::Ordering::SeqCst)
+                != gen_id
+            {
+                break;
+            }
+            if let Some(text) = crate::win32::read_clipboard_text() {
+                let _ = send_clipboard_text_inner(&gui_state, text).await;
+            }
+        }
+    });
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn send_clipboard_text(state: State<'_, GuiState>, text: String) -> Result<(), String> {
+    send_clipboard_text_inner(&state, text).await
 }
 
 #[tauri::command]

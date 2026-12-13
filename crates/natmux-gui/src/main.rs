@@ -4,8 +4,9 @@
 
 mod commands;
 mod state;
+mod win32;
 
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 fn main() {
     let gui_state = state::GuiState::initialize().expect("initialize natmux GUI state");
@@ -33,6 +34,22 @@ fn main() {
                     });
                 }
             }
+            let mut hook_rx = win32::init_keyboard_hook();
+            let app_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                while let Some(ev) = hook_rx.recv().await {
+                    let state = app_handle.state::<state::GuiState>();
+                    match ev {
+                        win32::HookEvent::Key { hid_usage, pressed } => {
+                            commands::forward_hook_key(&state, hid_usage, pressed).await;
+                        }
+                        win32::HookEvent::Escaped => {
+                            commands::forward_hook_release_all(&state).await;
+                            let _ = app_handle.emit("keyboard-capture-released", ());
+                        }
+                    }
+                }
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -57,7 +74,9 @@ fn main() {
             commands::send_input_mouse_wheel,
             commands::send_input_lock_state,
             commands::send_input_release_all,
+            commands::set_keyboard_capture,
             commands::start_clipboard_sync,
+            commands::stop_clipboard_sync,
             commands::send_clipboard_text,
             commands::open_remote_pty,
             commands::pty_write,
