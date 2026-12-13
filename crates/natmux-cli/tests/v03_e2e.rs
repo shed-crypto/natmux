@@ -440,7 +440,7 @@ async fn e2e_v03_live_remote_clipboard_key_latency_and_bitrate() {
         )
         .await
         .unwrap();
-    while let Some(_) = ex_set.recv_raw().await.unwrap() {}
+    while ex_set.recv_raw().await.unwrap().is_some() {}
 
     let mut got_back = None;
     for _ in 0..8 {
@@ -507,6 +507,77 @@ async fn e2e_v03_live_remote_clipboard_key_latency_and_bitrate() {
     }
     eprintln!("KEY IPC send_encoded latencies (us): {:?}", latencies_us);
     eprintln!("BRIDGE URL: {} (session {})", bridge.ws_url, opened.detail);
+
+    // Measure live H.264 WebSocket video stream over 2.5s while jittering mouse.
+    let ws_full_url = if bridge.ws_url.contains('?') {
+        format!("{}&token={}", bridge.ws_url, bridge.token)
+    } else {
+        format!("{}?token={}", bridge.ws_url, bridge.token)
+    };
+    let (mut ws, _) = tokio_tungstenite::connect_async(&ws_full_url)
+        .await
+        .expect("connect video ws");
+    use futures_util::StreamExt;
+    let measure_start = std::time::Instant::now();
+    let measure_dur = std::time::Duration::from_millis(2500);
+    let mut frames = 0u64;
+    let mut keyframes = 0u64;
+    let mut total_bytes = 0u64;
+    let mut min_bytes = usize::MAX;
+    let mut max_bytes = 0usize;
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(33));
+    let mut step = 0u32;
+    loop {
+        let elapsed = measure_start.elapsed();
+        if elapsed >= measure_dur {
+            break;
+        }
+        tokio::select! {
+            _ = tick.tick() => {
+                step += 1;
+                let x = 20000 + ((step * 733) % 25000);
+                let y = 20000 + ((step * 419) % 20000);
+                let _ = input_stream
+                    .send_encoded(
+                        &InputFrame::MouseAbs(natmux_proto::wire::MouseAbsEvent {
+                            x_norm: x,
+                            y_norm: y,
+                        })
+                        .encode_to_bytes()
+                        .unwrap(),
+                    )
+                    .await;
+            }
+            msg = ws.next() => {
+                match msg {
+                    Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(data))) => {
+                        frames += 1;
+                        let n = data.len();
+                        total_bytes += n as u64;
+                        if n < min_bytes { min_bytes = n; }
+                        if n > max_bytes { max_bytes = n; }
+                        // WS video frame format: 1-byte flags (bit 0 = keyframe) + 8-byte ts + payload, or Annex-B
+                        if n > 9 && (data[0] & 0x01) != 0 {
+                            keyframes += 1;
+                        }
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(e)) => panic!("video ws error: {e}"),
+                    None => break,
+                }
+            }
+        }
+    }
+    let secs = measure_start.elapsed().as_secs_f64();
+    let fps = frames as f64 / secs;
+    let mbps = (total_bytes as f64 * 8.0) / (secs * 1_000_000.0);
+    eprintln!(
+        "LIVE VIDEO STATS ({secs:.2}s): frames={frames}, fps={fps:.1}, total_bytes={total_bytes}, mbps={mbps:.2}, min_bytes={min_bytes}, max_bytes={max_bytes}, keyframes={keyframes}"
+    );
+    assert!(
+        frames > 10,
+        "expected >10 video frames in 2.5s, got {frames}"
+    );
 
     let _ = input_stream
         .send_encoded(&InputFrame::ReleaseAll.encode_to_bytes().unwrap())

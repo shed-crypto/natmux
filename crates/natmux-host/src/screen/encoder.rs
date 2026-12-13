@@ -42,6 +42,7 @@ pub struct BitrateController {
     current_bps: u32,
     max_bps: u32,
     last_drop_or_bump: Instant,
+    last_drop: Option<Instant>,
 }
 
 impl BitrateController {
@@ -69,6 +70,7 @@ impl BitrateController {
             current_bps: scaled.min(max_bps),
             max_bps,
             last_drop_or_bump: Instant::now(),
+            last_drop: None,
         }
     }
 
@@ -78,10 +80,18 @@ impl BitrateController {
         self.current_bps
     }
 
-    /// Reduces bitrate by `20%` (`x0.8`) when a frame had to be dropped due to transport pressure.
+    /// Reduces bitrate by `20%` (`x0.8`) when a frame had to be dropped due to transport pressure,
+    /// rate-limited to at most once per second so brief Wi-Fi micro-bursts do not collapse quality.
     /// Returns `Some(new_bps)` if the bitrate changed.
     pub fn on_frame_dropped(&mut self) -> Option<u32> {
-        self.last_drop_or_bump = Instant::now();
+        let now = Instant::now();
+        self.last_drop_or_bump = now;
+        if let Some(prev) = self.last_drop
+            && now.duration_since(prev) < Duration::from_secs(1)
+        {
+            return None;
+        }
+        self.last_drop = Some(now);
         let next = ((u64::from(self.current_bps) * 8) / 10).max(u64::from(MIN_BITRATE_BPS)) as u32;
         if next != self.current_bps {
             self.current_bps = next;
@@ -91,14 +101,14 @@ impl BitrateController {
         }
     }
 
-    /// Increases bitrate by `10%` (`x1.1`) if `5s` have elapsed without transport drops.
+    /// Increases bitrate by `15%` (`x1.15`) if `3s` have elapsed without transport drops.
     /// Returns `Some(new_bps)` if the bitrate changed.
     pub fn maybe_step_up(&mut self, now: Instant) -> Option<u32> {
-        if now.duration_since(self.last_drop_or_bump) < Duration::from_secs(5) {
+        if now.duration_since(self.last_drop_or_bump) < Duration::from_secs(3) {
             return None;
         }
         self.last_drop_or_bump = now;
-        let next = ((u64::from(self.current_bps) * 11) / 10).min(u64::from(self.max_bps)) as u32;
+        let next = ((u64::from(self.current_bps) * 115) / 100).min(u64::from(self.max_bps)) as u32;
         if next != self.current_bps {
             self.current_bps = next;
             Some(next)

@@ -532,7 +532,7 @@ mod win_session {
         let (viewport_tx, viewport_rx) =
             watch::channel((start_req.viewport_width, start_req.viewport_height));
         let (screen_ev_tx, mut screen_ev_rx) = mpsc::channel::<ScreenFrame>(32);
-        let (video_tx, mut video_rx) = mpsc::channel::<VideoFrameChunk>(2);
+        let (video_tx, mut video_rx) = mpsc::channel::<VideoFrameChunk>(6);
         let (init_tx, init_rx) = tokio::sync::oneshot::channel::<CaptureInitResult>();
 
         let source_ref = start_req.source.clone();
@@ -1011,10 +1011,11 @@ mod win_session {
                             is_keyframe: pkt.is_keyframe,
                             annex_b: pkt.annex_b,
                         };
-                        if video_tx.try_send(chunk).is_err()
-                            && let Some(next_bps) = bitrate_ctrl.on_frame_dropped()
-                        {
-                            encoder.set_bitrate(next_bps);
+                        if video_tx.try_send(chunk).is_err() {
+                            encoder.force_idr();
+                            if let Some(next_bps) = bitrate_ctrl.on_frame_dropped() {
+                                encoder.set_bitrate(next_bps);
+                            }
                         }
                     }
                 }
