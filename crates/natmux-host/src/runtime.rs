@@ -606,14 +606,14 @@ async fn serve_authenticated_peer(peer: AuthenticatedPeer, ctx: DispatcherContex
                                 .await;
                                 return;
                             }
-                            if ctrl_send
-                                .send_control(&ControlFrame::OpenAccepted(OpenAccepted {
-                                    stream_id: 1,
-                                    detail: "clipboard".to_owned(),
-                                }))
-                                .await
-                                .is_err()
-                            {
+                            let Ok(acc_bytes) = PtyFrame::Accepted(OpenAccepted {
+                                stream_id: 1,
+                                detail: "clipboard".to_owned(),
+                            })
+                            .encode_to_bytes() else {
+                                return;
+                            };
+                            if ctrl_send.send_encoded(&acc_bytes).await.is_err() {
                                 return;
                             }
                             if let Err(err) = ctx
