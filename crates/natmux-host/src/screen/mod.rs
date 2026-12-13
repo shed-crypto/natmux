@@ -780,6 +780,7 @@ mod win_session {
         let mut cached_cursor_ids = HashSet::new();
         let mut last_cursor_pos = (i32::MIN, i32::MIN);
         let mut last_cursor_vis = true;
+        let mut last_cursor_id: u64 = 0;
 
         while !*stop_rx.borrow() {
             let loop_t0 = Instant::now();
@@ -840,7 +841,7 @@ mod win_session {
                     ));
                 }
                 if let Some((cw, ch, hx, hy, rgba)) = cur.shape {
-                    let _ = screen_ev_tx.try_send(ScreenFrame::CursorShape(
+                    let sent = screen_ev_tx.try_send(ScreenFrame::CursorShape(
                         natmux_proto::wire::screen::CursorShape {
                             cursor_id: cur.cursor_id,
                             width: cw,
@@ -850,6 +851,28 @@ mod win_session {
                             rgba_bytes: rgba,
                         },
                     ));
+                    if sent.is_ok() {
+                        last_cursor_id = cur.cursor_id;
+                    } else {
+                        // Event queue was full: forget the id so the full shape is resent next tick.
+                        cached_cursor_ids.remove(&cur.cursor_id);
+                    }
+                } else if cur.visible && cur.cursor_id != 0 && cur.cursor_id != last_cursor_id {
+                    // Switched back to an already-sent cursor: announce the id with an empty body so
+                    // the client selects its cached image instead of keeping the previous shape.
+                    let sent = screen_ev_tx.try_send(ScreenFrame::CursorShape(
+                        natmux_proto::wire::screen::CursorShape {
+                            cursor_id: cur.cursor_id,
+                            width: 0,
+                            height: 0,
+                            hotspot_x: 0,
+                            hotspot_y: 0,
+                            rgba_bytes: Vec::new(),
+                        },
+                    ));
+                    if sent.is_ok() {
+                        last_cursor_id = cur.cursor_id;
+                    }
                 }
                 if (cur.x, cur.y) != last_cursor_pos {
                     last_cursor_pos = (cur.x, cur.y);
