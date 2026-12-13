@@ -680,6 +680,8 @@ pub async fn set_keyboard_capture(
     crate::win32::set_keyboard_capture(enabled, &escape_mode);
     if !enabled {
         let _ = send_input_frame(&state, InputFrame::ReleaseAll).await;
+    } else {
+        crate::win32::keyboard_hook_status()?;
     }
     Ok(())
 }

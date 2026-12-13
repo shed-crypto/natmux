@@ -162,7 +162,9 @@ export function ScreenViewer({ targetHost }: Props) {
   }, []);
 
   useEffect(() => {
-    void api.setKeyboardCapture(!!session && !!session.allow_control && captureKeys, escapeMode);
+    void api
+      .setKeyboardCapture(!!session && !!session.allow_control && captureKeys, escapeMode)
+      .catch((e) => setError(String(e)));
   }, [session, captureKeys, escapeMode]);
 
   useEffect(() => {
@@ -536,7 +538,17 @@ export function ScreenViewer({ targetHost }: Props) {
         <button className="btn" disabled={!session?.allow_control} onClick={() => sendCombo([0xe2, 0x2b])}>
           Alt+Tab
         </button>
-        <button className="btn" onClick={() => stageRef.current?.requestFullscreen?.()}>
+        <button
+          className="btn"
+          onClick={() => {
+            void stageRef.current?.requestFullscreen?.()?.then(() => {
+              const kb = (navigator as { keyboard?: { lock?: (keys?: string[]) => Promise<void> } })
+                .keyboard;
+              void kb?.lock?.(["Escape"]).catch(() => {});
+              canvasRef.current?.focus();
+            });
+          }}
+        >
           На весь екран
         </button>
         <span className="status-text">
