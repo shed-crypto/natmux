@@ -1772,3 +1772,146 @@ async fn host_v03_confirmation_gate_pty_events_and_screen_caps() {
     shutdown.shutdown();
     host_task.await.unwrap().unwrap();
 }
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_v03_screen_start_video_and_input_stream_work() {
+    use natmux_proto::wire::input::{InputFrame, InputStreamHeader};
+    use natmux_proto::wire::screen::{
+        ScreenMode, ScreenOpen, ScreenSourceKind, ScreenSourceRef, ScreenStartRequest,
+        ScreenViewportUpdate, screen_open,
+    };
+    use natmux_proto::wire::video::VideoFrame;
+
+    let host_dir = NodeDir::new("v03-screen-host");
+    let client_dir = NodeDir::new("v03-screen-client");
+    let host_paths = ConfigPaths::from_dir(host_dir.path());
+    let mut host_state = init_host_state(&host_paths).unwrap();
+    let (_client_paths, client_ep) = connect_client(&client_dir).await;
+
+    host_state.acl.upsert(AclEntry {
+        name: "screen-client".to_owned(),
+        endpoint_id: client_ep.id(),
+        role: Role::Admin,
+        auth_source: AuthSource::Ticket,
+        fs_roots: None,
+        exec_policy: None,
+    });
+    host_state.acl.save(&host_paths.acl()).unwrap();
+
+    let host_secret = host_state.secret_key.clone();
+    let rt = HostRuntime::bind(host_state, EndpointConfig::loopback(host_secret))
+        .await
+        .unwrap();
+    let host_addr = rt.endpoint().addr();
+    let shutdown = rt.shutdown_handle();
+    let host_task = tokio::spawn(async move { rt.run().await });
+
+    let conn = client_ep.connect(host_addr, TEST_TIMEOUT).await.unwrap();
+    let _welcome = client_handshake(&conn, "screen-client", vec![], None, TEST_TIMEOUT)
+        .await
+        .unwrap();
+
+    let mut scr = conn.open_bi_stream(StreamType::Screen).await.unwrap();
+    scr.send_encoded(
+        &ScreenFrame::Open(ScreenOpen {
+            op: Some(screen_open::Op::Start(ScreenStartRequest {
+                source: Some(ScreenSourceRef {
+                    kind: ScreenSourceKind::Monitor as i32,
+                    id: "monitor:0".to_owned(),
+                }),
+                mode: ScreenMode::Smooth as i32,
+                viewport_width: 1280,
+                viewport_height: 720,
+            })),
+        })
+        .encode_to_bytes()
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let accepted = match ScreenFrame::from_raw(scr.recv_raw().await.unwrap().unwrap()).unwrap() {
+        ScreenFrame::Accepted(acc) => acc,
+        other => panic!("expected ScreenFrame::Accepted, got {other:?}"),
+    };
+    eprintln!("ACCEPTED: {:?}", accepted.detail);
+    let session_id = accepted.detail.split(':').next().unwrap().to_owned();
+
+    // Accept the Video uni-stream from host
+    let mut video_rx = tokio::time::timeout(TEST_TIMEOUT, conn.accept_uni_stream())
+        .await
+        .unwrap()
+        .unwrap();
+    let hdr = VideoFrame::from_raw(video_rx.recv_raw().await.unwrap().unwrap()).unwrap();
+    eprintln!("VIDEO HEADER: {hdr:?}");
+    let first_video = tokio::time::timeout(TEST_TIMEOUT, video_rx.recv_raw())
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("video frame after header");
+    match VideoFrame::from_raw(first_video).unwrap() {
+        VideoFrame::Frame(chunk) => {
+            eprintln!(
+                "VIDEO FRAME: {}x{} key={} bytes={}",
+                chunk.width,
+                chunk.height,
+                chunk.is_keyframe,
+                chunk.annex_b.len()
+            );
+            assert!(chunk.is_keyframe);
+            assert!(!chunk.annex_b.is_empty());
+        }
+        other => panic!("expected VideoFrame::Frame, got {other:?}"),
+    }
+
+    // Open Input uni-stream and send ViewportUpdate + ReleaseAll
+    let mut input_tx = conn.open_uni_stream(StreamType::Input).await.unwrap();
+    input_tx
+        .send_encoded(
+            &InputFrame::Header(InputStreamHeader {
+                session_id: session_id.clone(),
+            })
+            .encode_to_bytes()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    input_tx
+        .send_encoded(&InputFrame::ReleaseAll.encode_to_bytes().unwrap())
+        .await
+        .unwrap();
+    scr.send_encoded(
+        &ScreenFrame::ViewportUpdate(ScreenViewportUpdate {
+            width: 1280,
+            height: 720,
+        })
+        .encode_to_bytes()
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    // Ensure Screen stream stays open (does not immediately return Close)
+    match tokio::time::timeout(Duration::from_millis(300), scr.recv_raw()).await {
+        Ok(Ok(Some(raw))) => {
+            let f = ScreenFrame::from_raw(raw).unwrap();
+            eprintln!("SCREEN EVENT: {f:?}");
+            assert!(
+                !matches!(f, ScreenFrame::Close | ScreenFrame::Stop(_)),
+                "unexpected stop: {f:?}"
+            );
+        }
+        Ok(Ok(None)) => panic!("screen stream closed unexpectedly"),
+        Ok(Err(e)) => panic!("screen stream error: {e}"),
+        Err(_) => {}
+    }
+
+    let _ = scr
+        .send_encoded(&ScreenFrame::Close.encode_to_bytes().unwrap())
+        .await;
+    conn.close(b"done");
+    client_ep.close().await;
+    shutdown.shutdown();
+    host_task.await.unwrap().unwrap();
+}
