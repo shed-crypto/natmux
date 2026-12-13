@@ -5,6 +5,8 @@ use std::time::{Duration, Instant};
 const MIN_BITRATE_BPS: u32 = 1_000_000;
 const MAX_BITRATE_BPS: u32 = 30_000_000;
 const BASE_1080P_BITRATE_BPS: u64 = 8_000_000;
+/// Starting bitrate at 1080p on a direct (non-relay) path; adaptive control lowers it on pressure.
+const DIRECT_1080P_BITRATE_BPS: u64 = 20_000_000;
 const PIXELS_1080P: u64 = 1920 * 1080;
 
 /// Selects the largest discrete downscale (`1`, `3/4`, `1/2`, `1/3`) whose resulting dimensions
@@ -48,7 +50,12 @@ impl BitrateController {
     #[must_use]
     pub fn new(width: u32, height: u32, is_relay: bool, relay_max_mbps: u32) -> Self {
         let pixels = u64::from(width.max(2)) * u64::from(height.max(2));
-        let scaled = ((BASE_1080P_BITRATE_BPS * pixels) / PIXELS_1080P)
+        let base = if is_relay {
+            BASE_1080P_BITRATE_BPS
+        } else {
+            DIRECT_1080P_BITRATE_BPS
+        };
+        let scaled = ((base * pixels) / PIXELS_1080P)
             .clamp(u64::from(MIN_BITRATE_BPS), u64::from(MAX_BITRATE_BPS))
             as u32;
         let max_bps = if is_relay {
