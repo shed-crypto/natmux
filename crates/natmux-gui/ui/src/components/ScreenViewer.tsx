@@ -70,6 +70,8 @@ function rgbaBase64ToDataUrl(b64: string, width: number, height: number): string
   return c.toDataURL();
 }
 
+type CursorImg = { url: string; hx: number; hy: number; w: number; h: number };
+
 export function ScreenViewer({ targetHost }: Props) {
   const stageRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -88,9 +90,15 @@ export function ScreenViewer({ targetHost }: Props) {
   const [topBarVisible, setTopBarVisible] = useState(false);
   const [cursorVis, setCursorVis] = useState(true);
   const [cursorPos, setCursorPos] = useState({ x: 0, y: 0 });
-  const [cursorImg, setCursorImg] = useState<{ url: string; hx: number; hy: number } | null>(null);
+  const [cursorImg, setCursorImg] = useState<CursorImg | null>(null);
+  const [frameSize, setFrameSize] = useState({ w: 0, h: 0 });
+  const [stageSize, setStageSize] = useState({ w: 0, h: 0 });
+  const cursorElRef = useRef<HTMLImageElement>(null);
+  const cursorImgRef = useRef<CursorImg | null>(null);
+  cursorImgRef.current = cursorImg;
+  const cssScaleRef = useRef(1);
 
-  const cursorCacheRef = useRef<Map<number, { url: string; hx: number; hy: number }>>(new Map());
+  const cursorCacheRef = useRef<Map<number, CursorImg>>(new Map());
   const lastMouseSentAt = useRef(0);
   const lockSyncPendingRef = useRef(false);
   const hoverTimerRef = useRef<number | null>(null);
@@ -143,6 +151,17 @@ export function ScreenViewer({ targetHost }: Props) {
   }, [targetHost]);
 
   useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver((entries) => {
+      const r = entries[0]?.contentRect;
+      if (r) setStageSize({ w: r.width, h: r.height });
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  useEffect(() => {
     void api.setKeyboardCapture(!!session && !!session.allow_control && captureKeys, escapeMode);
   }, [session, captureKeys, escapeMode]);
 
@@ -157,12 +176,6 @@ export function ScreenViewer({ targetHost }: Props) {
 
   useEffect(() => {
     if (!session) return;
-    const gl = canvasRef.current?.getContext("webgl2");
-    if (gl) {
-      const filter = sharp1to1 ? gl.NEAREST : gl.LINEAR;
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
-    }
     if (sharp1to1) {
       void api.screenViewportUpdate(3840, 2160);
     } else if (stageRef.current) {
@@ -185,7 +198,7 @@ export function ScreenViewer({ targetHost }: Props) {
       setError("WebGL2 unavailable in WebView2");
       return;
     }
-    initWebGL2(gl, sharp1to1Ref.current);
+    initWebGL2(gl, false);
 
     let configuredW = session.width;
     let configuredH = session.height;
@@ -195,6 +208,7 @@ export function ScreenViewer({ targetHost }: Props) {
       gl.viewport(0, 0, w, h);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
       setResLabel(`${w}x${h}`);
+      setFrameSize({ w, h });
     };
     allocTex(configuredW, configuredH);
 
@@ -274,6 +288,8 @@ export function ScreenViewer({ targetHost }: Props) {
             url: rgbaBase64ToDataUrl(ev.rgba_base64, ev.width, ev.height),
             hx: ev.hotspot_x,
             hy: ev.hotspot_y,
+            w: ev.width,
+            h: ev.height,
           };
           cursorCacheRef.current.set(ev.cursor_id, cached);
         }
@@ -372,7 +388,20 @@ export function ScreenViewer({ targetHost }: Props) {
     for (const c of [...codes].reverse()) await api.sendInputKey(c, false);
   };
 
+  const updateLocalCursor = (clientX: number, clientY: number) => {
+    const el = cursorElRef.current;
+    const img = cursorImgRef.current;
+    const stage = stageRef.current;
+    if (!el || !img || !stage) return;
+    const sRect = stage.getBoundingClientRect();
+    const sc = cssScaleRef.current;
+    const x = clientX - sRect.left - img.hx * sc;
+    const y = clientY - sRect.top - img.hy * sc;
+    el.style.transform = `translate(${x}px, ${y}px)`;
+  };
+
   const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (session?.allow_control) updateLocalCursor(e.clientX, e.clientY);
     if (!session?.allow_control || !canvasRef.current) return;
     const now = performance.now();
     if (now - lastMouseSentAt.current < 8) return;
@@ -389,6 +418,21 @@ export function ScreenViewer({ targetHost }: Props) {
   const showOverlayTopBar =
     (isFullscreen || captureKeys) &&
     (topBarMode === "always" || (topBarMode === "hover_delay" && topBarVisible));
+
+  const dpr = window.devicePixelRatio || 1;
+  let canvasStyle: React.CSSProperties = {};
+  let cssScale = 1;
+  if (frameSize.w > 0 && stageSize.w > 0 && stageSize.h > 0) {
+    const s = Math.min(
+      (stageSize.w * dpr) / frameSize.w,
+      (stageSize.h * dpr) / frameSize.h,
+    );
+    const cssW = Math.max(1, Math.round(frameSize.w * s)) / dpr;
+    const cssH = Math.max(1, Math.round(frameSize.h * s)) / dpr;
+    canvasStyle = { width: `${cssW}px`, height: `${cssH}px` };
+    cssScale = cssW / frameSize.w;
+  }
+  cssScaleRef.current = cssScale;
 
   const escapeLabel = escapeMode === "right_ctrl" ? "Правий Ctrl" : "Ctrl+Alt+Shift+Z";
 
@@ -504,7 +548,7 @@ export function ScreenViewer({ targetHost }: Props) {
 
       <div
         ref={stageRef}
-        className={`screen-stage ${sharp1to1 ? "mode-1to1" : ""}`}
+        className="screen-stage"
         onMouseMove={handleStageMouseMove}
       >
         {showOverlayTopBar && (
@@ -543,9 +587,12 @@ export function ScreenViewer({ targetHost }: Props) {
         )}
         <canvas
           ref={canvasRef}
-          className={`screen-canvas ${sharp1to1 ? "mode-1to1" : ""}`}
+          className="screen-canvas"
           tabIndex={0}
-          style={{ cursor: session && cursorVis && cursorImg ? "none" : undefined }}
+          style={{
+            ...canvasStyle,
+            cursor: session && cursorVis && cursorImg ? "none" : undefined,
+          }}
           onMouseMove={handleMouseMove}
           onMouseDown={(e) => {
             canvasRef.current?.focus();
@@ -586,22 +633,37 @@ export function ScreenViewer({ targetHost }: Props) {
             }
           }}
         />
-        {session && cursorVis && cursorImg && canvasRef.current && stageRef.current && (() => {
-          const cRect = canvasRef.current.getBoundingClientRect();
-          const sRect = stageRef.current.getBoundingClientRect();
-          const scaleX = session.width > 0 ? cRect.width / session.width : 1;
-          const scaleY = session.height > 0 ? cRect.height / session.height : 1;
-          const left = cRect.left - sRect.left + cursorPos.x * scaleX - cursorImg.hx * scaleX;
-          const top = cRect.top - sRect.top + cursorPos.y * scaleY - cursorImg.hy * scaleY;
-          return (
-            <img
-              src={cursorImg.url}
-              alt=""
-              className="cursor-overlay"
-              style={{ left: `${left}px`, top: `${top}px` }}
-            />
-          );
-        })()}
+        {session && cursorVis && cursorImg && (
+          <img
+            ref={cursorElRef}
+            src={cursorImg.url}
+            alt=""
+            className="cursor-overlay"
+            style={{
+              width: `${cursorImg.w * cssScale}px`,
+              height: `${cursorImg.h * cssScale}px`,
+              left: 0,
+              top: 0,
+              ...(session.allow_control
+                ? {}
+                : {
+                    transform: `translate(${
+                      (canvasRef.current && stageRef.current
+                        ? canvasRef.current.getBoundingClientRect().left -
+                          stageRef.current.getBoundingClientRect().left
+                        : 0) +
+                      (cursorPos.x - cursorImg.hx) * cssScale
+                    }px, ${
+                      (canvasRef.current && stageRef.current
+                        ? canvasRef.current.getBoundingClientRect().top -
+                          stageRef.current.getBoundingClientRect().top
+                        : 0) +
+                      (cursorPos.y - cursorImg.hy) * cssScale
+                    }px)`,
+                  }),
+            }}
+          />
+        )}
       </div>
     </>
   );
