@@ -34,8 +34,8 @@ mod win {
     use windows::Win32::Graphics::Direct3D11::{
         D3D11_BIND_RENDER_TARGET, D3D11_BIND_VIDEO_ENCODER, D3D11_CPU_ACCESS_READ,
         D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ,
-        D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV,
-        D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+        D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_VPIV,
+        D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
         D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
         D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
         D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
@@ -64,7 +64,9 @@ mod win {
     use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
     use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
     use windows::core::Interface;
-    use windows_sys::Win32::Foundation::{CloseHandle, MAX_PATH};
+    use windows_sys::Win32::Foundation::{CloseHandle, HWND as SysHwnd, MAX_PATH, RECT};
+    use windows_sys::Win32::Graphics::Gdi as sys_gdi;
+    use windows_sys::Win32::Storage::Xps::PrintWindow;
     use windows_sys::Win32::System::Threading::{
         OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
@@ -569,7 +571,47 @@ mod win {
                     self.has_frame = true;
                     Ok(true)
                 }
-                Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => Ok(false),
+                Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                    if !self.has_frame {
+                        let (x, y, w, h) = self.monitor_rect;
+                        if let Ok(bgra) = capture_rect_gdi_bgra(x, y, w, h) {
+                            let tex_desc = D3D11_TEXTURE2D_DESC {
+                                Width: w,
+                                Height: h,
+                                MipLevels: 1,
+                                ArraySize: 1,
+                                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                                SampleDesc: DXGI_SAMPLE_DESC {
+                                    Count: 1,
+                                    Quality: 0,
+                                },
+                                Usage: D3D11_USAGE_DEFAULT,
+                                BindFlags: 0,
+                                CPUAccessFlags: 0,
+                                MiscFlags: 0,
+                            };
+                            let init = D3D11_SUBRESOURCE_DATA {
+                                pSysMem: bgra.as_ptr().cast(),
+                                SysMemPitch: w * 4,
+                                SysMemSlicePitch: 0,
+                            };
+                            let mut tex = None;
+                            unsafe {
+                                self.device.CreateTexture2D(
+                                    &tex_desc,
+                                    Some(&init),
+                                    Some(&mut tex),
+                                )?
+                            };
+                            if let Some(tex) = tex {
+                                self.converter.convert_bgra_to_nv12(&self.ctx, &tex)?;
+                                self.has_frame = true;
+                                return Ok(true);
+                            }
+                        }
+                    }
+                    Ok(false)
+                }
                 Err(err) if err.code() == DXGI_ERROR_ACCESS_LOST => Err(err),
                 Err(err) => Err(err),
             }
@@ -771,37 +813,262 @@ mod win {
 
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut res: Option<IDXGIResource> = None;
-        for _ in 0..5 {
-            match unsafe { dupl.AcquireNextFrame(250, &mut frame_info, &mut res) } {
+        for _ in 0..2 {
+            match unsafe { dupl.AcquireNextFrame(150, &mut frame_info, &mut res) } {
                 Ok(()) => break,
                 Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => continue,
                 Err(err) => return Err(err),
             }
         }
-        let res = res.ok_or_else(|| windows::core::Error::from(DXGI_ERROR_WAIT_TIMEOUT))?;
-        let tex: ID3D11Texture2D = res.cast()?;
-        let snap = encode_bgra_texture_to_png(&device, &ctx, &tex, w, h);
-        unsafe {
-            let _ = dupl.ReleaseFrame();
+        if let Some(res) = res {
+            let tex: ID3D11Texture2D = res.cast()?;
+            let snap = encode_bgra_texture_to_png(&device, &ctx, &tex, w, h);
+            unsafe {
+                let _ = dupl.ReleaseFrame();
+            }
+            return snap;
         }
-        snap
+        drop(dupl);
+        let bgra = capture_rect_gdi_bgra(
+            desc.DesktopCoordinates.left,
+            desc.DesktopCoordinates.top,
+            w,
+            h,
+        )?;
+        unsafe { encode_bgra_rows_to_png(bgra.as_ptr(), (w * 4) as usize, w, h) }
     }
 
     fn capture_window_png(hwnd: usize) -> windows::core::Result<ScreenSnapshot> {
-        let cap = WindowCapturer::new(hwnd, 0, 0)?;
-        for _ in 0..40 {
-            if let Some((tex, w, h)) = {
-                let mut guard = cap
-                    .latest_tex
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.take()
-            } {
-                return encode_bgra_texture_to_png(&cap.device, &cap.ctx, &tex, w, h);
+        if let Ok(cap) = WindowCapturer::new(hwnd, 0, 0) {
+            for _ in 0..25 {
+                if let Some((tex, w, h)) = {
+                    let mut guard = cap
+                        .latest_tex
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.take()
+                } {
+                    return encode_bgra_texture_to_png(&cap.device, &cap.ctx, &tex, w, h);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
             }
-            std::thread::sleep(std::time::Duration::from_millis(15));
         }
-        Err(windows::core::Error::from(DXGI_ERROR_WAIT_TIMEOUT))
+        let (bgra, w, h) = capture_window_gdi_bgra(hwnd)?;
+        unsafe { encode_bgra_rows_to_png(bgra.as_ptr(), (w * 4) as usize, w, h) }
+    }
+
+    struct GdiDcGuard(sys_gdi::HDC, bool);
+    impl Drop for GdiDcGuard {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.0.is_null() {
+                    if self.1 {
+                        sys_gdi::DeleteDC(self.0);
+                    } else {
+                        sys_gdi::ReleaseDC(ptr::null_mut(), self.0);
+                    }
+                }
+            }
+        }
+    }
+
+    struct GdiObjGuard(sys_gdi::HGDIOBJ);
+    impl Drop for GdiObjGuard {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.0.is_null() {
+                    sys_gdi::DeleteObject(self.0);
+                }
+            }
+        }
+    }
+
+    struct GdiSelectGuard(sys_gdi::HDC, sys_gdi::HGDIOBJ);
+    impl Drop for GdiSelectGuard {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.0.is_null() && !self.1.is_null() {
+                    sys_gdi::SelectObject(self.0, self.1);
+                }
+            }
+        }
+    }
+
+    fn create_top_down_dib(
+        mem_dc: sys_gdi::HDC,
+        width: u32,
+        height: u32,
+    ) -> windows::core::Result<(sys_gdi::HBITMAP, *mut u8)> {
+        let bmi = sys_gdi::BITMAPINFO {
+            bmiHeader: sys_gdi::BITMAPINFOHEADER {
+                biSize: size_of::<sys_gdi::BITMAPINFOHEADER>() as u32,
+                biWidth: width as i32,
+                biHeight: -(height as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: sys_gdi::BI_RGB,
+                biSizeImage: 0,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            },
+            bmiColors: [sys_gdi::RGBQUAD {
+                rgbBlue: 0,
+                rgbGreen: 0,
+                rgbRed: 0,
+                rgbReserved: 0,
+            }],
+        };
+        let mut bits: *mut c_void = ptr::null_mut();
+        let hbm = unsafe {
+            sys_gdi::CreateDIBSection(
+                mem_dc,
+                &bmi,
+                sys_gdi::DIB_RGB_COLORS,
+                &mut bits,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        if hbm.is_null() || bits.is_null() {
+            return Err(windows::core::Error::from_thread());
+        }
+        Ok((hbm, bits.cast::<u8>()))
+    }
+
+    fn capture_rect_gdi_bgra(
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+    ) -> windows::core::Result<Vec<u8>> {
+        if width == 0 || height == 0 {
+            return Err(windows::core::Error::from_thread());
+        }
+        let screen_dc = unsafe { sys_gdi::GetDC(ptr::null_mut()) };
+        if screen_dc.is_null() {
+            return Err(windows::core::Error::from_thread());
+        }
+        let _screen_guard = GdiDcGuard(screen_dc, false);
+
+        let mem_dc = unsafe { sys_gdi::CreateCompatibleDC(screen_dc) };
+        if mem_dc.is_null() {
+            return Err(windows::core::Error::from_thread());
+        }
+        let _mem_guard = GdiDcGuard(mem_dc, true);
+
+        let (hbm, bits) = create_top_down_dib(mem_dc, width, height)?;
+        let _hbm_guard = GdiObjGuard(hbm);
+
+        let prev = unsafe { sys_gdi::SelectObject(mem_dc, hbm) };
+        let _sel_guard = GdiSelectGuard(mem_dc, prev);
+
+        let ok = unsafe {
+            sys_gdi::BitBlt(
+                mem_dc,
+                0,
+                0,
+                width as i32,
+                height as i32,
+                screen_dc,
+                x,
+                y,
+                sys_gdi::SRCCOPY,
+            )
+        };
+        if ok == 0 {
+            return Err(windows::core::Error::from_thread());
+        }
+        let len = (width as usize) * (height as usize) * 4;
+        let slice = unsafe { std::slice::from_raw_parts(bits, len) };
+        Ok(slice.to_vec())
+    }
+
+    fn capture_window_gdi_bgra(hwnd: usize) -> windows::core::Result<(Vec<u8>, u32, u32)> {
+        let sys_hwnd = hwnd as SysHwnd;
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(sys_hwnd, &mut rect) } == 0 {
+            return Err(windows::core::Error::from_thread());
+        }
+        let width = (rect.right - rect.left).max(0) as u32;
+        let height = (rect.bottom - rect.top).max(0) as u32;
+        if width == 0 || height == 0 {
+            return Err(windows::core::Error::from_thread());
+        }
+
+        let screen_dc = unsafe { sys_gdi::GetDC(ptr::null_mut()) };
+        if screen_dc.is_null() {
+            return Err(windows::core::Error::from_thread());
+        }
+        let _screen_guard = GdiDcGuard(screen_dc, false);
+
+        let mem_dc = unsafe { sys_gdi::CreateCompatibleDC(screen_dc) };
+        if mem_dc.is_null() {
+            return Err(windows::core::Error::from_thread());
+        }
+        let _mem_guard = GdiDcGuard(mem_dc, true);
+
+        let (hbm, bits) = create_top_down_dib(mem_dc, width, height)?;
+        let _hbm_guard = GdiObjGuard(hbm);
+
+        let prev = unsafe { sys_gdi::SelectObject(mem_dc, hbm) };
+        let _sel_guard = GdiSelectGuard(mem_dc, prev);
+
+        let mut ok = unsafe { PrintWindow(sys_hwnd, mem_dc, 2) };
+        if ok == 0 {
+            ok = unsafe { PrintWindow(sys_hwnd, mem_dc, 0) };
+        }
+        if ok == 0 {
+            return Err(windows::core::Error::from_thread());
+        }
+        let len = (width as usize) * (height as usize) * 4;
+        let slice = unsafe { std::slice::from_raw_parts(bits, len) };
+        Ok((slice.to_vec(), width, height))
+    }
+
+    unsafe fn encode_bgra_rows_to_png(
+        src: *const u8,
+        pitch: usize,
+        width: u32,
+        height: u32,
+    ) -> windows::core::Result<ScreenSnapshot> {
+        let mut rgba = vec![0u8; (width * height * 4) as usize];
+        for y in 0..height as usize {
+            let row_src =
+                unsafe { std::slice::from_raw_parts(src.add(y * pitch), width as usize * 4) };
+            let row_dst = &mut rgba[y * width as usize * 4..(y + 1) * width as usize * 4];
+            for (d, s) in row_dst
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(row_src.as_chunks::<4>().0.iter())
+            {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = 255;
+            }
+        }
+
+        let mut png_bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png_bytes, width, height);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder
+                .write_header()
+                .map_err(|_| windows::core::Error::from_thread())?;
+            writer
+                .write_image_data(&rgba)
+                .map_err(|_| windows::core::Error::from_thread())?;
+        }
+
+        Ok(ScreenSnapshot {
+            width,
+            height,
+            png_bytes,
+        })
     }
 
     fn encode_bgra_texture_to_png(
@@ -833,45 +1100,16 @@ mod win {
 
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         unsafe { ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))? };
-        let pitch = mapped.RowPitch as usize;
-        let src = mapped.pData as *const u8;
-        let mut rgba = vec![0u8; (width * height * 4) as usize];
-        for y in 0..height as usize {
-            let row_src =
-                unsafe { std::slice::from_raw_parts(src.add(y * pitch), width as usize * 4) };
-            let row_dst = &mut rgba[y * width as usize * 4..(y + 1) * width as usize * 4];
-            for (d, s) in row_dst
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(row_src.as_chunks::<4>().0.iter())
-            {
-                d[0] = s[2];
-                d[1] = s[1];
-                d[2] = s[0];
-                d[3] = 255;
-            }
-        }
+        let snap = unsafe {
+            encode_bgra_rows_to_png(
+                mapped.pData as *const u8,
+                mapped.RowPitch as usize,
+                width,
+                height,
+            )
+        };
         unsafe { ctx.Unmap(&staging, 0) };
-
-        let mut png_bytes = Vec::new();
-        {
-            let mut encoder = png::Encoder::new(&mut png_bytes, width, height);
-            encoder.set_color(png::ColorType::Rgba);
-            encoder.set_depth(png::BitDepth::Eight);
-            let mut writer = encoder
-                .write_header()
-                .map_err(|_| windows::core::Error::from_thread())?;
-            writer
-                .write_image_data(&rgba)
-                .map_err(|_| windows::core::Error::from_thread())?;
-        }
-
-        Ok(ScreenSnapshot {
-            width,
-            height,
-            png_bytes,
-        })
+        snap
     }
 
     /// Samples current cursor visibility, position, and RGBA8 shape (caching seen `HCURSOR` IDs).
