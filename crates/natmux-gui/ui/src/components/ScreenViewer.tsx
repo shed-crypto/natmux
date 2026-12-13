@@ -447,6 +447,7 @@ export function ScreenViewer({ targetHost }: Props) {
             <button
               key={m.id}
               className={`btn ${active ? "primary" : ""}`}
+              onMouseDown={(e) => e.preventDefault()}
               onClick={() => startSessionFor(val)}
               title={`${m.name} (${m.width}x${m.height})`}
             >
@@ -532,14 +533,25 @@ export function ScreenViewer({ targetHost }: Props) {
           <option value="always">Панель: постійна</option>
           <option value="hidden">Панель: прихована</option>
         </select>
-        <button className="btn" disabled={!session?.allow_control} onClick={() => sendCombo([0xe3])}>
+        <button
+          className="btn"
+          disabled={!session?.allow_control}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => sendCombo([0xe3])}
+        >
           Win
         </button>
-        <button className="btn" disabled={!session?.allow_control} onClick={() => sendCombo([0xe2, 0x2b])}>
+        <button
+          className="btn"
+          disabled={!session?.allow_control}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => sendCombo([0xe2, 0x2b])}
+        >
           Alt+Tab
         </button>
         <button
           className="btn"
+          onMouseDown={(e) => e.preventDefault()}
           onClick={() => {
             void stageRef.current?.requestFullscreen?.()?.then(() => {
               const kb = (navigator as { keyboard?: { lock?: (keys?: string[]) => Promise<void> } })

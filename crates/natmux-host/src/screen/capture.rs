@@ -1208,8 +1208,17 @@ mod win {
         if rows == 0 {
             return None;
         }
+        let mono = ii.hbmColor.is_null();
         for px in buf.as_chunks_mut::<4>().0 {
             px.swap(0, 2);
+            if mono {
+                // Monochrome cursor AND-mask: 0 = opaque black pixel, 255 = transparent background.
+                px[3] = if px[0] == 0 && px[1] == 0 && px[2] == 0 {
+                    255
+                } else {
+                    0
+                };
+            }
         }
         let _ = DestroyIcon;
         Some((w, h, ii.xHotspot, ii.yHotspot, buf))
