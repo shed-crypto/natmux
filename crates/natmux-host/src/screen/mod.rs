@@ -38,6 +38,7 @@ pub fn enable_per_monitor_dpi_aware_v2() {
 #[derive(Debug, Clone)]
 struct ActiveScreenSession {
     session_id: String,
+    peer_id: String,
     allow_control: bool,
     monitor_rect: (i32, i32, u32, u32),
     stop_tx: watch::Sender<bool>,
@@ -219,24 +220,45 @@ impl ScreenSubsystem {
             .unwrap_or(natmux_proto::wire::screen::ScreenSourceKind::Monitor);
         let allow_control = source_kind != natmux_proto::wire::screen::ScreenSourceKind::Window;
 
-        // Enforce single active screen session per host.
-        let already_active = {
-            let mut guard = self
-                .active
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.is_some() {
-                true
-            } else {
-                *guard = Some(ActiveScreenSession {
-                    session_id: session_id.clone(),
-                    allow_control,
-                    monitor_rect: (0, 0, 1920, 1080),
-                    stop_tx: stop_tx.clone(),
-                });
-                false
+        // Enforce single active screen session per host. If the same peer is rapidly
+        // switching monitors/reconnecting while its previous session is still unwinding,
+        // signal it to stop and wait briefly before rejecting with Busy.
+        let mut already_active = true;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(600);
+        loop {
+            let same_peer_stop = {
+                let mut guard = self
+                    .active
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match guard.as_ref() {
+                    None => {
+                        *guard = Some(ActiveScreenSession {
+                            session_id: session_id.clone(),
+                            peer_id: peer_id.to_owned(),
+                            allow_control,
+                            monitor_rect: (0, 0, 1920, 1080),
+                            stop_tx: stop_tx.clone(),
+                        });
+                        already_active = false;
+                        None
+                    }
+                    Some(existing) if existing.peer_id == peer_id => Some(existing.stop_tx.clone()),
+                    Some(_) => None,
+                }
+            };
+            if !already_active {
+                break;
             }
-        };
+            let Some(prev_stop) = same_peer_stop else {
+                break;
+            };
+            let _ = prev_stop.send(true);
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
         if already_active {
             send_screen_rejected(
                 send,
@@ -510,7 +532,7 @@ mod win_session {
         let (viewport_tx, viewport_rx) =
             watch::channel((start_req.viewport_width, start_req.viewport_height));
         let (screen_ev_tx, mut screen_ev_rx) = mpsc::channel::<ScreenFrame>(32);
-        let (video_tx, mut video_rx) = mpsc::channel::<VideoFrameChunk>(2);
+        let (video_tx, mut video_rx) = mpsc::channel::<VideoFrameChunk>(6);
         let (init_tx, init_rx) = tokio::sync::oneshot::channel::<CaptureInitResult>();
 
         let source_ref = start_req.source.clone();
@@ -682,6 +704,15 @@ mod win_session {
         screen_ev_tx: mpsc::Sender<ScreenFrame>,
         video_tx: mpsc::Sender<VideoFrameChunk>,
     ) {
+        unsafe {
+            use windows_sys::Win32::System::Threading::{
+                ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetCurrentThread, SetPriorityClass,
+                SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+            };
+            let _ = SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        }
+
         let _mf = match MfGuard::init() {
             Ok(g) => g,
             Err(err) => {
@@ -772,6 +803,7 @@ mod win_session {
         let frame_interval = Duration::from_nanos(1_000_000_000 / u64::from(max_fps.max(1)));
         let start = Instant::now();
         let mut seq: u64 = 0;
+        let mut emitted_first_frame = false;
         let mut cur_out_w = src_w;
         let mut cur_out_h = src_h;
         let mut last_vp = (vp_w, vp_h);
@@ -780,6 +812,7 @@ mod win_session {
         let mut cached_cursor_ids = HashSet::new();
         let mut last_cursor_pos = (i32::MIN, i32::MIN);
         let mut last_cursor_vis = true;
+        let mut last_cursor_id: u64 = 0;
 
         while !*stop_rx.borrow() {
             let loop_t0 = Instant::now();
@@ -840,7 +873,7 @@ mod win_session {
                     ));
                 }
                 if let Some((cw, ch, hx, hy, rgba)) = cur.shape {
-                    let _ = screen_ev_tx.try_send(ScreenFrame::CursorShape(
+                    let sent = screen_ev_tx.try_send(ScreenFrame::CursorShape(
                         natmux_proto::wire::screen::CursorShape {
                             cursor_id: cur.cursor_id,
                             width: cw,
@@ -850,6 +883,28 @@ mod win_session {
                             rgba_bytes: rgba,
                         },
                     ));
+                    if sent.is_ok() {
+                        last_cursor_id = cur.cursor_id;
+                    } else {
+                        // Event queue was full: forget the id so the full shape is resent next tick.
+                        cached_cursor_ids.remove(&cur.cursor_id);
+                    }
+                } else if cur.visible && cur.cursor_id != 0 && cur.cursor_id != last_cursor_id {
+                    // Switched back to an already-sent cursor: announce the id with an empty body so
+                    // the client selects its cached image instead of keeping the previous shape.
+                    let sent = screen_ev_tx.try_send(ScreenFrame::CursorShape(
+                        natmux_proto::wire::screen::CursorShape {
+                            cursor_id: cur.cursor_id,
+                            width: 0,
+                            height: 0,
+                            hotspot_x: 0,
+                            hotspot_y: 0,
+                            rgba_bytes: Vec::new(),
+                        },
+                    ));
+                    if sent.is_ok() {
+                        last_cursor_id = cur.cursor_id;
+                    }
                 }
                 if (cur.x, cur.y) != last_cursor_pos {
                     last_cursor_pos = (cur.x, cur.y);
@@ -930,8 +985,24 @@ mod win_session {
                     CaptureSource::Desktop(c) => c.encoder_target(),
                     CaptureSource::Window(c) => c.encoder_target(),
                 };
-                if let Ok(packets) = encoder.encode_nv12(ctx, nv12_tex, seq, max_fps) {
+                if let Ok(mut packets) = encoder.encode_nv12(ctx, nv12_tex, seq, max_fps) {
+                    if !emitted_first_frame && packets.is_empty() {
+                        // Async/pipelined H.264 MFTs (e.g. NVIDIA) buffer frame 0 until another
+                        // input arrives; prime with duplicates so a static monitor emits IDR at once.
+                        for _ in 0..4 {
+                            seq += 1;
+                            match encoder.encode_nv12(ctx, nv12_tex, seq, max_fps) {
+                                Ok(more) if !more.is_empty() => {
+                                    packets = more;
+                                    break;
+                                }
+                                Ok(_) => std::thread::sleep(Duration::from_millis(5)),
+                                Err(_) => break,
+                            }
+                        }
+                    }
                     for pkt in packets {
+                        emitted_first_frame = true;
                         let pts_us = start.elapsed().as_micros() as u64;
                         let chunk = VideoFrameChunk {
                             pts_us,
@@ -940,10 +1011,11 @@ mod win_session {
                             is_keyframe: pkt.is_keyframe,
                             annex_b: pkt.annex_b,
                         };
-                        if video_tx.try_send(chunk).is_err()
-                            && let Some(next_bps) = bitrate_ctrl.on_frame_dropped()
-                        {
-                            encoder.set_bitrate(next_bps);
+                        if video_tx.try_send(chunk).is_err() {
+                            encoder.force_idr();
+                            if let Some(next_bps) = bitrate_ctrl.on_frame_dropped() {
+                                encoder.set_bitrate(next_bps);
+                            }
                         }
                     }
                 }

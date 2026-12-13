@@ -105,6 +105,13 @@ export function ScreenViewer({ targetHost }: Props) {
   const hideTimerRef = useRef<number | null>(null);
   const sharp1to1Ref = useRef(sharp1to1);
   sharp1to1Ref.current = sharp1to1;
+  const keyChainRef = useRef<Promise<void>>(Promise.resolve());
+
+  const enqueueKey = (hid: number, pressed: boolean) => {
+    keyChainRef.current = keyChainRef.current
+      .then(() => api.sendInputKey(hid, pressed))
+      .catch(() => {});
+  };
 
   const syncLockStateIfPending = (e: {
     getModifierState: (key: "CapsLock" | "NumLock" | "ScrollLock") => boolean;
@@ -134,16 +141,44 @@ export function ScreenViewer({ targetHost }: Props) {
   useEffect(() => {
     refreshSources();
     const onFs = () => setIsFullscreen(document.fullscreenElement === stageRef.current);
+    const onWinBlur = () => {
+      setCaptureKeys(false);
+      void api.sendInputReleaseAll();
+    };
     document.addEventListener("fullscreenchange", onFs);
+    window.addEventListener("blur", onWinBlur);
     const unlistenEsc = api.onKeyboardCaptureReleased(() => {
       setCaptureKeys(false);
       if (document.fullscreenElement) {
         void document.exitFullscreen().catch(() => {});
       }
     });
+    const unlistenScreen = api.onScreenEvent((ev: ScreenEvent) => {
+      if (ev.kind === "cursor_visibility") setCursorVis(ev.visible);
+      else if (ev.kind === "cursor_pos") setCursorPos({ x: ev.x, y: ev.y });
+      else if (ev.kind === "cursor_shape") {
+        let cached = cursorCacheRef.current.get(ev.cursor_id);
+        if (!cached && ev.rgba_base64) {
+          cached = {
+            url: rgbaBase64ToDataUrl(ev.rgba_base64, ev.width, ev.height),
+            hx: ev.hotspot_x,
+            hy: ev.hotspot_y,
+            w: ev.width,
+            h: ev.height,
+          };
+          cursorCacheRef.current.set(ev.cursor_id, cached);
+        }
+        if (cached) setCursorImg(cached);
+      } else if (ev.kind === "stopped") {
+        setSession(null);
+        setError(`Screen session stopped: ${ev.reason}`);
+      }
+    });
     return () => {
       document.removeEventListener("fullscreenchange", onFs);
+      window.removeEventListener("blur", onWinBlur);
       void unlistenEsc.then((u) => u());
+      void unlistenScreen.then((u) => u());
       void api.setKeyboardCapture(false, "right_ctrl");
       void api.stopClipboardSync();
       void api.stopScreenSession();
@@ -162,7 +197,9 @@ export function ScreenViewer({ targetHost }: Props) {
   }, []);
 
   useEffect(() => {
-    void api.setKeyboardCapture(!!session && !!session.allow_control && captureKeys, escapeMode);
+    void api
+      .setKeyboardCapture(!!session && !!session.allow_control && captureKeys, escapeMode)
+      .catch((e) => setError(String(e)));
   }, [session, captureKeys, escapeMode]);
 
   useEffect(() => {
@@ -278,28 +315,6 @@ export function ScreenViewer({ targetHost }: Props) {
       );
     };
 
-    const unlistenProm = api.onScreenEvent((ev: ScreenEvent) => {
-      if (ev.kind === "cursor_visibility") setCursorVis(ev.visible);
-      else if (ev.kind === "cursor_pos") setCursorPos({ x: ev.x, y: ev.y });
-      else if (ev.kind === "cursor_shape") {
-        let cached = cursorCacheRef.current.get(ev.cursor_id);
-        if (!cached && ev.rgba_base64) {
-          cached = {
-            url: rgbaBase64ToDataUrl(ev.rgba_base64, ev.width, ev.height),
-            hx: ev.hotspot_x,
-            hy: ev.hotspot_y,
-            w: ev.width,
-            h: ev.height,
-          };
-          cursorCacheRef.current.set(ev.cursor_id, cached);
-        }
-        if (cached) setCursorImg(cached);
-      } else if (ev.kind === "stopped") {
-        setSession(null);
-        setError(`Screen session stopped: ${ev.reason}`);
-      }
-    });
-
     const ro = new ResizeObserver((entries) => {
       if (sharp1to1Ref.current) return;
       const rect = entries[0]?.contentRect;
@@ -317,7 +332,6 @@ export function ScreenViewer({ targetHost }: Props) {
       active = false;
       window.clearInterval(fpsTimer);
       ro.disconnect();
-      void unlistenProm.then((u) => u());
       ws.close();
       try {
         decoder.close();
@@ -446,6 +460,7 @@ export function ScreenViewer({ targetHost }: Props) {
             <button
               key={m.id}
               className={`btn ${active ? "primary" : ""}`}
+              onMouseDown={(e) => e.preventDefault()}
               onClick={() => startSessionFor(val)}
               title={`${m.name} (${m.width}x${m.height})`}
             >
@@ -499,18 +514,19 @@ export function ScreenViewer({ targetHost }: Props) {
           />
           Буфер
         </label>
-        <label className="check" title={`Повне перехоплення Win / Alt+Tab. Вихід: ${escapeLabel}`}>
-          <input
-            type="checkbox"
-            checked={captureKeys}
-            disabled={!session?.allow_control}
-            onChange={(e) => {
-              setCaptureKeys(e.target.checked);
-              if (e.target.checked) canvasRef.current?.focus();
-            }}
-          />
-          Захопити клавіші
-        </label>
+        <button
+          className={`btn ${captureKeys ? "primary" : ""}`}
+          disabled={!session?.allow_control}
+          title={`Повне перехоплення Win / Alt+Tab. Вихід: ${escapeLabel}`}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => {
+            const next = !captureKeys;
+            setCaptureKeys(next);
+            if (next) canvasRef.current?.focus();
+          }}
+        >
+          {captureKeys ? "Клавіші захоплено" : "Захопити клавіші"}
+        </button>
         <select
           className="select"
           value={escapeMode}
@@ -530,13 +546,34 @@ export function ScreenViewer({ targetHost }: Props) {
           <option value="always">Панель: постійна</option>
           <option value="hidden">Панель: прихована</option>
         </select>
-        <button className="btn" disabled={!session?.allow_control} onClick={() => sendCombo([0xe3])}>
+        <button
+          className="btn"
+          disabled={!session?.allow_control}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => sendCombo([0xe3])}
+        >
           Win
         </button>
-        <button className="btn" disabled={!session?.allow_control} onClick={() => sendCombo([0xe2, 0x2b])}>
+        <button
+          className="btn"
+          disabled={!session?.allow_control}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => sendCombo([0xe2, 0x2b])}
+        >
           Alt+Tab
         </button>
-        <button className="btn" onClick={() => stageRef.current?.requestFullscreen?.()}>
+        <button
+          className="btn"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => {
+            void stageRef.current?.requestFullscreen?.()?.then(() => {
+              const kb = (navigator as { keyboard?: { lock?: (keys?: string[]) => Promise<void> } })
+                .keyboard;
+              void kb?.lock?.(["Escape"]).catch(() => {});
+              canvasRef.current?.focus();
+            });
+          }}
+        >
           На весь екран
         </button>
         <span className="status-text">
@@ -614,17 +651,16 @@ export function ScreenViewer({ targetHost }: Props) {
             if (!session?.allow_control || captureKeys) return;
             syncLockStateIfPending(e);
             const hid = CODE_TO_HID[e.code];
-            if (hid !== undefined) void api.sendInputKey(hid, true);
+            if (hid !== undefined) enqueueKey(hid, true);
           }}
           onKeyUp={(e) => {
             e.preventDefault();
             e.stopPropagation();
             if (!session?.allow_control || captureKeys) return;
             const hid = CODE_TO_HID[e.code];
-            if (hid !== undefined) void api.sendInputKey(hid, false);
+            if (hid !== undefined) enqueueKey(hid, false);
           }}
           onBlur={() => {
-            setCaptureKeys(false);
             if (session?.allow_control) void api.sendInputReleaseAll();
           }}
           onFocus={() => {

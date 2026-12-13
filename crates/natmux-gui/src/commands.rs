@@ -1,6 +1,7 @@
 //! Tauri 2 command handlers bridging the React UI to `natmux-client` and `natmux-host`.
 
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use base64::Engine as _;
@@ -433,6 +434,10 @@ pub async fn start_screen_session(
         .open_screen_stream(&target_host, open)
         .await
         .map_err(err_str)?;
+    let gen_id = state
+        .screen_gen
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        + 1;
 
     // detail format: `<session_id>:<w>x<h>:control=<bool>`
     let mut parts = opened.detail.split(':');
@@ -478,19 +483,47 @@ pub async fn start_screen_session(
 
     let app_events = app.clone();
     tokio::spawn(async move {
+        let mut cursor_shapes: HashMap<u64, (u32, u32, u32, u32, String)> = HashMap::new();
         while let Ok(Some(raw)) = screen_recv.recv_raw().await {
             let Ok(frame) = ScreenFrame::from_raw(raw) else {
                 break;
             };
             let payload = match frame {
-                ScreenFrame::CursorShape(cs) => Some(ScreenEventPayload::CursorShape {
-                    cursor_id: cs.cursor_id,
-                    width: cs.width,
-                    height: cs.height,
-                    hotspot_x: cs.hotspot_x,
-                    hotspot_y: cs.hotspot_y,
-                    rgba_base64: STANDARD.encode(&cs.rgba_bytes),
-                }),
+                ScreenFrame::CursorShape(cs) => {
+                    if !cs.rgba_bytes.is_empty() {
+                        let b64 = STANDARD.encode(&cs.rgba_bytes);
+                        cursor_shapes.insert(
+                            cs.cursor_id,
+                            (cs.width, cs.height, cs.hotspot_x, cs.hotspot_y, b64.clone()),
+                        );
+                        Some(ScreenEventPayload::CursorShape {
+                            cursor_id: cs.cursor_id,
+                            width: cs.width,
+                            height: cs.height,
+                            hotspot_x: cs.hotspot_x,
+                            hotspot_y: cs.hotspot_y,
+                            rgba_base64: b64,
+                        })
+                    } else if let Some((w, h, hx, hy, b64)) = cursor_shapes.get(&cs.cursor_id) {
+                        Some(ScreenEventPayload::CursorShape {
+                            cursor_id: cs.cursor_id,
+                            width: *w,
+                            height: *h,
+                            hotspot_x: *hx,
+                            hotspot_y: *hy,
+                            rgba_base64: b64.clone(),
+                        })
+                    } else {
+                        Some(ScreenEventPayload::CursorShape {
+                            cursor_id: cs.cursor_id,
+                            width: cs.width,
+                            height: cs.height,
+                            hotspot_x: cs.hotspot_x,
+                            hotspot_y: cs.hotspot_y,
+                            rgba_base64: String::new(),
+                        })
+                    }
+                }
                 ScreenFrame::CursorPos(cp) => {
                     Some(ScreenEventPayload::CursorPos { x: cp.x, y: cp.y })
                 }
@@ -505,6 +538,15 @@ pub async fn start_screen_session(
             };
             if let Some(p) = payload {
                 let stop = matches!(p, ScreenEventPayload::Stopped { .. });
+                if stop
+                    && app_events
+                        .state::<GuiState>()
+                        .screen_gen
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        != gen_id
+                {
+                    break;
+                }
                 let _ = app_events.emit("screen-event", p);
                 if stop {
                     break;
@@ -530,6 +572,9 @@ pub async fn stop_screen_session(state: State<'_, GuiState>) -> Result<(), Strin
 }
 
 async fn stop_screen_session_inner(state: &GuiState) {
+    state
+        .screen_gen
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     crate::win32::set_keyboard_capture(false, "right_ctrl");
     let prev = state.active_screen.lock().await.take();
     if let Some(mut active) = prev {
@@ -680,6 +725,8 @@ pub async fn set_keyboard_capture(
     crate::win32::set_keyboard_capture(enabled, &escape_mode);
     if !enabled {
         let _ = send_input_frame(&state, InputFrame::ReleaseAll).await;
+    } else {
+        crate::win32::keyboard_hook_status()?;
     }
     Ok(())
 }
@@ -799,7 +846,8 @@ pub async fn start_clipboard_sync(
 
     let app_poll = app.clone();
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_millis(400));
+        let mut interval = tokio::time::interval(std::time::Duration::from_millis(250));
+        let mut last_seq = crate::win32::clipboard_sequence_number();
         loop {
             interval.tick().await;
             let gui_state = app_poll.state::<GuiState>();
@@ -810,6 +858,11 @@ pub async fn start_clipboard_sync(
             {
                 break;
             }
+            let cur_seq = crate::win32::clipboard_sequence_number();
+            if cur_seq == last_seq {
+                continue;
+            }
+            last_seq = cur_seq;
             if let Some(text) = crate::win32::read_clipboard_text() {
                 let _ = send_clipboard_text_inner(&gui_state, text).await;
             }

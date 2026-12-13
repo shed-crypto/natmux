@@ -21,15 +21,19 @@ fn main() {
                         use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3;
                         use windows_core::Interface;
 
-                        if let Ok(core) = webview.controller().CoreWebView2()
-                            && let Ok(settings) = core.Settings()
-                        {
-                            if let Ok(s3) = settings.cast::<ICoreWebView2Settings3>() {
-                                let _ = s3.SetAreBrowserAcceleratorKeysEnabled(false);
+                        if let Ok(core) = webview.controller().CoreWebView2() {
+                            let mut wv_pid = 0u32;
+                            if core.BrowserProcessId(&mut wv_pid).is_ok() {
+                                win32::set_webview_pid(wv_pid);
                             }
-                            let _ = settings.SetAreDefaultContextMenusEnabled(false);
-                            #[cfg(not(debug_assertions))]
-                            let _ = settings.SetAreDevToolsEnabled(false);
+                            if let Ok(settings) = core.Settings() {
+                                if let Ok(s3) = settings.cast::<ICoreWebView2Settings3>() {
+                                    let _ = s3.SetAreBrowserAcceleratorKeysEnabled(false);
+                                }
+                                let _ = settings.SetAreDefaultContextMenusEnabled(false);
+                                #[cfg(not(debug_assertions))]
+                                let _ = settings.SetAreDevToolsEnabled(false);
+                            }
                         }
                     });
                 }

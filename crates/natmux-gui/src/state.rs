@@ -46,6 +46,8 @@ pub struct GuiState {
     pub last_remote_clip_hash: StdMutex<Option<[u8; 32]>>,
     /// Generation counter to cancel stale clipboard polling tasks.
     pub clipboard_gen: AtomicU64,
+    /// Generation counter to ignore `stopped` events from replaced screen sessions.
+    pub screen_gen: AtomicU64,
     next_tab_seq: AtomicU64,
 }
 
@@ -89,6 +91,7 @@ impl GuiState {
             active_clipboard: Mutex::new(None),
             last_remote_clip_hash: StdMutex::new(None),
             clipboard_gen: AtomicU64::new(0),
+            screen_gen: AtomicU64::new(0),
             next_tab_seq: AtomicU64::new(1),
         })
     }

@@ -7,10 +7,12 @@ mod imp {
     use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
     use tokio::sync::mpsc;
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+        CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+        OpenClipboard, SetClipboardData,
     };
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Memory::{
         GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
     };
@@ -35,8 +37,11 @@ mod imp {
     const ESCAPE_CTRL_ALT_SHIFT_Z: u8 = 1;
 
     static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
+    static HOOK_ERROR: AtomicU32 = AtomicU32::new(0);
     static ESCAPE_MODE: AtomicU8 = AtomicU8::new(ESCAPE_RIGHT_CTRL);
     static OUR_PID: AtomicU32 = AtomicU32::new(0);
+    static WEBVIEW_PID: AtomicU32 = AtomicU32::new(0);
     static EVENT_TX: OnceLock<mpsc::UnboundedSender<HookEvent>> = OnceLock::new();
 
     struct ClipboardGuard;
@@ -46,6 +51,11 @@ mod imp {
                 let _ = CloseClipboard();
             }
         }
+    }
+
+    /// Returns the Windows clipboard sequence number without opening the clipboard.
+    pub fn clipboard_sequence_number() -> u32 {
+        unsafe { GetClipboardSequenceNumber() }
     }
 
     /// Reads current UTF-8 text from the Windows system clipboard, if available.
@@ -112,8 +122,14 @@ mod imp {
         std::thread::Builder::new()
             .name("natmux-gui-kbd-hook".to_owned())
             .spawn(|| unsafe {
+                let hmod = GetModuleHandleW(ptr::null());
                 let hook: HHOOK =
-                    SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), ptr::null_mut(), 0);
+                    SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), hmod, 0);
+                if hook.is_null() {
+                    HOOK_ERROR.store(GetLastError(), Ordering::Release);
+                    return;
+                }
+                HOOK_INSTALLED.store(true, Ordering::Release);
                 let mut msg = MSG::default();
                 while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
                     let _ = TranslateMessage(&msg);
@@ -125,6 +141,24 @@ mod imp {
             })
             .expect("spawn keyboard hook thread");
         rx
+    }
+
+    /// Records the WebView2 browser process ID so fullscreen/widget windows are recognized.
+    pub fn set_webview_pid(pid: u32) {
+        WEBVIEW_PID.store(pid, Ordering::Release);
+    }
+
+    /// Returns an error when the low-level keyboard hook could not be installed.
+    pub fn keyboard_hook_status() -> Result<(), String> {
+        if HOOK_INSTALLED.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let code = HOOK_ERROR.load(Ordering::Acquire);
+        if code != 0 {
+            Err(format!("keyboard hook install failed (Win32 error {code})"))
+        } else {
+            Err("keyboard hook is still starting".to_owned())
+        }
     }
 
     /// Updates whether the low-level keyboard hook is actively capturing keys and its escape mode.
@@ -147,7 +181,8 @@ mod imp {
         unsafe {
             GetWindowThreadProcessId(fg, &mut pid);
         }
-        pid == OUR_PID.load(Ordering::Relaxed)
+        let wv_pid = WEBVIEW_PID.load(Ordering::Acquire);
+        pid == OUR_PID.load(Ordering::Relaxed) || (wv_pid != 0 && pid == wv_pid)
     }
 
     unsafe extern "system" fn ll_keyboard_proc(
@@ -254,7 +289,8 @@ mod imp {
 
 #[cfg(windows)]
 pub use imp::{
-    HookEvent, init_keyboard_hook, read_clipboard_text, set_keyboard_capture, write_clipboard_text,
+    HookEvent, clipboard_sequence_number, init_keyboard_hook, keyboard_hook_status,
+    read_clipboard_text, set_keyboard_capture, set_webview_pid, write_clipboard_text,
 };
 
 #[cfg(not(windows))]
@@ -263,6 +299,9 @@ mod imp {
     pub enum HookEvent {
         Key { hid_usage: u32, pressed: bool },
         Escaped,
+    }
+    pub fn clipboard_sequence_number() -> u32 {
+        0
     }
     pub fn read_clipboard_text() -> Option<String> {
         None
@@ -274,9 +313,14 @@ mod imp {
         tokio::sync::mpsc::unbounded_channel().1
     }
     pub fn set_keyboard_capture(_enabled: bool, _escape_mode: &str) {}
+    pub fn set_webview_pid(_pid: u32) {}
+    pub fn keyboard_hook_status() -> Result<(), String> {
+        Ok(())
+    }
 }
 
 #[cfg(not(windows))]
 pub use imp::{
-    HookEvent, init_keyboard_hook, read_clipboard_text, set_keyboard_capture, write_clipboard_text,
+    HookEvent, clipboard_sequence_number, init_keyboard_hook, keyboard_hook_status,
+    read_clipboard_text, set_keyboard_capture, set_webview_pid, write_clipboard_text,
 };
