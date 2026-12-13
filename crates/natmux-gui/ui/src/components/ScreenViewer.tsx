@@ -141,9 +141,31 @@ export function ScreenViewer({ targetHost }: Props) {
         void document.exitFullscreen().catch(() => {});
       }
     });
+    const unlistenScreen = api.onScreenEvent((ev: ScreenEvent) => {
+      if (ev.kind === "cursor_visibility") setCursorVis(ev.visible);
+      else if (ev.kind === "cursor_pos") setCursorPos({ x: ev.x, y: ev.y });
+      else if (ev.kind === "cursor_shape") {
+        let cached = cursorCacheRef.current.get(ev.cursor_id);
+        if (!cached && ev.rgba_base64) {
+          cached = {
+            url: rgbaBase64ToDataUrl(ev.rgba_base64, ev.width, ev.height),
+            hx: ev.hotspot_x,
+            hy: ev.hotspot_y,
+            w: ev.width,
+            h: ev.height,
+          };
+          cursorCacheRef.current.set(ev.cursor_id, cached);
+        }
+        if (cached) setCursorImg(cached);
+      } else if (ev.kind === "stopped") {
+        setSession(null);
+        setError(`Screen session stopped: ${ev.reason}`);
+      }
+    });
     return () => {
       document.removeEventListener("fullscreenchange", onFs);
       void unlistenEsc.then((u) => u());
+      void unlistenScreen.then((u) => u());
       void api.setKeyboardCapture(false, "right_ctrl");
       void api.stopClipboardSync();
       void api.stopScreenSession();
@@ -280,28 +302,6 @@ export function ScreenViewer({ targetHost }: Props) {
       );
     };
 
-    const unlistenProm = api.onScreenEvent((ev: ScreenEvent) => {
-      if (ev.kind === "cursor_visibility") setCursorVis(ev.visible);
-      else if (ev.kind === "cursor_pos") setCursorPos({ x: ev.x, y: ev.y });
-      else if (ev.kind === "cursor_shape") {
-        let cached = cursorCacheRef.current.get(ev.cursor_id);
-        if (!cached && ev.rgba_base64) {
-          cached = {
-            url: rgbaBase64ToDataUrl(ev.rgba_base64, ev.width, ev.height),
-            hx: ev.hotspot_x,
-            hy: ev.hotspot_y,
-            w: ev.width,
-            h: ev.height,
-          };
-          cursorCacheRef.current.set(ev.cursor_id, cached);
-        }
-        if (cached) setCursorImg(cached);
-      } else if (ev.kind === "stopped") {
-        setSession(null);
-        setError(`Screen session stopped: ${ev.reason}`);
-      }
-    });
-
     const ro = new ResizeObserver((entries) => {
       if (sharp1to1Ref.current) return;
       const rect = entries[0]?.contentRect;
@@ -319,7 +319,6 @@ export function ScreenViewer({ targetHost }: Props) {
       active = false;
       window.clearInterval(fpsTimer);
       ro.disconnect();
-      void unlistenProm.then((u) => u());
       ws.close();
       try {
         decoder.close();
@@ -501,18 +500,19 @@ export function ScreenViewer({ targetHost }: Props) {
           />
           Буфер
         </label>
-        <label className="check" title={`Повне перехоплення Win / Alt+Tab. Вихід: ${escapeLabel}`}>
-          <input
-            type="checkbox"
-            checked={captureKeys}
-            disabled={!session?.allow_control}
-            onChange={(e) => {
-              setCaptureKeys(e.target.checked);
-              if (e.target.checked) canvasRef.current?.focus();
-            }}
-          />
-          Захопити клавіші
-        </label>
+        <button
+          className={`btn ${captureKeys ? "primary" : ""}`}
+          disabled={!session?.allow_control}
+          title={`Повне перехоплення Win / Alt+Tab. Вихід: ${escapeLabel}`}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => {
+            const next = !captureKeys;
+            setCaptureKeys(next);
+            if (next) canvasRef.current?.focus();
+          }}
+        >
+          {captureKeys ? "Клавіші захоплено" : "Захопити клавіші"}
+        </button>
         <select
           className="select"
           value={escapeMode}

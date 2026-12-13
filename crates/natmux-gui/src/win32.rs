@@ -40,6 +40,7 @@ mod imp {
     static HOOK_ERROR: AtomicU32 = AtomicU32::new(0);
     static ESCAPE_MODE: AtomicU8 = AtomicU8::new(ESCAPE_RIGHT_CTRL);
     static OUR_PID: AtomicU32 = AtomicU32::new(0);
+    static WEBVIEW_PID: AtomicU32 = AtomicU32::new(0);
     static EVENT_TX: OnceLock<mpsc::UnboundedSender<HookEvent>> = OnceLock::new();
 
     struct ClipboardGuard;
@@ -136,6 +137,11 @@ mod imp {
         rx
     }
 
+    /// Records the WebView2 browser process ID so fullscreen/widget windows are recognized.
+    pub fn set_webview_pid(pid: u32) {
+        WEBVIEW_PID.store(pid, Ordering::Release);
+    }
+
     /// Returns an error when the low-level keyboard hook could not be installed.
     pub fn keyboard_hook_status() -> Result<(), String> {
         if HOOK_INSTALLED.load(Ordering::Acquire) {
@@ -169,7 +175,8 @@ mod imp {
         unsafe {
             GetWindowThreadProcessId(fg, &mut pid);
         }
-        pid == OUR_PID.load(Ordering::Relaxed)
+        let wv_pid = WEBVIEW_PID.load(Ordering::Acquire);
+        pid == OUR_PID.load(Ordering::Relaxed) || (wv_pid != 0 && pid == wv_pid)
     }
 
     unsafe extern "system" fn ll_keyboard_proc(
@@ -277,7 +284,7 @@ mod imp {
 #[cfg(windows)]
 pub use imp::{
     HookEvent, init_keyboard_hook, keyboard_hook_status, read_clipboard_text, set_keyboard_capture,
-    write_clipboard_text,
+    set_webview_pid, write_clipboard_text,
 };
 
 #[cfg(not(windows))]
@@ -297,6 +304,7 @@ mod imp {
         tokio::sync::mpsc::unbounded_channel().1
     }
     pub fn set_keyboard_capture(_enabled: bool, _escape_mode: &str) {}
+    pub fn set_webview_pid(_pid: u32) {}
     pub fn keyboard_hook_status() -> Result<(), String> {
         Ok(())
     }
@@ -305,5 +313,5 @@ mod imp {
 #[cfg(not(windows))]
 pub use imp::{
     HookEvent, init_keyboard_hook, keyboard_hook_status, read_clipboard_text, set_keyboard_capture,
-    write_clipboard_text,
+    set_webview_pid, write_clipboard_text,
 };

@@ -1,6 +1,7 @@
 //! Tauri 2 command handlers bridging the React UI to `natmux-client` and `natmux-host`.
 
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use base64::Engine as _;
@@ -478,19 +479,47 @@ pub async fn start_screen_session(
 
     let app_events = app.clone();
     tokio::spawn(async move {
+        let mut cursor_shapes: HashMap<u64, (u32, u32, u32, u32, String)> = HashMap::new();
         while let Ok(Some(raw)) = screen_recv.recv_raw().await {
             let Ok(frame) = ScreenFrame::from_raw(raw) else {
                 break;
             };
             let payload = match frame {
-                ScreenFrame::CursorShape(cs) => Some(ScreenEventPayload::CursorShape {
-                    cursor_id: cs.cursor_id,
-                    width: cs.width,
-                    height: cs.height,
-                    hotspot_x: cs.hotspot_x,
-                    hotspot_y: cs.hotspot_y,
-                    rgba_base64: STANDARD.encode(&cs.rgba_bytes),
-                }),
+                ScreenFrame::CursorShape(cs) => {
+                    if !cs.rgba_bytes.is_empty() {
+                        let b64 = STANDARD.encode(&cs.rgba_bytes);
+                        cursor_shapes.insert(
+                            cs.cursor_id,
+                            (cs.width, cs.height, cs.hotspot_x, cs.hotspot_y, b64.clone()),
+                        );
+                        Some(ScreenEventPayload::CursorShape {
+                            cursor_id: cs.cursor_id,
+                            width: cs.width,
+                            height: cs.height,
+                            hotspot_x: cs.hotspot_x,
+                            hotspot_y: cs.hotspot_y,
+                            rgba_base64: b64,
+                        })
+                    } else if let Some((w, h, hx, hy, b64)) = cursor_shapes.get(&cs.cursor_id) {
+                        Some(ScreenEventPayload::CursorShape {
+                            cursor_id: cs.cursor_id,
+                            width: *w,
+                            height: *h,
+                            hotspot_x: *hx,
+                            hotspot_y: *hy,
+                            rgba_base64: b64.clone(),
+                        })
+                    } else {
+                        Some(ScreenEventPayload::CursorShape {
+                            cursor_id: cs.cursor_id,
+                            width: cs.width,
+                            height: cs.height,
+                            hotspot_x: cs.hotspot_x,
+                            hotspot_y: cs.hotspot_y,
+                            rgba_base64: String::new(),
+                        })
+                    }
+                }
                 ScreenFrame::CursorPos(cp) => {
                     Some(ScreenEventPayload::CursorPos { x: cp.x, y: cp.y })
                 }
