@@ -82,6 +82,19 @@ export function ScreenViewer({ targetHost }: Props) {
 
   const cursorCacheRef = useRef<Map<number, { url: string; hx: number; hy: number }>>(new Map());
   const lastMouseSentAt = useRef(0);
+  const lockSyncPendingRef = useRef(false);
+
+  const syncLockStateIfPending = (e: {
+    getModifierState: (key: "CapsLock" | "NumLock" | "ScrollLock") => boolean;
+  }) => {
+    if (!lockSyncPendingRef.current || !session?.allow_control) return;
+    lockSyncPendingRef.current = false;
+    void api.sendInputLockState(
+      e.getModifierState("CapsLock"),
+      e.getModifierState("NumLock"),
+      e.getModifierState("ScrollLock"),
+    );
+  };
 
   const refreshSources = async () => {
     try {
@@ -355,9 +368,11 @@ export function ScreenViewer({ targetHost }: Props) {
           ref={canvasRef}
           className="screen-canvas"
           tabIndex={0}
+          style={{ cursor: session && cursorVis && cursorImg ? "none" : undefined }}
           onMouseMove={handleMouseMove}
           onMouseDown={(e) => {
             canvasRef.current?.focus();
+            syncLockStateIfPending(e);
             if (session?.allow_control) void api.sendInputMouseButton(mapButton(e.button), true);
           }}
           onMouseUp={(e) => {
@@ -373,6 +388,7 @@ export function ScreenViewer({ targetHost }: Props) {
             e.preventDefault();
             e.stopPropagation();
             if (!session?.allow_control) return;
+            syncLockStateIfPending(e);
             const hid = CODE_TO_HID[e.code];
             if (hid !== undefined) void api.sendInputKey(hid, true);
           }}
@@ -388,7 +404,7 @@ export function ScreenViewer({ targetHost }: Props) {
           }}
           onFocus={() => {
             if (session?.allow_control) {
-              void api.sendInputLockState(false, true, false);
+              lockSyncPendingRef.current = true;
             }
             if (clipboardSync) {
               void navigator.clipboard
@@ -398,18 +414,22 @@ export function ScreenViewer({ targetHost }: Props) {
             }
           }}
         />
-        {session && cursorVis && cursorImg && canvasRef.current && (
-          <img
-            src={cursorImg.url}
-            alt=""
-            className="cursor-overlay"
-            style={{
-              left: `${cursorPos.x - cursorImg.hx}px`,
-              top: `${cursorPos.y - cursorImg.hy}px`,
-              display: "none",
-            }}
-          />
-        )}
+        {session && cursorVis && cursorImg && canvasRef.current && stageRef.current && (() => {
+          const cRect = canvasRef.current.getBoundingClientRect();
+          const sRect = stageRef.current.getBoundingClientRect();
+          const scaleX = session.width > 0 ? cRect.width / session.width : 1;
+          const scaleY = session.height > 0 ? cRect.height / session.height : 1;
+          const left = cRect.left - sRect.left + cursorPos.x * scaleX - cursorImg.hx * scaleX;
+          const top = cRect.top - sRect.top + cursorPos.y * scaleY - cursorImg.hy * scaleY;
+          return (
+            <img
+              src={cursorImg.url}
+              alt=""
+              className="cursor-overlay"
+              style={{ left: `${left}px`, top: `${top}px` }}
+            />
+          );
+        })()}
       </div>
     </>
   );
