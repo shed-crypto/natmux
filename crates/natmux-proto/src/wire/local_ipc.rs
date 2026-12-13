@@ -463,6 +463,9 @@ pub struct StreamOpenedResponse {
     /// Host `Welcome` metadata from the underlying connection.
     #[prost(message, optional, tag = "2")]
     pub welcome: Option<Welcome>,
+    /// Optional detail string from `OpenAccepted` (e.g. screen session metadata).
+    #[prost(string, tag = "3")]
+    pub detail: String,
 }
 
 /// Connection diagnostics for a specific target host.

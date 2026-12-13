@@ -429,24 +429,13 @@ pub async fn start_screen_session(
             viewport_height,
         })),
     };
-    let (_opened, mut screen_stream) = client
+    let (opened, screen_stream) = client
         .open_screen_stream(&target_host, open)
         .await
         .map_err(err_str)?;
 
-    let first_raw = screen_stream
-        .recv_raw()
-        .await
-        .map_err(err_str)?
-        .ok_or_else(|| "screen stream closed before acceptance".to_owned())?;
-    let accepted = match ScreenFrame::from_raw(first_raw).map_err(err_str)? {
-        ScreenFrame::Accepted(acc) => acc,
-        ScreenFrame::Rejected(rej) => return Err(rej.message),
-        other => return Err(format!("unexpected screen frame: {other:?}")),
-    };
-
     // detail format: `<session_id>:<w>x<h>:control=<bool>`
-    let mut parts = accepted.detail.split(':');
+    let mut parts = opened.detail.split(':');
     let session_id = parts.next().unwrap_or("scr-1").to_owned();
     let dims = parts.next().unwrap_or("1920x1080");
     let mut dim_parts = dims.split('x');

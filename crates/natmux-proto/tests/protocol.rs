@@ -573,6 +573,7 @@ fn local_ipc_requests_and_responses_roundtrip() {
                 proto_minor: PROTO_MINOR,
                 ..Default::default()
             }),
+            detail: "scr-1:1920x1080:control=true".to_owned(),
         })),
         LocalResponse::new(local_response::Kind::Status(DaemonStatusResponse {
             daemon_running: true,

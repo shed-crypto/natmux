@@ -969,6 +969,7 @@ where
     let opened = LocalResponse::new(local_response::Kind::StreamOpened(StreamOpenedResponse {
         stream_id: 0,
         welcome: None,
+        detail: String::new(),
     }));
     write_ipc_frame(&mut stream, &LocalIpcFrame::Response(opened)).await?;
 

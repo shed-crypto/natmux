@@ -219,6 +219,7 @@ async fn handle_open_stream(
         LocalResponse::new(local_response::Kind::StreamOpened(StreamOpenedResponse {
             stream_id: accepted.stream_id,
             welcome: Some(pooled.welcome().clone()),
+            detail: accepted.detail,
         }));
     if write_ipc_frame(&mut ipc_stream, &LocalIpcFrame::Response(opened_resp))
         .await
@@ -264,6 +265,7 @@ async fn handle_open_input_stream(
         LocalResponse::new(local_response::Kind::StreamOpened(StreamOpenedResponse {
             stream_id: 0,
             welcome: Some(pooled.welcome().clone()),
+            detail: String::new(),
         }));
     if write_ipc_frame(&mut ipc_stream, &LocalIpcFrame::Response(opened_resp))
         .await
