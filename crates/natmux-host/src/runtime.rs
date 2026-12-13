@@ -586,16 +586,39 @@ async fn serve_authenticated_peer(peer: AuthenticatedPeer, ctx: DispatcherContex
                         let cancel_rx = conn_cancel_rx.clone();
                         let peer_name = peer_name.clone();
                         stream_tasks.push(tokio::spawn(async move {
+                            let mut ctrl_send = framed_send;
+                            let mut ctrl_recv = framed_recv;
                             if let Err((code, msg)) =
                                 lookup_peer_capability(&ctx.acl, &peer_key, Capability::Clipboard).await
                             {
-                                let mut ctrl_send = framed_send;
                                 let _ = send_control_rejected(&mut ctrl_send, code, msg).await;
+                                return;
+                            }
+                            let Ok(Some(first_raw)) = ctrl_recv.recv_raw().await else {
+                                return;
+                            };
+                            if first_raw.tag != 0x01 {
+                                let _ = send_control_rejected(
+                                    &mut ctrl_send,
+                                    ErrorCode::InvalidArgument,
+                                    "expected TAG_OPEN on Clipboard stream",
+                                )
+                                .await;
+                                return;
+                            }
+                            if ctrl_send
+                                .send_control(&ControlFrame::OpenAccepted(OpenAccepted {
+                                    stream_id: 1,
+                                    detail: "clipboard".to_owned(),
+                                }))
+                                .await
+                                .is_err()
+                            {
                                 return;
                             }
                             if let Err(err) = ctx
                                 .clipboard
-                                .handle_stream(framed_send, framed_recv, cancel_rx)
+                                .handle_stream(ctrl_send, ctrl_recv, cancel_rx)
                                 .await
                             {
                                 debug!(peer = %peer_name, error = %err, "Clipboard stream ended");

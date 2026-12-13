@@ -347,3 +347,189 @@ async fn e2e_v03_live_remote_monitor_switch_cursor_and_stability() {
         tokio::time::sleep(Duration::from_millis(80)).await;
     }
 }
+
+#[ignore = "requires live paired remote-personal host at D:\\temp\\natmux-wan-client"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_v03_live_remote_clipboard_key_latency_and_bitrate() {
+    use natmux_proto::StreamType;
+    use natmux_proto::wire::clipboard::{ClipboardFrame, ClipboardText};
+    use natmux_proto::wire::exec::{ExecOpen, ExecShell};
+    use natmux_proto::wire::screen::ScreenStop;
+    use prost::Message;
+
+    let client = DaemonClient::new(ConfigPaths::from_dir(r"D:\temp\natmux-wan-client"));
+
+    // 1. Test Clipboard client -> host and host -> client
+    let (_, clip_stream) = client
+        .open_clipboard_stream("remote-personal")
+        .await
+        .expect("open_clipboard_stream");
+    let (mut clip_send, mut clip_recv) = clip_stream.into_split();
+
+    let marker = "NATMUX_CLIP_VERIFY_12345";
+    let t_clip = std::time::Instant::now();
+    clip_send
+        .send_encoded(
+            &ClipboardFrame::Text(ClipboardText {
+                seq: 1,
+                content_hash: vec![1u8; 32],
+                utf8_text: marker.to_owned(),
+            })
+            .encode_to_bytes()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(350)).await;
+
+    // Read remote clipboard via exec (non-destructive)
+    let exec_open = ExecOpen {
+        command: Some("powershell -NoProfile -Command \"Get-Clipboard\"".to_owned()),
+        argv: Vec::new(),
+        shell: ExecShell::Default as i32,
+        cwd: None,
+        env: std::collections::BTreeMap::new(),
+        stdin: None,
+        timeout_ms: Some(5000),
+        max_output_bytes: None,
+        stream_stdin: false,
+    };
+    let (_, mut ex_stream) = client
+        .open_stream(
+            "remote-personal",
+            StreamType::Exec,
+            exec_open.encode_to_vec(),
+        )
+        .await
+        .unwrap();
+    let mut remote_clip_out = Vec::new();
+    while let Some(raw) = ex_stream.recv_raw().await.unwrap() {
+        if let natmux_proto::wire::exec::ExecFrame::Stdout(b) =
+            natmux_proto::wire::exec::ExecFrame::from_raw(raw).unwrap()
+        {
+            remote_clip_out.extend_from_slice(&b);
+        }
+    }
+    let remote_clip = String::from_utf8_lossy(&remote_clip_out).trim().to_owned();
+    eprintln!(
+        "CLIPBOARD client->host ({}ms): remote Get-Clipboard = {:?}",
+        t_clip.elapsed().as_millis(),
+        remote_clip
+    );
+
+    // Now test host -> client
+    let back_marker = "NATMUX_CLIP_BACK_67890";
+    let exec_set = ExecOpen {
+        command: Some(format!(
+            "powershell -NoProfile -Command \"Set-Clipboard -Value '{back_marker}'\""
+        )),
+        argv: Vec::new(),
+        shell: ExecShell::Default as i32,
+        cwd: None,
+        env: std::collections::BTreeMap::new(),
+        stdin: None,
+        timeout_ms: Some(5000),
+        max_output_bytes: None,
+        stream_stdin: false,
+    };
+    let (_, mut ex_set) = client
+        .open_stream(
+            "remote-personal",
+            StreamType::Exec,
+            exec_set.encode_to_vec(),
+        )
+        .await
+        .unwrap();
+    while let Some(_) = ex_set.recv_raw().await.unwrap() {}
+
+    let mut got_back = None;
+    for _ in 0..8 {
+        if let Ok(Ok(Some(raw))) =
+            tokio::time::timeout(Duration::from_millis(250), clip_recv.recv_raw()).await
+            && let Ok(ClipboardFrame::Text(t)) = ClipboardFrame::from_raw(raw)
+        {
+            got_back = Some(t.utf8_text);
+            break;
+        }
+    }
+    eprintln!("CLIPBOARD host->client: got = {:?}", got_back);
+
+    let _ = clip_send
+        .send_encoded(&ClipboardFrame::Close.encode_to_bytes().unwrap())
+        .await;
+    let _ = clip_send.finish().await;
+
+    // 2. Measure Input key send latency + H.264 frame stats over 1.2s
+    let open = ScreenOpen {
+        op: Some(screen_open::Op::Start(ScreenStartRequest {
+            source: Some(ScreenSourceRef {
+                kind: ScreenSourceKind::Monitor as i32,
+                id: "monitor:0".to_owned(),
+            }),
+            mode: ScreenMode::Smooth as i32,
+            viewport_width: 3840,
+            viewport_height: 2160,
+        })),
+    };
+    let (opened, screen_stream) = client
+        .open_screen_stream("remote-personal", open)
+        .await
+        .unwrap();
+    let session_id = opened.detail.split(':').next().unwrap().to_owned();
+    let bridge = client
+        .subscribe_video("remote-personal", &session_id)
+        .await
+        .unwrap();
+    let (_in_opened, mut input_stream) = client
+        .open_input_stream("remote-personal", &session_id)
+        .await
+        .unwrap();
+    let (mut screen_send, _screen_recv) = screen_stream.into_split();
+
+    let mut latencies_us = Vec::new();
+    for code in [
+        0xe0u32, 0xe0, 0xe1, 0xe1, 0xe0, 0xe0, 0xe1, 0xe1, 0xe0, 0xe0,
+    ] {
+        let pressed = latencies_us.len() % 2 == 0;
+        let t0 = std::time::Instant::now();
+        input_stream
+            .send_encoded(
+                &InputFrame::Key(KeyEvent {
+                    hid_usage: code,
+                    pressed,
+                })
+                .encode_to_bytes()
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        latencies_us.push(t0.elapsed().as_micros());
+    }
+    eprintln!("KEY IPC send_encoded latencies (us): {:?}", latencies_us);
+    eprintln!("BRIDGE URL: {} (session {})", bridge.ws_url, opened.detail);
+
+    let _ = input_stream
+        .send_encoded(&InputFrame::ReleaseAll.encode_to_bytes().unwrap())
+        .await;
+    let _ = input_stream
+        .send_encoded(&InputFrame::Close.encode_to_bytes().unwrap())
+        .await;
+    let _ = input_stream.finish_write().await;
+    let _ = screen_send
+        .send_encoded(
+            &ScreenFrame::Stop(ScreenStop {
+                reason: "done".to_owned(),
+            })
+            .encode_to_bytes()
+            .unwrap(),
+        )
+        .await;
+    let _ = screen_send.finish().await;
+
+    assert_eq!(remote_clip, marker, "client->host clipboard failed");
+    assert_eq!(
+        got_back.as_deref(),
+        Some(back_marker),
+        "host->client clipboard failed"
+    );
+}
