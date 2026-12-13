@@ -434,6 +434,10 @@ pub async fn start_screen_session(
         .open_screen_stream(&target_host, open)
         .await
         .map_err(err_str)?;
+    let gen_id = state
+        .screen_gen
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        + 1;
 
     // detail format: `<session_id>:<w>x<h>:control=<bool>`
     let mut parts = opened.detail.split(':');
@@ -534,6 +538,15 @@ pub async fn start_screen_session(
             };
             if let Some(p) = payload {
                 let stop = matches!(p, ScreenEventPayload::Stopped { .. });
+                if stop
+                    && app_events
+                        .state::<GuiState>()
+                        .screen_gen
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        != gen_id
+                {
+                    break;
+                }
                 let _ = app_events.emit("screen-event", p);
                 if stop {
                     break;
@@ -559,6 +572,9 @@ pub async fn stop_screen_session(state: State<'_, GuiState>) -> Result<(), Strin
 }
 
 async fn stop_screen_session_inner(state: &GuiState) {
+    state
+        .screen_gen
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     crate::win32::set_keyboard_capture(false, "right_ctrl");
     let prev = state.active_screen.lock().await.take();
     if let Some(mut active) = prev {
@@ -830,7 +846,8 @@ pub async fn start_clipboard_sync(
 
     let app_poll = app.clone();
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_millis(400));
+        let mut interval = tokio::time::interval(std::time::Duration::from_millis(250));
+        let mut last_seq = crate::win32::clipboard_sequence_number();
         loop {
             interval.tick().await;
             let gui_state = app_poll.state::<GuiState>();
@@ -841,6 +858,11 @@ pub async fn start_clipboard_sync(
             {
                 break;
             }
+            let cur_seq = crate::win32::clipboard_sequence_number();
+            if cur_seq == last_seq {
+                continue;
+            }
+            last_seq = cur_seq;
             if let Some(text) = crate::win32::read_clipboard_text() {
                 let _ = send_clipboard_text_inner(&gui_state, text).await;
             }

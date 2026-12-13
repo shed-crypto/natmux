@@ -105,6 +105,13 @@ export function ScreenViewer({ targetHost }: Props) {
   const hideTimerRef = useRef<number | null>(null);
   const sharp1to1Ref = useRef(sharp1to1);
   sharp1to1Ref.current = sharp1to1;
+  const keyChainRef = useRef<Promise<void>>(Promise.resolve());
+
+  const enqueueKey = (hid: number, pressed: boolean) => {
+    keyChainRef.current = keyChainRef.current
+      .then(() => api.sendInputKey(hid, pressed))
+      .catch(() => {});
+  };
 
   const syncLockStateIfPending = (e: {
     getModifierState: (key: "CapsLock" | "NumLock" | "ScrollLock") => boolean;
@@ -134,7 +141,12 @@ export function ScreenViewer({ targetHost }: Props) {
   useEffect(() => {
     refreshSources();
     const onFs = () => setIsFullscreen(document.fullscreenElement === stageRef.current);
+    const onWinBlur = () => {
+      setCaptureKeys(false);
+      void api.sendInputReleaseAll();
+    };
     document.addEventListener("fullscreenchange", onFs);
+    window.addEventListener("blur", onWinBlur);
     const unlistenEsc = api.onKeyboardCaptureReleased(() => {
       setCaptureKeys(false);
       if (document.fullscreenElement) {
@@ -164,6 +176,7 @@ export function ScreenViewer({ targetHost }: Props) {
     });
     return () => {
       document.removeEventListener("fullscreenchange", onFs);
+      window.removeEventListener("blur", onWinBlur);
       void unlistenEsc.then((u) => u());
       void unlistenScreen.then((u) => u());
       void api.setKeyboardCapture(false, "right_ctrl");
@@ -638,17 +651,16 @@ export function ScreenViewer({ targetHost }: Props) {
             if (!session?.allow_control || captureKeys) return;
             syncLockStateIfPending(e);
             const hid = CODE_TO_HID[e.code];
-            if (hid !== undefined) void api.sendInputKey(hid, true);
+            if (hid !== undefined) enqueueKey(hid, true);
           }}
           onKeyUp={(e) => {
             e.preventDefault();
             e.stopPropagation();
             if (!session?.allow_control || captureKeys) return;
             const hid = CODE_TO_HID[e.code];
-            if (hid !== undefined) void api.sendInputKey(hid, false);
+            if (hid !== undefined) enqueueKey(hid, false);
           }}
           onBlur={() => {
-            setCaptureKeys(false);
             if (session?.allow_control) void api.sendInputReleaseAll();
           }}
           onFocus={() => {

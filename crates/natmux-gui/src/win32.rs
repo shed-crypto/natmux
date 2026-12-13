@@ -9,7 +9,8 @@ mod imp {
     use tokio::sync::mpsc;
     use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+        CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+        OpenClipboard, SetClipboardData,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Memory::{
@@ -50,6 +51,11 @@ mod imp {
                 let _ = CloseClipboard();
             }
         }
+    }
+
+    /// Returns the Windows clipboard sequence number without opening the clipboard.
+    pub fn clipboard_sequence_number() -> u32 {
+        unsafe { GetClipboardSequenceNumber() }
     }
 
     /// Reads current UTF-8 text from the Windows system clipboard, if available.
@@ -283,8 +289,8 @@ mod imp {
 
 #[cfg(windows)]
 pub use imp::{
-    HookEvent, init_keyboard_hook, keyboard_hook_status, read_clipboard_text, set_keyboard_capture,
-    set_webview_pid, write_clipboard_text,
+    HookEvent, clipboard_sequence_number, init_keyboard_hook, keyboard_hook_status,
+    read_clipboard_text, set_keyboard_capture, set_webview_pid, write_clipboard_text,
 };
 
 #[cfg(not(windows))]
@@ -293,6 +299,9 @@ mod imp {
     pub enum HookEvent {
         Key { hid_usage: u32, pressed: bool },
         Escaped,
+    }
+    pub fn clipboard_sequence_number() -> u32 {
+        0
     }
     pub fn read_clipboard_text() -> Option<String> {
         None
@@ -312,6 +321,6 @@ mod imp {
 
 #[cfg(not(windows))]
 pub use imp::{
-    HookEvent, init_keyboard_hook, keyboard_hook_status, read_clipboard_text, set_keyboard_capture,
-    set_webview_pid, write_clipboard_text,
+    HookEvent, clipboard_sequence_number, init_keyboard_hook, keyboard_hook_status,
+    read_clipboard_text, set_keyboard_capture, set_webview_pid, write_clipboard_text,
 };
