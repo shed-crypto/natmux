@@ -65,9 +65,9 @@ export function App() {
   return (
     <div className="app-shell">
       <aside className="sidebar">
-        <div className="brand">
+        <div className="sidebar-header">
           <span>natmux</span>
-          <span className="badge">v0.3</span>
+          <span style={{ fontSize: 11, color: "var(--muted)" }}>P2P</span>
         </div>
 
         <div className="peer-list">

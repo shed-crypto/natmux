@@ -199,9 +199,12 @@ export const api = {
   sendInputLockState: (capsLock: boolean, numLock: boolean, scrollLock: boolean) =>
     invoke<void>("send_input_lock_state", { capsLock, numLock, scrollLock }),
   sendInputReleaseAll: () => invoke<void>("send_input_release_all"),
+  setKeyboardCapture: (enabled: boolean, escapeMode: "right_ctrl" | "ctrl_alt_shift_z") =>
+    invoke<void>("set_keyboard_capture", { enabled, escapeMode }),
 
   startClipboardSync: (targetHost: string) =>
     invoke<void>("start_clipboard_sync", { targetHost }),
+  stopClipboardSync: () => invoke<void>("stop_clipboard_sync"),
   sendClipboardText: (text: string) => invoke<void>("send_clipboard_text", { text }),
 
   openRemotePty: (
@@ -265,6 +268,8 @@ export const api = {
     listen<PtyOutputEvent>("host-pty-output", (e) => cb(e.payload)),
   onClipboardText: (cb: (text: string) => void): Promise<UnlistenFn> =>
     listen<string>("clipboard-text", (e) => cb(e.payload)),
+  onKeyboardCaptureReleased: (cb: () => void): Promise<UnlistenFn> =>
+    listen<void>("keyboard-capture-released", () => cb()),
 };
 
 /** Maps W3C `KeyboardEvent.code` to USB HID Keyboard/Keypad usage (0x07). */

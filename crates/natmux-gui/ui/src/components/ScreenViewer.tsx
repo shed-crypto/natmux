@@ -5,7 +5,7 @@ interface Props {
   targetHost: string;
 }
 
-function initWebGL2(gl: WebGL2RenderingContext) {
+function initWebGL2(gl: WebGL2RenderingContext, nearest: boolean) {
   const vsSrc = `#version 300 es
     in vec2 a_pos;
     out vec2 v_uv;
@@ -46,11 +46,15 @@ function initWebGL2(gl: WebGL2RenderingContext) {
 
   const tex = gl.createTexture();
   gl.bindTexture(gl.TEXTURE_2D, tex);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  const filter = nearest ? gl.NEAREST : gl.LINEAR;
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
 }
+
+type EscapeMode = "right_ctrl" | "ctrl_alt_shift_z";
+type TopBarMode = "hover_delay" | "always" | "hidden";
 
 function rgbaBase64ToDataUrl(b64: string, width: number, height: number): string {
   const bin = atob(b64);
@@ -76,6 +80,12 @@ export function ScreenViewer({ targetHost }: Props) {
   const [resLabel, setResLabel] = useState("-");
   const [error, setError] = useState<string | null>(null);
   const [clipboardSync, setClipboardSync] = useState(true);
+  const [sharp1to1, setSharp1to1] = useState(true);
+  const [captureKeys, setCaptureKeys] = useState(false);
+  const [escapeMode, setEscapeMode] = useState<EscapeMode>("right_ctrl");
+  const [topBarMode, setTopBarMode] = useState<TopBarMode>("hover_delay");
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [topBarVisible, setTopBarVisible] = useState(false);
   const [cursorVis, setCursorVis] = useState(true);
   const [cursorPos, setCursorPos] = useState({ x: 0, y: 0 });
   const [cursorImg, setCursorImg] = useState<{ url: string; hx: number; hy: number } | null>(null);
@@ -83,6 +93,10 @@ export function ScreenViewer({ targetHost }: Props) {
   const cursorCacheRef = useRef<Map<number, { url: string; hx: number; hy: number }>>(new Map());
   const lastMouseSentAt = useRef(0);
   const lockSyncPendingRef = useRef(false);
+  const hoverTimerRef = useRef<number | null>(null);
+  const hideTimerRef = useRef<number | null>(null);
+  const sharp1to1Ref = useRef(sharp1to1);
+  sharp1to1Ref.current = sharp1to1;
 
   const syncLockStateIfPending = (e: {
     getModifierState: (key: "CapsLock" | "NumLock" | "ScrollLock") => boolean;
@@ -111,10 +125,55 @@ export function ScreenViewer({ targetHost }: Props) {
 
   useEffect(() => {
     refreshSources();
+    const onFs = () => setIsFullscreen(document.fullscreenElement === stageRef.current);
+    document.addEventListener("fullscreenchange", onFs);
+    const unlistenEsc = api.onKeyboardCaptureReleased(() => {
+      setCaptureKeys(false);
+      if (document.fullscreenElement) {
+        void document.exitFullscreen().catch(() => {});
+      }
+    });
     return () => {
+      document.removeEventListener("fullscreenchange", onFs);
+      void unlistenEsc.then((u) => u());
+      void api.setKeyboardCapture(false, "right_ctrl");
+      void api.stopClipboardSync();
       void api.stopScreenSession();
     };
   }, [targetHost]);
+
+  useEffect(() => {
+    void api.setKeyboardCapture(!!session && !!session.allow_control && captureKeys, escapeMode);
+  }, [session, captureKeys, escapeMode]);
+
+  useEffect(() => {
+    if (!session) return;
+    if (clipboardSync) {
+      void api.startClipboardSync(targetHost);
+    } else {
+      void api.stopClipboardSync();
+    }
+  }, [session, clipboardSync, targetHost]);
+
+  useEffect(() => {
+    if (!session) return;
+    const gl = canvasRef.current?.getContext("webgl2");
+    if (gl) {
+      const filter = sharp1to1 ? gl.NEAREST : gl.LINEAR;
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+    }
+    if (sharp1to1) {
+      void api.screenViewportUpdate(3840, 2160);
+    } else if (stageRef.current) {
+      const rect = stageRef.current.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      void api.screenViewportUpdate(
+        Math.max(320, Math.round(rect.width * dpr)),
+        Math.max(240, Math.round(rect.height * dpr)),
+      );
+    }
+  }, [sharp1to1, session]);
 
   useEffect(() => {
     if (!session) return;
@@ -126,7 +185,7 @@ export function ScreenViewer({ targetHost }: Props) {
       setError("WebGL2 unavailable in WebView2");
       return;
     }
-    initWebGL2(gl);
+    initWebGL2(gl, sharp1to1Ref.current);
 
     let configuredW = session.width;
     let configuredH = session.height;
@@ -226,6 +285,7 @@ export function ScreenViewer({ targetHost }: Props) {
     });
 
     const ro = new ResizeObserver((entries) => {
+      if (sharp1to1Ref.current) return;
       const rect = entries[0]?.contentRect;
       if (rect) {
         const dpr = window.devicePixelRatio || 1;
@@ -237,10 +297,6 @@ export function ScreenViewer({ targetHost }: Props) {
     });
     if (stageRef.current) ro.observe(stageRef.current);
 
-    if (clipboardSync) {
-      void api.startClipboardSync(targetHost);
-    }
-
     return () => {
       active = false;
       window.clearInterval(fpsTimer);
@@ -251,29 +307,19 @@ export function ScreenViewer({ targetHost }: Props) {
         decoder.close();
       } catch {}
     };
-  }, [session, clipboardSync, targetHost]);
+  }, [session, targetHost]);
 
-  useEffect(() => {
-    const unlisten = api.onClipboardText((text) => {
-      if (clipboardSync) {
-        void navigator.clipboard.writeText(text).catch(() => {});
-      }
-    });
-    return () => {
-      void unlisten.then((u) => u());
-    };
-  }, [clipboardSync]);
-
-  const startSession = async () => {
+  const startSessionFor = async (sourceStr: string) => {
     try {
       setError(null);
-      const colonIdx = selectedSource.indexOf(":");
-      const kind = selectedSource.slice(0, colonIdx);
-      const id = selectedSource.slice(colonIdx + 1);
+      setSelectedSource(sourceStr);
+      const colonIdx = sourceStr.indexOf(":");
+      const kind = sourceStr.slice(0, colonIdx);
+      const id = sourceStr.slice(colonIdx + 1);
       const rect = stageRef.current?.getBoundingClientRect();
       const dpr = window.devicePixelRatio || 1;
-      const vw = Math.max(640, Math.round((rect?.width ?? 1280) * dpr));
-      const vh = Math.max(360, Math.round((rect?.height ?? 720) * dpr));
+      const vw = sharp1to1 ? 3840 : Math.max(640, Math.round((rect?.width ?? 1280) * dpr));
+      const vh = sharp1to1 ? 2160 : Math.max(360, Math.round((rect?.height ?? 720) * dpr));
       const s = await api.startScreenSession(targetHost, kind, id, vw, vh);
       setSession(s);
       canvasRef.current?.focus();
@@ -282,9 +328,42 @@ export function ScreenViewer({ targetHost }: Props) {
     }
   };
 
+  const startSession = () => startSessionFor(selectedSource);
+
   const stopSession = async () => {
+    setCaptureKeys(false);
+    await api.stopClipboardSync();
     await api.stopScreenSession();
     setSession(null);
+  };
+
+  const exitCaptureAndFullscreen = () => {
+    setCaptureKeys(false);
+    if (document.fullscreenElement) {
+      void document.exitFullscreen().catch(() => {});
+    }
+  };
+
+  const handleStageMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    if ((!isFullscreen && !captureKeys) || topBarMode !== "hover_delay") return;
+    const rect = stageRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const relY = e.clientY - rect.top;
+    if (relY <= 8) {
+      if (hideTimerRef.current !== null) {
+        window.clearTimeout(hideTimerRef.current);
+        hideTimerRef.current = null;
+      }
+      if (!topBarVisible && hoverTimerRef.current === null) {
+        hoverTimerRef.current = window.setTimeout(() => {
+          hoverTimerRef.current = null;
+          setTopBarVisible(true);
+        }, 600);
+      }
+    } else if (hoverTimerRef.current !== null) {
+      window.clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = null;
+    }
   };
 
   const sendCombo = async (codes: number[]) => {
@@ -307,9 +386,29 @@ export function ScreenViewer({ targetHost }: Props) {
 
   const mapButton = (btn: number) => (btn === 0 ? 1 : btn === 2 ? 2 : btn === 1 ? 3 : btn + 1);
 
+  const showOverlayTopBar =
+    (isFullscreen || captureKeys) &&
+    (topBarMode === "always" || (topBarMode === "hover_delay" && topBarVisible));
+
+  const escapeLabel = escapeMode === "right_ctrl" ? "Правий Ctrl" : "Ctrl+Alt+Shift+Z";
+
   return (
     <>
-      <div className="row card">
+      <div className="toolbar">
+        {sources.monitors.map((m, idx) => {
+          const val = `monitor:${m.id}`;
+          const active = selectedSource === val && !!session;
+          return (
+            <button
+              key={m.id}
+              className={`btn ${active ? "primary" : ""}`}
+              onClick={() => startSessionFor(val)}
+              title={`${m.name} (${m.width}x${m.height})`}
+            >
+              Екран {idx + 1} ({m.width}×{m.height})
+            </button>
+          );
+        })}
         <select
           className="select"
           value={selectedSource}
@@ -318,27 +417,75 @@ export function ScreenViewer({ targetHost }: Props) {
         >
           {sources.monitors.map((m) => (
             <option key={m.id} value={`monitor:${m.id}`}>
-              Monitor: {m.name} ({m.width}x{m.height}){m.is_primary ? " *" : ""}
+              Монітор: {m.name} ({m.width}×{m.height}){m.is_primary ? " *" : ""}
             </option>
           ))}
           {sources.windows.map((w) => (
             <option key={w.id} value={`window:${w.id}`}>
-              Window (view-only): {w.title} [{w.process_name}]
+              Вікно (перегляд): {w.title} [{w.process_name}]
             </option>
           ))}
         </select>
         <button className="btn" onClick={refreshSources} disabled={!!session}>
-          Оновити джерела
+          Оновити
         </button>
         {!session ? (
           <button className="btn primary" onClick={startSession}>
-            Підключити екран
+            Підключити
           </button>
         ) : (
           <button className="btn danger" onClick={stopSession}>
             Від&apos;єднати
           </button>
         )}
+        <span className="sep" />
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={sharp1to1}
+            onChange={(e) => setSharp1to1(e.target.checked)}
+          />
+          1:1 чітко
+        </label>
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={clipboardSync}
+            onChange={(e) => setClipboardSync(e.target.checked)}
+          />
+          Буфер
+        </label>
+        <label className="check" title={`Повне перехоплення Win / Alt+Tab. Вихід: ${escapeLabel}`}>
+          <input
+            type="checkbox"
+            checked={captureKeys}
+            disabled={!session?.allow_control}
+            onChange={(e) => {
+              setCaptureKeys(e.target.checked);
+              if (e.target.checked) canvasRef.current?.focus();
+            }}
+          />
+          Захопити клавіші
+        </label>
+        <select
+          className="select"
+          value={escapeMode}
+          onChange={(e) => setEscapeMode(e.target.value as EscapeMode)}
+          title="Клавіша виходу із захоплення"
+        >
+          <option value="right_ctrl">Вихід: Правий Ctrl</option>
+          <option value="ctrl_alt_shift_z">Вихід: Ctrl+Alt+Shift+Z</option>
+        </select>
+        <select
+          className="select"
+          value={topBarMode}
+          onChange={(e) => setTopBarMode(e.target.value as TopBarMode)}
+          title="Режим верхньої панелі у Fullscreen / Захопленні"
+        >
+          <option value="hover_delay">Панель: утримання зверху</option>
+          <option value="always">Панель: постійна</option>
+          <option value="hidden">Панель: прихована</option>
+        </select>
         <button className="btn" disabled={!session?.allow_control} onClick={() => sendCombo([0xe3])}>
           Win
         </button>
@@ -346,27 +493,57 @@ export function ScreenViewer({ targetHost }: Props) {
           Alt+Tab
         </button>
         <button className="btn" onClick={() => stageRef.current?.requestFullscreen?.()}>
-          Fullscreen
+          На весь екран
         </button>
-        <label className="row" style={{ fontSize: 12 }}>
-          <input
-            type="checkbox"
-            checked={clipboardSync}
-            onChange={(e) => setClipboardSync(e.target.checked)}
-          />
-          Буфер обміну
-        </label>
-        <span className="badge">
+        <span className="status-text">
           {session ? `${resLabel} · ${fps} FPS · ${session.allow_control ? "керування" : "перегляд"}` : "очікування"}
         </span>
       </div>
 
       {error && <div className="error-banner">{error}</div>}
 
-      <div ref={stageRef} className="screen-stage">
+      <div
+        ref={stageRef}
+        className={`screen-stage ${sharp1to1 ? "mode-1to1" : ""}`}
+        onMouseMove={handleStageMouseMove}
+      >
+        {showOverlayTopBar && (
+          <div
+            className="overlay-topbar"
+            onMouseEnter={() => {
+              if (hideTimerRef.current !== null) {
+                window.clearTimeout(hideTimerRef.current);
+                hideTimerRef.current = null;
+              }
+            }}
+            onMouseLeave={() => {
+              if (topBarMode === "hover_delay") {
+                hideTimerRef.current = window.setTimeout(() => {
+                  setTopBarVisible(false);
+                }, 300);
+              }
+            }}
+          >
+            {sources.monitors.map((m, idx) => (
+              <button
+                key={m.id}
+                className={`btn ${selectedSource === `monitor:${m.id}` ? "primary" : ""}`}
+                onClick={() => startSessionFor(`monitor:${m.id}`)}
+              >
+                Екран {idx + 1}
+              </button>
+            ))}
+            <span className="status-text">
+              {resLabel} · {fps} FPS · Вихід: {escapeLabel}
+            </span>
+            <button className="btn danger" onClick={exitCaptureAndFullscreen}>
+              Вийти з керування
+            </button>
+          </div>
+        )}
         <canvas
           ref={canvasRef}
-          className="screen-canvas"
+          className={`screen-canvas ${sharp1to1 ? "mode-1to1" : ""}`}
           tabIndex={0}
           style={{ cursor: session && cursorVis && cursorImg ? "none" : undefined }}
           onMouseMove={handleMouseMove}
@@ -387,7 +564,7 @@ export function ScreenViewer({ targetHost }: Props) {
           onKeyDown={(e) => {
             e.preventDefault();
             e.stopPropagation();
-            if (!session?.allow_control) return;
+            if (!session?.allow_control || captureKeys) return;
             syncLockStateIfPending(e);
             const hid = CODE_TO_HID[e.code];
             if (hid !== undefined) void api.sendInputKey(hid, true);
@@ -395,22 +572,17 @@ export function ScreenViewer({ targetHost }: Props) {
           onKeyUp={(e) => {
             e.preventDefault();
             e.stopPropagation();
-            if (!session?.allow_control) return;
+            if (!session?.allow_control || captureKeys) return;
             const hid = CODE_TO_HID[e.code];
             if (hid !== undefined) void api.sendInputKey(hid, false);
           }}
           onBlur={() => {
+            setCaptureKeys(false);
             if (session?.allow_control) void api.sendInputReleaseAll();
           }}
           onFocus={() => {
             if (session?.allow_control) {
               lockSyncPendingRef.current = true;
-            }
-            if (clipboardSync) {
-              void navigator.clipboard
-                .readText()
-                .then((t) => (t ? api.sendClipboardText(t) : undefined))
-                .catch(() => {});
             }
           }}
         />
