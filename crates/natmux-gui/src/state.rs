@@ -59,8 +59,22 @@ impl GuiState {
         };
         let daemon_bin = std::env::current_exe()
             .ok()
-            .and_then(|p| p.parent().map(|d| d.join(exe_name)))
-            .filter(|p| p.exists())
+            .and_then(|exe| {
+                let exe_dir = exe.parent()?;
+                let sibling = exe_dir.join(exe_name);
+                if sibling.exists() {
+                    return Some(sibling);
+                }
+                for ancestor in exe_dir.ancestors() {
+                    for profile in ["release", "debug"] {
+                        let candidate = ancestor.join("target").join(profile).join(exe_name);
+                        if candidate.exists() {
+                            return Some(candidate);
+                        }
+                    }
+                }
+                None
+            })
             .unwrap_or_else(|| PathBuf::from(exe_name));
         let client = DaemonClient::new(paths.clone());
         Ok(Self {
