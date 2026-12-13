@@ -192,3 +192,158 @@ async fn e2e_v03_daemon_client_screen_start_subscribe_video_and_input() {
     shutdown.shutdown();
     host_task.await.unwrap().unwrap();
 }
+
+#[ignore = "requires live paired remote-personal host at D:\\temp\\natmux-wan-client"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_v03_live_remote_monitor_switch_cursor_and_stability() {
+    use natmux_proto::wire::input::MouseAbsEvent;
+    use natmux_proto::wire::screen::ScreenStop;
+
+    let client = DaemonClient::new(ConfigPaths::from_dir(r"D:\temp\natmux-wan-client"));
+    let sources = client.list_screen_sources("remote-personal").await.unwrap();
+    eprintln!(
+        "MONITORS: {:?}",
+        sources
+            .monitors
+            .iter()
+            .map(|m| (&m.id, &m.name, m.width, m.height))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        sources.monitors.len() >= 2,
+        "expected 2 monitors on remote-personal"
+    );
+
+    let sequence = [
+        "monitor:0",
+        "monitor:1",
+        "monitor:0",
+        "monitor:1",
+        "monitor:0",
+    ];
+    for (idx, mon_id) in sequence.iter().enumerate() {
+        let t0 = std::time::Instant::now();
+        let open = ScreenOpen {
+            op: Some(screen_open::Op::Start(ScreenStartRequest {
+                source: Some(ScreenSourceRef {
+                    kind: ScreenSourceKind::Monitor as i32,
+                    id: (*mon_id).to_owned(),
+                }),
+                mode: ScreenMode::Smooth as i32,
+                viewport_width: 3840,
+                viewport_height: 2160,
+            })),
+        };
+        let (opened, screen_stream) = client
+            .open_screen_stream("remote-personal", open)
+            .await
+            .expect("open_screen_stream");
+        let t_open = t0.elapsed();
+        let session_id = opened.detail.split(':').next().unwrap().to_owned();
+        let bridge = client
+            .subscribe_video("remote-personal", &session_id)
+            .await
+            .unwrap();
+        let (_in_opened, mut input_stream) = client
+            .open_input_stream("remote-personal", &session_id)
+            .await
+            .unwrap();
+        let (mut screen_send, mut screen_recv) = screen_stream.into_split();
+
+        let addr = bridge
+            .ws_url
+            .strip_prefix("ws://")
+            .unwrap()
+            .trim_end_matches('/');
+        let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET /?token={} HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            bridge.token
+        );
+        tcp.write_all(req.as_bytes()).await.unwrap();
+        let mut hdr = vec![0u8; 1024];
+        let n = tcp.read(&mut hdr).await.unwrap();
+        assert!(String::from_utf8_lossy(&hdr[..n]).contains("101 Switching Protocols"));
+
+        // Read first binary WebSocket frame header (FIN+binary=0x82) to measure first-frame latency.
+        let mut ws_buf = vec![0u8; 64];
+        let first_n = tokio::time::timeout(Duration::from_secs(5), tcp.read(&mut ws_buf))
+            .await
+            .expect("first WS video frame timeout")
+            .unwrap();
+        let t_first_frame = t0.elapsed();
+        assert!(first_n > 17, "expected video frame bytes, got {first_n}");
+
+        // On final monitor:0, move mouse slightly across screen/edge and log cursor events.
+        if idx == sequence.len() - 1 {
+            for (xn, yn) in [(32768, 32768), (500, 32768), (32768, 32768)] {
+                input_stream
+                    .send_encoded(
+                        &InputFrame::MouseAbs(MouseAbsEvent {
+                            x_norm: xn,
+                            y_norm: yn,
+                        })
+                        .encode_to_bytes()
+                        .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+            for _ in 0..10 {
+                match tokio::time::timeout(Duration::from_millis(120), screen_recv.recv_raw()).await
+                {
+                    Ok(Ok(Some(raw))) => {
+                        let f = ScreenFrame::from_raw(raw).unwrap();
+                        match &f {
+                            ScreenFrame::CursorShape(cs) => eprintln!(
+                                "  CURSOR SHAPE id={} {}x{} bytes={}",
+                                cs.cursor_id,
+                                cs.width,
+                                cs.height,
+                                cs.rgba_bytes.len()
+                            ),
+                            ScreenFrame::CursorVisibility(cv) => {
+                                eprintln!("  CURSOR VIS {}", cv.visible)
+                            }
+                            ScreenFrame::CursorPos(cp) => {
+                                eprintln!("  CURSOR POS ({}, {})", cp.x, cp.y)
+                            }
+                            other => eprintln!("  OTHER SCREEN EV: {other:?}"),
+                        }
+                        assert!(!matches!(f, ScreenFrame::Close | ScreenFrame::Stop(_)));
+                    }
+                    _ => break,
+                }
+            }
+        }
+
+        eprintln!(
+            "SWITCH #{idx} ({mon_id}): detail={:?} open={}ms first_video={}ms",
+            opened.detail,
+            t_open.as_millis(),
+            t_first_frame.as_millis()
+        );
+
+        let _ = input_stream
+            .send_encoded(&InputFrame::ReleaseAll.encode_to_bytes().unwrap())
+            .await;
+        let _ = input_stream
+            .send_encoded(&InputFrame::Close.encode_to_bytes().unwrap())
+            .await;
+        let _ = input_stream.finish_write().await;
+        let _ = screen_send
+            .send_encoded(
+                &ScreenFrame::Stop(ScreenStop {
+                    reason: "switch".to_owned(),
+                })
+                .encode_to_bytes()
+                .unwrap(),
+            )
+            .await;
+        let _ = screen_send.finish().await;
+        drop(tcp);
+        // Wait briefly for host cleanup before next switch (same as rapid GUI clicks)
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+}

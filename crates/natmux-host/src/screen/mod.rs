@@ -772,6 +772,7 @@ mod win_session {
         let frame_interval = Duration::from_nanos(1_000_000_000 / u64::from(max_fps.max(1)));
         let start = Instant::now();
         let mut seq: u64 = 0;
+        let mut emitted_first_frame = false;
         let mut cur_out_w = src_w;
         let mut cur_out_h = src_h;
         let mut last_vp = (vp_w, vp_h);
@@ -953,8 +954,24 @@ mod win_session {
                     CaptureSource::Desktop(c) => c.encoder_target(),
                     CaptureSource::Window(c) => c.encoder_target(),
                 };
-                if let Ok(packets) = encoder.encode_nv12(ctx, nv12_tex, seq, max_fps) {
+                if let Ok(mut packets) = encoder.encode_nv12(ctx, nv12_tex, seq, max_fps) {
+                    if !emitted_first_frame && packets.is_empty() {
+                        // Async/pipelined H.264 MFTs (e.g. NVIDIA) buffer frame 0 until another
+                        // input arrives; prime with duplicates so a static monitor emits IDR at once.
+                        for _ in 0..4 {
+                            seq += 1;
+                            match encoder.encode_nv12(ctx, nv12_tex, seq, max_fps) {
+                                Ok(more) if !more.is_empty() => {
+                                    packets = more;
+                                    break;
+                                }
+                                Ok(_) => std::thread::sleep(Duration::from_millis(5)),
+                                Err(_) => break,
+                            }
+                        }
+                    }
                     for pkt in packets {
+                        emitted_first_frame = true;
                         let pts_us = start.elapsed().as_micros() as u64;
                         let chunk = VideoFrameChunk {
                             pts_us,
