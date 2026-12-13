@@ -38,6 +38,7 @@ pub fn enable_per_monitor_dpi_aware_v2() {
 #[derive(Debug, Clone)]
 struct ActiveScreenSession {
     session_id: String,
+    peer_id: String,
     allow_control: bool,
     monitor_rect: (i32, i32, u32, u32),
     stop_tx: watch::Sender<bool>,
@@ -219,24 +220,45 @@ impl ScreenSubsystem {
             .unwrap_or(natmux_proto::wire::screen::ScreenSourceKind::Monitor);
         let allow_control = source_kind != natmux_proto::wire::screen::ScreenSourceKind::Window;
 
-        // Enforce single active screen session per host.
-        let already_active = {
-            let mut guard = self
-                .active
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.is_some() {
-                true
-            } else {
-                *guard = Some(ActiveScreenSession {
-                    session_id: session_id.clone(),
-                    allow_control,
-                    monitor_rect: (0, 0, 1920, 1080),
-                    stop_tx: stop_tx.clone(),
-                });
-                false
+        // Enforce single active screen session per host. If the same peer is rapidly
+        // switching monitors/reconnecting while its previous session is still unwinding,
+        // signal it to stop and wait briefly before rejecting with Busy.
+        let mut already_active = true;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(600);
+        loop {
+            let same_peer_stop = {
+                let mut guard = self
+                    .active
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match guard.as_ref() {
+                    None => {
+                        *guard = Some(ActiveScreenSession {
+                            session_id: session_id.clone(),
+                            peer_id: peer_id.to_owned(),
+                            allow_control,
+                            monitor_rect: (0, 0, 1920, 1080),
+                            stop_tx: stop_tx.clone(),
+                        });
+                        already_active = false;
+                        None
+                    }
+                    Some(existing) if existing.peer_id == peer_id => Some(existing.stop_tx.clone()),
+                    Some(_) => None,
+                }
+            };
+            if !already_active {
+                break;
             }
-        };
+            let Some(prev_stop) = same_peer_stop else {
+                break;
+            };
+            let _ = prev_stop.send(true);
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
         if already_active {
             send_screen_rejected(
                 send,
@@ -682,6 +704,15 @@ mod win_session {
         screen_ev_tx: mpsc::Sender<ScreenFrame>,
         video_tx: mpsc::Sender<VideoFrameChunk>,
     ) {
+        unsafe {
+            use windows_sys::Win32::System::Threading::{
+                ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetCurrentThread, SetPriorityClass,
+                SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+            };
+            let _ = SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        }
+
         let _mf = match MfGuard::init() {
             Ok(g) => g,
             Err(err) => {
