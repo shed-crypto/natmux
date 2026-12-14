@@ -1397,13 +1397,16 @@ pub async fn open_session_window(app: AppHandle, host: String) -> Result<(), Str
         })
         .collect();
     let url = format!("index.html?window=session&host={encoded}");
-    let (mut win_w, mut win_h) = (1040.0_f64, 680.0_f64);
+    const TOP_CHROME_PX: f64 = 136.0;
+    const SIDE_PAD_PX: f64 = 16.0;
+    let (mut win_w, mut win_h) = (984.0_f64, 680.0_f64);
     if let Ok(Some(mon)) = app.primary_monitor() {
         let scale = mon.scale_factor().max(1.0);
         let log_w = mon.size().width as f64 / scale;
         let log_h = mon.size().height as f64 / scale;
-        win_w = (log_w * 0.86).clamp(720.0, 1160.0);
         win_h = (log_h * 0.82).clamp(460.0, 720.0);
+        let stage_h = (win_h - TOP_CHROME_PX).max(320.0);
+        win_w = (stage_h * (16.0 / 9.0) + SIDE_PAD_PX).clamp(720.0, log_w * 0.90);
     }
     let mut builder =
         tauri::WebviewWindowBuilder::new(&app, "session", tauri::WebviewUrl::App(url.into()))
