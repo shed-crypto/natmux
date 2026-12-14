@@ -8,12 +8,16 @@ description = "Client daemon, connection pool, lazy QUIC reconnect, and local IP
 [dependencies]
 blake3.workspace = true
 bytes.workspace = true
+futures-util.workspace = true
 iroh.workspace = true
 natmux-net = { path = "../natmux-net" }
 natmux-proto.workspace = true
 prost.workspace = true
+rand.workspace = true
+subtle.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tokio-tungstenite.workspace = true
 tracing.workspace = true
 
 [target.'cfg(windows)'.dependencies]

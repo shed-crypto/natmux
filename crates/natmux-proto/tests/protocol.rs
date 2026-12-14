@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use bytes::{BufMut, Bytes, BytesMut};
 use natmux_proto::constants::*;
+use natmux_proto::wire::clipboard::{ClipboardFrame, ClipboardText};
 use natmux_proto::wire::control::{
     AccountPeerRecord, AccountProof, ConnError, ControlFrame, Hello, OpenAccepted, OpenRejected,
     ShellProfile, Welcome,
@@ -12,20 +13,34 @@ use natmux_proto::wire::fs::{
     FsListResponse, FsMkdirRequest, FsOpen, FsPutRequest, FsRemoveRequest, FsRenameRequest,
     FsStatRequest, FsStatResponse, fs_open,
 };
+use natmux_proto::wire::input::{
+    InputFrame, InputStreamHeader, KeyEvent, LockStateEvent, MouseAbsEvent, MouseButtonEvent,
+    MouseWheelEvent,
+};
 use natmux_proto::wire::local_ipc::{
     AccountInitRequest, AccountLoginRequest, AccountLogoutRequest, AccountStatusRequest,
-    AccountStatusResponse, DaemonStatusResponse, DiscoveredPeerInfo, ForgetRequest,
-    HostAttachPtyRequest, HostClearPasswordRequest, HostListSessionsRequest, HostPairRequest,
-    HostPairResponse, HostPeerInfo, HostPeersListRequest, HostPeersListResponse, HostRevokeRequest,
-    HostSetPasswordRequest, HostSetRoleRequest, HostStopRequest, ListPeersRequest,
-    ListPeersResponse, LocalIpcFrame, LocalRequest, LocalResponse, OpenStreamRequest,
-    PairByPasswordRequest, PairRequest, PairResponse, PeerConnectionStatus,
-    RemoteSessionsListRequest, RenameRequest, SavedPeerInfo, SetAddrRequest, ShutdownRequest,
-    StatusRequest, StreamOpenedResponse, local_request, local_response,
+    AccountStatusResponse, ConfirmationKind, DaemonStatusResponse, DiscoveredPeerInfo,
+    ForgetRequest, HostAttachPtyRequest, HostClearPasswordRequest, HostListSessionsRequest,
+    HostPairRequest, HostPairResponse, HostPeerInfo, HostPeersListRequest, HostPeersListResponse,
+    HostPendingConfirmationsRequest, HostPendingConfirmationsResponse, HostPtyEventInfo,
+    HostPtyEventKind, HostPtyEventsRequest, HostPtyEventsResponse, HostRespondConfirmationRequest,
+    HostRevokeRequest, HostSetPasswordRequest, HostSetRoleRequest, HostStopRequest,
+    ListPeersRequest, ListPeersResponse, LocalIpcFrame, LocalRequest, LocalResponse,
+    OpenStreamRequest, PairByPasswordRequest, PairRequest, PairResponse, PeerConnectionStatus,
+    PendingConfirmationInfo, RemoteSessionsListRequest, RenameRequest, SavedPeerInfo,
+    SetAddrRequest, ShutdownRequest, StatusRequest, StreamOpenedResponse, SubscribeVideoRequest,
+    VideoBridgeResponse, local_request, local_response,
 };
 use natmux_proto::wire::pty::{
     PtyExit, PtyFrame, PtyOpen, PtyResize, PtySessionInfo, PtySessionsList, PtySnapshot,
 };
+use natmux_proto::wire::screen::{
+    CursorPosition, CursorShape, CursorVisibility, MonitorInfo, ScreenFrame, ScreenMode,
+    ScreenOpen, ScreenSnapshot, ScreenSnapshotRequest, ScreenSourceKind, ScreenSourceRef,
+    ScreenSourcesList, ScreenStartRequest, ScreenStop, ScreenViewportUpdate, WindowInfo,
+    screen_open,
+};
+use natmux_proto::wire::video::{VideoFrame, VideoFrameChunk, VideoStreamHeader};
 use natmux_proto::{
     Capability, ErrorCode, FrameDecoder, ProtoError, Role, StreamType, decode_frame,
     decode_frame_slice, encode_frame, encode_frame_bytes,
@@ -34,7 +49,7 @@ use natmux_proto::{
 #[test]
 fn constants_match_protocol_spec() {
     assert_eq!(ALPN, b"natmux/1");
-    assert_eq!(PROTO_MINOR, 2);
+    assert_eq!(PROTO_MINOR, 3);
     assert_eq!(ACCOUNT_TOKEN_PREFIX, "natmux-acc1");
     assert_eq!(DEFAULT_LISTEN_PORT, 47800);
     assert_eq!(KEEPALIVE_SECS, 5);
@@ -61,6 +76,9 @@ fn constants_match_protocol_spec() {
     assert_eq!(MAX_PTY_FRAME, 64 * 1024);
     assert_eq!(MAX_FS_CHUNK, 256 * 1024);
     assert_eq!(MAX_VIDEO_FRAME, 16 * 1024 * 1024);
+    assert_eq!(MAX_SCREEN_FRAME, 16 * 1024 * 1024);
+    assert_eq!(MAX_CLIPBOARD_TEXT_BYTES, 1024 * 1024);
+    assert_eq!(MAX_CLIPBOARD_FRAME, 1024 * 1024 + 4096);
     assert_eq!(MCP_MAX_READ_BYTES, 256 * 1024);
     assert_eq!(MCP_MAX_WRITE_BYTES, 1024 * 1024);
     assert_eq!(MCP_MAX_LIST_ENTRIES, 1000);
@@ -555,6 +573,7 @@ fn local_ipc_requests_and_responses_roundtrip() {
                 proto_minor: PROTO_MINOR,
                 ..Default::default()
             }),
+            detail: "scr-1:1920x1080:control=true".to_owned(),
         })),
         LocalResponse::new(local_response::Kind::Status(DaemonStatusResponse {
             daemon_running: true,
@@ -971,6 +990,242 @@ fn pty_v02_fs_and_local_ipc_v02_roundtrips() {
         frame.encode(&mut ipc_buf).unwrap();
     }
     for expected in &v02_ipc_frames {
+        assert_eq!(
+            &LocalIpcFrame::decode(&mut ipc_buf).unwrap().unwrap(),
+            expected
+        );
+    }
+    assert!(LocalIpcFrame::decode(&mut ipc_buf).unwrap().is_none());
+}
+
+#[test]
+fn screen_video_input_clipboard_and_v03_local_ipc_roundtrips() {
+    let screen_frames = vec![
+        ScreenFrame::Open(ScreenOpen {
+            op: Some(screen_open::Op::Start(ScreenStartRequest {
+                source: Some(ScreenSourceRef {
+                    kind: ScreenSourceKind::Monitor as i32,
+                    id: "monitor:0".to_owned(),
+                }),
+                mode: ScreenMode::Smooth as i32,
+                viewport_width: 1920,
+                viewport_height: 1080,
+            })),
+        }),
+        ScreenFrame::Open(ScreenOpen {
+            op: Some(screen_open::Op::Snapshot(ScreenSnapshotRequest {
+                source: Some(ScreenSourceRef {
+                    kind: ScreenSourceKind::Window as i32,
+                    id: "hwnd:42".to_owned(),
+                }),
+            })),
+        }),
+        ScreenFrame::Sources(ScreenSourcesList {
+            monitors: vec![MonitorInfo {
+                id: "monitor:0".to_owned(),
+                name: "Primary".to_owned(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_milli: 1000,
+                is_primary: true,
+            }],
+            windows: vec![WindowInfo {
+                id: "hwnd:42".to_owned(),
+                title: "Editor".to_owned(),
+                process_name: "code.exe".to_owned(),
+                width: 1280,
+                height: 800,
+                is_minimized: false,
+            }],
+        }),
+        ScreenFrame::Snapshot(ScreenSnapshot {
+            width: 1280,
+            height: 800,
+            png_bytes: vec![0x89, 0x50, 0x4E, 0x47],
+        }),
+        ScreenFrame::ViewportUpdate(ScreenViewportUpdate {
+            width: 1280,
+            height: 720,
+        }),
+        ScreenFrame::RequestKeyframe,
+        ScreenFrame::CursorShape(CursorShape {
+            cursor_id: 7,
+            width: 32,
+            height: 32,
+            hotspot_x: 4,
+            hotspot_y: 4,
+            rgba_bytes: vec![255; 16],
+        }),
+        ScreenFrame::CursorPos(CursorPosition { x: 400, y: 300 }),
+        ScreenFrame::CursorVisibility(CursorVisibility { visible: false }),
+        ScreenFrame::Stop(ScreenStop {
+            reason: "window closed".to_owned(),
+        }),
+        ScreenFrame::Close,
+    ];
+    let mut screen_buf = BytesMut::new();
+    for frame in &screen_frames {
+        frame.encode(&mut screen_buf).unwrap();
+    }
+    for expected in &screen_frames {
+        assert_eq!(
+            &ScreenFrame::decode_bytes(&mut screen_buf).unwrap().unwrap(),
+            expected
+        );
+    }
+    assert!(
+        ScreenFrame::decode_bytes(&mut screen_buf)
+            .unwrap()
+            .is_none()
+    );
+
+    let video_frames = vec![
+        VideoFrame::Header(VideoStreamHeader {
+            session_id: "scr-1".to_owned(),
+        }),
+        VideoFrame::Frame(VideoFrameChunk {
+            pts_us: 16_666,
+            width: 1920,
+            height: 1080,
+            is_keyframe: true,
+            annex_b: vec![0, 0, 0, 1, 0x67, 0x64],
+        }),
+        VideoFrame::Close,
+    ];
+    let mut video_buf = BytesMut::new();
+    for frame in &video_frames {
+        frame.encode(&mut video_buf).unwrap();
+    }
+    for expected in &video_frames {
+        assert_eq!(
+            &VideoFrame::decode_bytes(&mut video_buf).unwrap().unwrap(),
+            expected
+        );
+    }
+    assert!(VideoFrame::decode_bytes(&mut video_buf).unwrap().is_none());
+
+    let input_frames = vec![
+        InputFrame::Header(InputStreamHeader {
+            session_id: "scr-1".to_owned(),
+        }),
+        InputFrame::Key(KeyEvent {
+            hid_usage: 0x04,
+            pressed: true,
+        }),
+        InputFrame::MouseAbs(MouseAbsEvent {
+            x_norm: 32768,
+            y_norm: 16384,
+        }),
+        InputFrame::MouseButton(MouseButtonEvent {
+            button: 1,
+            pressed: true,
+        }),
+        InputFrame::MouseWheel(MouseWheelEvent {
+            delta_x: 0,
+            delta_y: 120,
+        }),
+        InputFrame::LockState(LockStateEvent {
+            caps_lock: true,
+            num_lock: true,
+            scroll_lock: false,
+        }),
+        InputFrame::ReleaseAll,
+        InputFrame::Close,
+    ];
+    let mut input_buf = BytesMut::new();
+    for frame in &input_frames {
+        frame.encode(&mut input_buf).unwrap();
+    }
+    for expected in &input_frames {
+        assert_eq!(
+            &InputFrame::decode_bytes(&mut input_buf).unwrap().unwrap(),
+            expected
+        );
+    }
+    assert!(InputFrame::decode_bytes(&mut input_buf).unwrap().is_none());
+
+    let clip_frames = vec![
+        ClipboardFrame::Text(ClipboardText {
+            seq: 1,
+            content_hash: vec![0xAA; 32],
+            utf8_text: "Привіт, natmux v0.3!".to_owned(),
+        }),
+        ClipboardFrame::Close,
+    ];
+    let mut clip_buf = BytesMut::new();
+    for frame in &clip_frames {
+        frame.encode(&mut clip_buf).unwrap();
+    }
+    for expected in &clip_frames {
+        assert_eq!(
+            &ClipboardFrame::decode_bytes(&mut clip_buf)
+                .unwrap()
+                .unwrap(),
+            expected
+        );
+    }
+    assert!(
+        ClipboardFrame::decode_bytes(&mut clip_buf)
+            .unwrap()
+            .is_none()
+    );
+
+    let v03_ipc_frames = vec![
+        LocalIpcFrame::Request(LocalRequest::new(local_request::Kind::SubscribeVideo(
+            SubscribeVideoRequest {
+                target_host: "workstation".to_owned(),
+                session_id: "scr-1".to_owned(),
+            },
+        ))),
+        LocalIpcFrame::Request(LocalRequest::new(
+            local_request::Kind::HostPendingConfirmations(HostPendingConfirmationsRequest {}),
+        )),
+        LocalIpcFrame::Request(LocalRequest::new(
+            local_request::Kind::HostRespondConfirmation(HostRespondConfirmationRequest {
+                id: "req-1".to_owned(),
+                allow: true,
+            }),
+        )),
+        LocalIpcFrame::Request(LocalRequest::new(local_request::Kind::HostPtyEvents(
+            HostPtyEventsRequest { after_seq: 4 },
+        ))),
+        LocalIpcFrame::Response(LocalResponse::new(local_response::Kind::VideoBridge(
+            VideoBridgeResponse {
+                ws_url: "ws://127.0.0.1:49152".to_owned(),
+                token: "one-time-tok".to_owned(),
+            },
+        ))),
+        LocalIpcFrame::Response(LocalResponse::new(
+            local_response::Kind::PendingConfirmations(HostPendingConfirmationsResponse {
+                items: vec![PendingConfirmationInfo {
+                    id: "req-1".to_owned(),
+                    kind: ConfirmationKind::ExecCommand as i32,
+                    peer_name: "laptop".to_owned(),
+                    peer_id: "peer-123".to_owned(),
+                    detail: "git status".to_owned(),
+                    created_at_unix_secs: 1_765_000_000,
+                }],
+            }),
+        )),
+        LocalIpcFrame::Response(LocalResponse::new(local_response::Kind::HostPtyEvents(
+            HostPtyEventsResponse {
+                events: vec![HostPtyEventInfo {
+                    seq: 5,
+                    kind: HostPtyEventKind::Opened as i32,
+                    session_id: "pty-2".to_owned(),
+                    profile: "pwsh".to_owned(),
+                    mirror_mode: "interactive".to_owned(),
+                }],
+            },
+        ))),
+    ];
+    let mut ipc_buf = BytesMut::new();
+    for frame in &v03_ipc_frames {
+        frame.encode(&mut ipc_buf).unwrap();
+    }
+    for expected in &v03_ipc_frames {
         assert_eq!(
             &LocalIpcFrame::decode(&mut ipc_buf).unwrap().unwrap(),
             expected

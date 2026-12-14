@@ -723,7 +723,14 @@ fn e2e_v02_mcp_stdio_child_process() {
         .collect();
     assert_eq!(
         tool_names,
-        vec!["exec", "read_file", "write_file", "list_dir"]
+        vec![
+            "exec",
+            "read_file",
+            "write_file",
+            "list_dir",
+            "list_windows",
+            "screenshot"
+        ]
     );
 
     // 2. Call `write_file`, `read_file`, `list_dir`, and `exec`.

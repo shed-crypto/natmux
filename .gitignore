@@ -5,3 +5,8 @@
 *.natmux-part
 .DS_Store
 Thumbs.db
+node_modules/
+crates/natmux-gui/ui/dist/
+crates/natmux-gui/target/
+crates/natmux-gui/gen/
+crates/natmux-gui/Cargo.lock

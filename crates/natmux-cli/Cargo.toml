@@ -31,3 +31,7 @@ windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_System_Console",
 ] }
+
+[dev-dependencies]
+futures-util.workspace = true
+tokio-tungstenite.workspace = true

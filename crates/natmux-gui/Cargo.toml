@@ -1,0 +1,41 @@
+[package]
+name = "natmux-gui"
+version = "0.3.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Tauri 2 desktop client and host console for natmux"
+
+[dependencies]
+base64 = "0.22"
+blake3 = "1.8"
+bytes = "1.11"
+natmux-client = { path = "../natmux-client" }
+natmux-host = { path = "../natmux-host" }
+natmux-net = { path = "../natmux-net" }
+natmux-proto = { path = "../natmux-proto" }
+prost = "0.13"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tauri = { version = "2", features = [] }
+tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread", "sync", "time"] }
+tracing = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39"
+windows-core = "0.62"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]

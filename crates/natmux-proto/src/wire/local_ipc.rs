@@ -256,13 +256,59 @@ pub struct RemoteSessionsListRequest {
     pub peer: String,
 }
 
+/// Client daemon IPC request to subscribe a local GUI viewer to a remote video session.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct SubscribeVideoRequest {
+    /// Saved alias or endpoint ID of the remote host.
+    #[prost(string, tag = "1")]
+    pub target_host: String,
+    /// Active screen `session_id` returned by `ScreenAccepted`.
+    #[prost(string, tag = "2")]
+    pub session_id: String,
+}
+
+/// Host IPC request to list pending `confirm_connect` or `exec.policy = "ask"` approvals.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct HostPendingConfirmationsRequest {}
+
+/// Kind of host confirmation prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, prost::Enumeration)]
+#[repr(i32)]
+pub enum ConfirmationKind {
+    /// Unspecified confirmation kind.
+    Unspecified = 0,
+    /// Incoming peer connection approval (`confirm_connect = true`).
+    Connect = 1,
+    /// Single `exec` command approval (`exec.policy = "ask"`).
+    ExecCommand = 2,
+}
+
+/// Host IPC request to approve or deny a pending confirmation prompt.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct HostRespondConfirmationRequest {
+    /// Unique confirmation prompt identifier.
+    #[prost(string, tag = "1")]
+    pub id: String,
+    /// `true` to allow, `false` to reject.
+    #[prost(bool, tag = "2")]
+    pub allow: bool,
+}
+
+/// Host IPC request to poll PTY lifecycle events for `mirror_pty_to_gui`.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct HostPtyEventsRequest {
+    /// Last event sequence number already observed by the local GUI.
+    #[prost(uint64, tag = "1")]
+    pub after_seq: u64,
+}
+
 /// Top-level local IPC request envelope shared by client daemon and host control channels.
 #[derive(Clone, PartialEq, Eq, prost::Message)]
 pub struct LocalRequest {
     /// Concrete RPC payload.
     #[prost(
         oneof = "local_request::Kind",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27"
     )]
     pub kind: Option<local_request::Kind>,
 }
@@ -343,6 +389,18 @@ pub mod local_request {
         /// Query active and detached PTY sessions on a remote host.
         #[prost(message, tag = "23")]
         RemoteSessionsList(RemoteSessionsListRequest),
+        /// Subscribe GUI to a local WebSocket video bridge for an active screen session.
+        #[prost(message, tag = "24")]
+        SubscribeVideo(SubscribeVideoRequest),
+        /// Query pending host approval prompts (`confirm_connect` / `ask`).
+        #[prost(message, tag = "25")]
+        HostPendingConfirmations(HostPendingConfirmationsRequest),
+        /// Approve or deny a pending host confirmation prompt.
+        #[prost(message, tag = "26")]
+        HostRespondConfirmation(HostRespondConfirmationRequest),
+        /// Poll host PTY lifecycle events for `mirror_pty_to_gui`.
+        #[prost(message, tag = "27")]
+        HostPtyEvents(HostPtyEventsRequest),
     }
 }
 
@@ -405,6 +463,9 @@ pub struct StreamOpenedResponse {
     /// Host `Welcome` metadata from the underlying connection.
     #[prost(message, optional, tag = "2")]
     pub welcome: Option<Welcome>,
+    /// Optional detail string from `OpenAccepted` (e.g. screen session metadata).
+    #[prost(string, tag = "3")]
+    pub detail: String,
 }
 
 /// Connection diagnostics for a specific target host.
@@ -562,11 +623,96 @@ pub struct AccountStatusResponse {
     pub synced_peers: u32,
 }
 
+/// Response providing a one-time localhost WebSocket endpoint for GUI video streaming.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct VideoBridgeResponse {
+    /// Localhost WebSocket URL (e.g. `ws://127.0.0.1:<port>`).
+    #[prost(string, tag = "1")]
+    pub ws_url: String,
+    /// One-time authentication token required by the WebSocket bridge.
+    #[prost(string, tag = "2")]
+    pub token: String,
+}
+
+/// Pending confirmation prompt awaiting decision by the host user.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct PendingConfirmationInfo {
+    /// Unique confirmation prompt identifier.
+    #[prost(string, tag = "1")]
+    pub id: String,
+    /// [`ConfirmationKind`] discriminant.
+    #[prost(enumeration = "ConfirmationKind", tag = "2")]
+    pub kind: i32,
+    /// Peer display name from ACL or Hello.
+    #[prost(string, tag = "3")]
+    pub peer_name: String,
+    /// Peer Ed25519 endpoint ID.
+    #[prost(string, tag = "4")]
+    pub peer_id: String,
+    /// Additional prompt detail (e.g. command line for `exec.policy = "ask"`).
+    #[prost(string, tag = "5")]
+    pub detail: String,
+    /// Creation timestamp in Unix epoch seconds.
+    #[prost(uint64, tag = "6")]
+    pub created_at_unix_secs: u64,
+}
+
+/// Response to [`HostPendingConfirmationsRequest`].
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct HostPendingConfirmationsResponse {
+    /// Currently pending approval requests.
+    #[prost(message, repeated, tag = "1")]
+    pub items: Vec<PendingConfirmationInfo>,
+}
+
+/// Lifecycle kind for a host PTY session event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, prost::Enumeration)]
+#[repr(i32)]
+pub enum HostPtyEventKind {
+    /// Unspecified event kind.
+    Unspecified = 0,
+    /// New remote PTY session opened and ready for mirroring.
+    Opened = 1,
+    /// Existing PTY session exited or was terminated.
+    Closed = 2,
+}
+
+/// Host PTY lifecycle event delivered to `natmux-gui` for `mirror_pty_to_gui`.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct HostPtyEventInfo {
+    /// Monotonic event sequence number.
+    #[prost(uint64, tag = "1")]
+    pub seq: u64,
+    /// [`HostPtyEventKind`] discriminant.
+    #[prost(enumeration = "HostPtyEventKind", tag = "2")]
+    pub kind: i32,
+    /// Target PTY session identifier.
+    #[prost(string, tag = "3")]
+    pub session_id: String,
+    /// Configured shell profile name.
+    #[prost(string, tag = "4")]
+    pub profile: String,
+    /// Configured host mirroring mode (`"off"`, `"view"`, or `"interactive"`).
+    #[prost(string, tag = "5")]
+    pub mirror_mode: String,
+}
+
+/// Response to [`HostPtyEventsRequest`].
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct HostPtyEventsResponse {
+    /// Ordered events with `seq > after_seq`.
+    #[prost(message, repeated, tag = "1")]
+    pub events: Vec<HostPtyEventInfo>,
+}
+
 /// Top-level local IPC response envelope shared by client daemon and host control channels.
 #[derive(Clone, PartialEq, Eq, prost::Message)]
 pub struct LocalResponse {
     /// Concrete response payload.
-    #[prost(oneof = "local_response::Kind", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10")]
+    #[prost(
+        oneof = "local_response::Kind",
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13"
+    )]
     pub kind: Option<local_response::Kind>,
 }
 
@@ -607,6 +753,15 @@ pub mod local_response {
         /// Active and detached PTY session inventory.
         #[prost(message, tag = "10")]
         Sessions(crate::wire::pty::PtySessionsList),
+        /// One-time localhost WebSocket bridge info for GUI video streaming.
+        #[prost(message, tag = "11")]
+        VideoBridge(VideoBridgeResponse),
+        /// Pending host confirmation prompts.
+        #[prost(message, tag = "12")]
+        PendingConfirmations(HostPendingConfirmationsResponse),
+        /// Host PTY lifecycle events for `mirror_pty_to_gui`.
+        #[prost(message, tag = "13")]
+        HostPtyEvents(HostPtyEventsResponse),
     }
 }
 

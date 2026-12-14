@@ -1,0 +1,326 @@
+//! Windows-specific native clipboard access and low-level keyboard capture hook (`WH_KEYBOARD_LL`).
+
+#[cfg(windows)]
+mod imp {
+    use std::ptr;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+
+    use tokio::sync::mpsc;
+    use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+        OpenClipboard, SetClipboardData,
+    };
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Memory::{
+        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
+    };
+    use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_CONTROL, VK_MENU, VK_RCONTROL, VK_SHIFT,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW,
+        GetWindowThreadProcessId, HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG, SetWindowsHookExW,
+        TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN,
+        WM_SYSKEYUP,
+    };
+
+    #[derive(Debug, Clone, Copy)]
+    pub enum HookEvent {
+        Key { hid_usage: u32, pressed: bool },
+        Escaped,
+    }
+
+    const ESCAPE_RIGHT_CTRL: u8 = 0;
+    const ESCAPE_CTRL_ALT_SHIFT_Z: u8 = 1;
+
+    static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
+    static HOOK_ERROR: AtomicU32 = AtomicU32::new(0);
+    static ESCAPE_MODE: AtomicU8 = AtomicU8::new(ESCAPE_RIGHT_CTRL);
+    static OUR_PID: AtomicU32 = AtomicU32::new(0);
+    static WEBVIEW_PID: AtomicU32 = AtomicU32::new(0);
+    static EVENT_TX: OnceLock<mpsc::UnboundedSender<HookEvent>> = OnceLock::new();
+
+    struct ClipboardGuard;
+    impl Drop for ClipboardGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseClipboard();
+            }
+        }
+    }
+
+    /// Returns the Windows clipboard sequence number without opening the clipboard.
+    pub fn clipboard_sequence_number() -> u32 {
+        unsafe { GetClipboardSequenceNumber() }
+    }
+
+    /// Reads current UTF-8 text from the Windows system clipboard, if available.
+    pub fn read_clipboard_text() -> Option<String> {
+        unsafe {
+            if OpenClipboard(ptr::null_mut()) == 0 {
+                return None;
+            }
+            let _guard = ClipboardGuard;
+            let handle = GetClipboardData(CF_UNICODETEXT as u32);
+            if handle.is_null() {
+                return None;
+            }
+            let ptr = GlobalLock(handle.cast()) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            while len < 1024 * 1024 && *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(ptr, len);
+            let text = String::from_utf16_lossy(slice);
+            let _ = GlobalUnlock(handle.cast());
+            Some(text)
+        }
+    }
+
+    /// Writes UTF-8 text into the Windows system clipboard as `CF_UNICODETEXT`.
+    pub fn write_clipboard_text(text: &str) -> Result<(), String> {
+        let mut wide: Vec<u16> = text.encode_utf16().collect();
+        wide.push(0);
+        let bytes_len = wide.len() * std::mem::size_of::<u16>();
+        unsafe {
+            if OpenClipboard(ptr::null_mut()) == 0 {
+                return Err("failed to open Windows clipboard".to_owned());
+            }
+            let _guard = ClipboardGuard;
+            if EmptyClipboard() == 0 {
+                return Err("failed to clear Windows clipboard".to_owned());
+            }
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes_len);
+            if hmem.is_null() {
+                return Err("GlobalAlloc failed for clipboard".to_owned());
+            }
+            let dst = GlobalLock(hmem) as *mut u16;
+            if dst.is_null() {
+                return Err("GlobalLock failed for clipboard".to_owned());
+            }
+            ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+            let _ = GlobalUnlock(hmem);
+            if SetClipboardData(CF_UNICODETEXT as u32, hmem).is_null() {
+                return Err("SetClipboardData failed".to_owned());
+            }
+        }
+        Ok(())
+    }
+
+    /// Starts the background `WH_KEYBOARD_LL` pump once and returns the event receiver.
+    pub fn init_keyboard_hook() -> mpsc::UnboundedReceiver<HookEvent> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        OUR_PID.store(std::process::id(), Ordering::Relaxed);
+        let _ = EVENT_TX.set(tx);
+        std::thread::Builder::new()
+            .name("natmux-gui-kbd-hook".to_owned())
+            .spawn(|| unsafe {
+                let hmod = GetModuleHandleW(ptr::null());
+                let hook: HHOOK =
+                    SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), hmod, 0);
+                if hook.is_null() {
+                    HOOK_ERROR.store(GetLastError(), Ordering::Release);
+                    return;
+                }
+                HOOK_INSTALLED.store(true, Ordering::Release);
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                if !hook.is_null() {
+                    let _ = UnhookWindowsHookEx(hook);
+                }
+            })
+            .expect("spawn keyboard hook thread");
+        rx
+    }
+
+    /// Records the WebView2 browser process ID so fullscreen/widget windows are recognized.
+    pub fn set_webview_pid(pid: u32) {
+        WEBVIEW_PID.store(pid, Ordering::Release);
+    }
+
+    /// Returns an error when the low-level keyboard hook could not be installed.
+    pub fn keyboard_hook_status() -> Result<(), String> {
+        if HOOK_INSTALLED.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let code = HOOK_ERROR.load(Ordering::Acquire);
+        if code != 0 {
+            Err(format!("keyboard hook install failed (Win32 error {code})"))
+        } else {
+            Err("keyboard hook is still starting".to_owned())
+        }
+    }
+
+    /// Updates whether the low-level keyboard hook is actively capturing keys and its escape mode.
+    pub fn set_keyboard_capture(enabled: bool, escape_mode: &str) {
+        let mode = if escape_mode == "ctrl_alt_shift_z" {
+            ESCAPE_CTRL_ALT_SHIFT_Z
+        } else {
+            ESCAPE_RIGHT_CTRL
+        };
+        ESCAPE_MODE.store(mode, Ordering::Release);
+        HOOK_ACTIVE.store(enabled, Ordering::Release);
+    }
+
+    fn is_our_window_foreground() -> bool {
+        let fg: HWND = unsafe { GetForegroundWindow() };
+        if fg.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(fg, &mut pid);
+        }
+        let wv_pid = WEBVIEW_PID.load(Ordering::Acquire);
+        pid == OUR_PID.load(Ordering::Relaxed) || (wv_pid != 0 && pid == wv_pid)
+    }
+
+    unsafe extern "system" fn ll_keyboard_proc(
+        code: i32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if code >= 0 && HOOK_ACTIVE.load(Ordering::Acquire) && is_our_window_foreground() {
+            let kb = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
+            let msg = wparam as u32;
+            let pressed = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+            let released = matches!(msg, WM_KEYUP | WM_SYSKEYUP);
+            if pressed || released {
+                let esc_mode = ESCAPE_MODE.load(Ordering::Acquire);
+                let is_right_ctrl_escape =
+                    esc_mode == ESCAPE_RIGHT_CTRL && kb.vkCode == VK_RCONTROL as u32;
+                let is_chord_escape = esc_mode == ESCAPE_CTRL_ALT_SHIFT_Z
+                    && kb.vkCode == 0x5A /* 'Z' */
+                    && unsafe {
+                        GetAsyncKeyState(VK_CONTROL as i32) < 0
+                            && GetAsyncKeyState(VK_MENU as i32) < 0
+                            && GetAsyncKeyState(VK_SHIFT as i32) < 0
+                    };
+                if is_right_ctrl_escape || is_chord_escape {
+                    if pressed {
+                        HOOK_ACTIVE.store(false, Ordering::Release);
+                        if let Some(tx) = EVENT_TX.get() {
+                            let _ = tx.send(HookEvent::Escaped);
+                        }
+                    }
+                    return 1;
+                }
+
+                if let Some(hid) = vk_to_hid(kb.vkCode, (kb.flags & LLKHF_EXTENDED) != 0) {
+                    if let Some(tx) = EVENT_TX.get() {
+                        let _ = tx.send(HookEvent::Key {
+                            hid_usage: hid,
+                            pressed,
+                        });
+                    }
+                    return 1;
+                }
+            }
+        }
+        unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
+    }
+
+    const fn vk_to_hid(vk: u32, extended: bool) -> Option<u32> {
+        match vk {
+            0x41..=0x5A => Some(0x04 + (vk - 0x41)),          // A..Z
+            0x31..=0x39 => Some(0x1E + (vk - 0x31)),          // 1..9
+            0x30 => Some(0x27),                               // 0
+            0x0D => Some(if extended { 0x58 } else { 0x28 }), // Enter / NumpadEnter
+            0x1B => Some(0x29),                               // Escape
+            0x08 => Some(0x2A),                               // Backspace
+            0x09 => Some(0x2B),                               // Tab
+            0x20 => Some(0x2C),                               // Space
+            0xBD => Some(0x2D),                               // -
+            0xBB => Some(0x2E),                               // =
+            0xDB => Some(0x2F),                               // [
+            0xDD => Some(0x30),                               // ]
+            0xDC => Some(0x31),                               // backslash
+            0xBA => Some(0x33),                               // ;
+            0xDE => Some(0x34),                               // '
+            0xC0 => Some(0x35),                               // `
+            0xBC => Some(0x36),                               // ,
+            0xBE => Some(0x37),                               // .
+            0xBF => Some(0x38),                               // /
+            0x14 => Some(0x39),                               // CapsLock
+            0x70..=0x7B => Some(0x3A + (vk - 0x70)),          // F1..F12
+            0x2C => Some(0x46),                               // PrintScreen
+            0x91 => Some(0x47),                               // ScrollLock
+            0x13 => Some(0x48),                               // Pause
+            0x2D => Some(0x49),                               // Insert
+            0x24 => Some(0x4A),                               // Home
+            0x21 => Some(0x4B),                               // PageUp
+            0x2E => Some(0x4C),                               // Delete
+            0x23 => Some(0x4D),                               // End
+            0x22 => Some(0x4E),                               // PageDown
+            0x27 => Some(0x4F),                               // Right
+            0x25 => Some(0x50),                               // Left
+            0x28 => Some(0x51),                               // Down
+            0x26 => Some(0x52),                               // Up
+            0x90 => Some(0x53),                               // NumLock
+            0x6F => Some(0x54),                               // NumpadDivide
+            0x6A => Some(0x55),                               // NumpadMultiply
+            0x6D => Some(0x56),                               // NumpadSubtract
+            0x6B => Some(0x57),                               // NumpadAdd
+            0x61..=0x69 => Some(0x59 + (vk - 0x61)),          // Numpad 1..9
+            0x60 => Some(0x62),                               // Numpad 0
+            0x6E => Some(0x63),                               // NumpadDecimal
+            0xA2 => Some(0xE0),                               // LCtrl
+            0xA0 => Some(0xE1),                               // LShift
+            0xA4 => Some(0xE2),                               // LAlt
+            0x5B => Some(0xE3),                               // LWin
+            0xA3 => Some(0xE4),                               // RCtrl
+            0xA1 => Some(0xE5),                               // RShift
+            0xA5 => Some(0xE6),                               // RAlt
+            0x5C => Some(0xE7),                               // RWin
+            _ => None,
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use imp::{
+    HookEvent, clipboard_sequence_number, init_keyboard_hook, keyboard_hook_status,
+    read_clipboard_text, set_keyboard_capture, set_webview_pid, write_clipboard_text,
+};
+
+#[cfg(not(windows))]
+mod imp {
+    #[derive(Debug, Clone, Copy)]
+    pub enum HookEvent {
+        Key { hid_usage: u32, pressed: bool },
+        Escaped,
+    }
+    pub fn clipboard_sequence_number() -> u32 {
+        0
+    }
+    pub fn read_clipboard_text() -> Option<String> {
+        None
+    }
+    pub fn write_clipboard_text(_text: &str) -> Result<(), String> {
+        Ok(())
+    }
+    pub fn init_keyboard_hook() -> tokio::sync::mpsc::UnboundedReceiver<HookEvent> {
+        tokio::sync::mpsc::unbounded_channel().1
+    }
+    pub fn set_keyboard_capture(_enabled: bool, _escape_mode: &str) {}
+    pub fn set_webview_pid(_pid: u32) {}
+    pub fn keyboard_hook_status() -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+pub use imp::{
+    HookEvent, clipboard_sequence_number, init_keyboard_hook, keyboard_hook_status,
+    read_clipboard_text, set_keyboard_capture, set_webview_pid, write_clipboard_text,
+};

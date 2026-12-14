@@ -159,6 +159,22 @@ async fn execute_management_rpc(
             let list = core.handle_remote_sessions_list(&req.peer).await?;
             Ok(LocalResponse::new(local_response::Kind::Sessions(list)))
         }
+        local_request::Kind::SubscribeVideo(req) => {
+            let rx = core
+                .subscribe_video(&req.target_host, &req.session_id)
+                .await?;
+            let bridge =
+                crate::video_bridge::spawn_video_bridge(rx, core.subscribe_shutdown()).await?;
+            Ok(LocalResponse::new(local_response::Kind::VideoBridge(
+                bridge,
+            )))
+        }
+        local_request::Kind::HostPendingConfirmations(_)
+        | local_request::Kind::HostRespondConfirmation(_)
+        | local_request::Kind::HostPtyEvents(_) => Ok(LocalResponse::error(
+            ErrorCode::Unsupported,
+            "host confirmation and PTY event RPCs are served by the host IPC endpoint",
+        )),
         local_request::Kind::OpenStream(_) | local_request::Kind::Shutdown(_) => {
             unreachable!("handled before execute_management_rpc")
         }
@@ -172,6 +188,10 @@ async fn handle_open_stream(
     req: OpenStreamRequest,
 ) {
     let stream_type = match req.parsed_stream_type() {
+        Ok(StreamType::Input) => {
+            handle_open_input_stream(core, ipc_stream, rx_buf, req).await;
+            return;
+        }
         Ok(st) if is_bidirectional_proxy_stream(st) => st,
         Ok(st) => {
             let err = ClientError::UnsupportedStreamType(st);
@@ -199,6 +219,7 @@ async fn handle_open_stream(
         LocalResponse::new(local_response::Kind::StreamOpened(StreamOpenedResponse {
             stream_id: accepted.stream_id,
             welcome: Some(pooled.welcome().clone()),
+            detail: accepted.detail,
         }));
     if write_ipc_frame(&mut ipc_stream, &LocalIpcFrame::Response(opened_resp))
         .await
@@ -208,6 +229,78 @@ async fn handle_open_stream(
     }
 
     proxy_bidirectional_stream(core, stream_type, ipc_stream, rx_buf, quic_stream).await;
+}
+
+async fn handle_open_input_stream(
+    core: Arc<DaemonCore>,
+    mut ipc_stream: IpcStream,
+    mut rx_buf: BytesMut,
+    req: OpenStreamRequest,
+) {
+    use prost::Message;
+    let Ok(header) =
+        natmux_proto::wire::input::InputStreamHeader::decode(req.open_payload.as_slice())
+    else {
+        let _ = send_error(
+            &mut ipc_stream,
+            ErrorCode::InvalidArgument,
+            "invalid InputStreamHeader payload",
+        )
+        .await;
+        return;
+    };
+
+    let (pooled, mut quic_send) = match core
+        .open_input_stream(&req.target_host, &header.session_id)
+        .await
+    {
+        Ok(pair) => pair,
+        Err(err) => {
+            let _ = send_error(&mut ipc_stream, err.error_code(), err.to_string()).await;
+            return;
+        }
+    };
+
+    let opened_resp =
+        LocalResponse::new(local_response::Kind::StreamOpened(StreamOpenedResponse {
+            stream_id: 0,
+            welcome: Some(pooled.welcome().clone()),
+            detail: String::new(),
+        }));
+    if write_ipc_frame(&mut ipc_stream, &LocalIpcFrame::Response(opened_resp))
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    let max_frame_size = StreamType::Input.max_frame_size();
+    let decoder = FrameDecoder::for_stream(StreamType::Input);
+    let mut shutdown_rx = core.subscribe_shutdown();
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            frame_res = read_raw_frame(&mut ipc_stream, &decoder, &mut rx_buf) => {
+                match frame_res {
+                    Ok(Some(frame)) => {
+                        let Ok(encoded) = encode_frame_bytes(frame.tag, &frame.payload, max_frame_size) else {
+                            break;
+                        };
+                        if quic_send.send_encoded(&encoded).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) | Err(_) => break,
+                }
+            }
+        }
+    }
+    let _ = quic_send.finish();
 }
 
 async fn proxy_bidirectional_stream(

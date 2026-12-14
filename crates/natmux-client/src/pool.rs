@@ -6,16 +6,18 @@ use std::time::Duration;
 
 use iroh::{EndpointAddr, EndpointId, RelayUrl, TransportAddr};
 use natmux_net::{
-    ClientHandshakeOptions, ClientState, ConnectionStatsSummary, FramedBiStream, NatmuxConnection,
-    NatmuxEndpoint, PairingTicket, PersonalAccount, SavedPeer, client_handshake_with_options,
-    merge_account_peers,
+    ClientHandshakeOptions, ClientState, ConnectionStatsSummary, FramedBiStream, FramedRecvStream,
+    FramedSendStream, NatmuxConnection, NatmuxEndpoint, PairingTicket, PersonalAccount, SavedPeer,
+    client_handshake_with_options, merge_account_peers,
 };
 use natmux_proto::wire::control::{AccountPeerRecord, OpenAccepted, OpenRejected, Welcome};
+use natmux_proto::wire::input::{InputFrame, InputStreamHeader};
 use natmux_proto::wire::local_ipc::{PairByPasswordRequest, PairResponse};
 use natmux_proto::wire::pty::{PtyFrame, PtySessionsList};
+use natmux_proto::wire::video::{VideoFrame, VideoFrameChunk};
 use natmux_proto::{ErrorCode, ProtoError, StreamType};
 use prost::Message;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, Notify, RwLock, mpsc};
 use tracing::debug;
 
 use crate::error::ClientError;
@@ -31,6 +33,8 @@ pub struct PooledHostConn {
     welcome: Welcome,
     // Keep the Control bidirectional stream open for the connection lifetime; dropping it sends FIN/STOP_SENDING.
     _control_stream: Mutex<FramedBiStream>,
+    video_routes: Arc<Mutex<HashMap<String, mpsc::Sender<VideoFrameChunk>>>>,
+    video_routes_notify: Arc<Notify>,
 }
 
 impl PooledHostConn {
@@ -39,7 +43,34 @@ impl PooledHostConn {
             connection,
             welcome,
             _control_stream: Mutex::new(control_stream),
+            video_routes: Arc::new(Mutex::new(HashMap::new())),
+            video_routes_notify: Arc::new(Notify::new()),
         }
+    }
+
+    /// Registers a bounded (`capacity = 2`) receiver for inbound `Video` frames of `session_id`.
+    pub async fn subscribe_video(&self, session_id: &str) -> mpsc::Receiver<VideoFrameChunk> {
+        let (tx, rx) = mpsc::channel(2);
+        {
+            let mut guard = self.video_routes.lock().await;
+            guard.insert(session_id.to_owned(), tx);
+        }
+        self.video_routes_notify.notify_waiters();
+        rx
+    }
+
+    /// Opens a unidirectional `Input` stream bound to `session_id`.
+    pub async fn open_input_stream(
+        &self,
+        session_id: &str,
+    ) -> Result<FramedSendStream, ClientError> {
+        let mut send = self.connection.open_uni_stream(StreamType::Input).await?;
+        let header = InputFrame::Header(InputStreamHeader {
+            session_id: session_id.to_owned(),
+        })
+        .encode_to_bytes()?;
+        send.send_encoded(&header).await?;
+        Ok(send)
     }
 
     /// Returns `true` if the underlying QUIC connection has not closed.
@@ -553,6 +584,12 @@ impl ConnectionPool {
         let endpoint_id = conn.remote_id();
         let stable_id = conn.stable_id();
         let pooled = Arc::new(PooledHostConn::new(conn.clone(), welcome, control_stream));
+        let video_routes = Arc::clone(&pooled.video_routes);
+        let video_notify = Arc::clone(&pooled.video_routes_notify);
+        let uni_conn = conn.clone();
+        tokio::spawn(async move {
+            pump_inbound_uni_streams(uni_conn, video_routes, video_notify).await;
+        });
 
         let previous = {
             let mut guard = self.conns.write().await;
@@ -626,6 +663,83 @@ impl ConnectionPool {
         }
         Ok(())
     }
+}
+
+async fn pump_inbound_uni_streams(
+    conn: NatmuxConnection,
+    video_routes: Arc<Mutex<HashMap<String, mpsc::Sender<VideoFrameChunk>>>>,
+    video_notify: Arc<Notify>,
+) {
+    loop {
+        let mut recv = match conn.accept_uni_stream().await {
+            Ok(stream) => stream,
+            Err(_) => break,
+        };
+        if recv.stream_type() != StreamType::Video {
+            let _ = recv.stop(ErrorCode::Unsupported);
+            continue;
+        }
+        let routes = Arc::clone(&video_routes);
+        let notify = Arc::clone(&video_notify);
+        tokio::spawn(async move {
+            let _ = route_video_uni_stream(&mut recv, routes, notify).await;
+        });
+    }
+}
+
+async fn route_video_uni_stream(
+    recv: &mut FramedRecvStream,
+    video_routes: Arc<Mutex<HashMap<String, mpsc::Sender<VideoFrameChunk>>>>,
+    video_notify: Arc<Notify>,
+) -> Result<(), ClientError> {
+    let Some(first_raw) = recv.recv_raw().await? else {
+        return Ok(());
+    };
+    let VideoFrame::Header(header) = VideoFrame::from_raw(first_raw)? else {
+        let _ = recv.stop(ErrorCode::InvalidArgument);
+        return Ok(());
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let tx = loop {
+        let notified = video_notify.notified();
+        if let Some(tx) = {
+            let guard = video_routes.lock().await;
+            guard.get(&header.session_id).cloned()
+        } {
+            break Some(tx);
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break None;
+        }
+        if tokio::time::timeout(deadline - now, notified)
+            .await
+            .is_err()
+        {
+            break None;
+        }
+    };
+    let Some(tx) = tx else {
+        let _ = recv.stop(ErrorCode::NotFound);
+        return Ok(());
+    };
+
+    while let Some(raw) = recv.recv_raw().await? {
+        match VideoFrame::from_raw(raw)? {
+            VideoFrame::Frame(chunk) => match tx.try_send(chunk) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    // Drop frame under backpressure to keep glass-to-glass latency bounded.
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => break,
+            },
+            VideoFrame::Close => break,
+            VideoFrame::Header(_) => {}
+        }
+    }
+    let mut guard = video_routes.lock().await;
+    guard.remove(&header.session_id);
+    Ok(())
 }
 
 async fn open_and_await_accept(

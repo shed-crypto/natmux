@@ -1,0 +1,706 @@
+import { useEffect, useRef, useState } from "react";
+import { api, CODE_TO_HID, type ScreenEvent, type ScreenSession, type ScreenSources } from "../api/tauri";
+
+interface Props {
+  targetHost: string;
+}
+
+function initWebGL2(gl: WebGL2RenderingContext, nearest: boolean) {
+  const vsSrc = `#version 300 es
+    in vec2 a_pos;
+    out vec2 v_uv;
+    void main() {
+      v_uv = vec2((a_pos.x + 1.0) * 0.5, 1.0 - (a_pos.y + 1.0) * 0.5);
+      gl_Position = vec4(a_pos, 0.0, 1.0);
+    }`;
+  const fsSrc = `#version 300 es
+    precision mediump float;
+    in vec2 v_uv;
+    uniform sampler2D u_tex;
+    out vec4 outColor;
+    void main() {
+      outColor = texture(u_tex, v_uv);
+    }`;
+
+  const compile = (type: number, src: string) => {
+    const s = gl.createShader(type)!;
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+      throw new Error(gl.getShaderInfoLog(s) || "shader compile error");
+    }
+    return s;
+  };
+  const prog = gl.createProgram()!;
+  gl.attachShader(prog, compile(gl.VERTEX_SHADER, vsSrc));
+  gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fsSrc));
+  gl.linkProgram(prog);
+  gl.useProgram(prog);
+
+  const vbo = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+  const loc = gl.getAttribLocation(prog, "a_pos");
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  const filter = nearest ? gl.NEAREST : gl.LINEAR;
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+}
+
+type EscapeMode = "right_ctrl" | "ctrl_alt_shift_z";
+type TopBarMode = "hover_delay" | "always" | "hidden";
+
+function rgbaBase64ToDataUrl(b64: string, width: number, height: number): string {
+  const bin = atob(b64);
+  const bytes = new Uint8ClampedArray(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  const c = document.createElement("canvas");
+  c.width = width;
+  c.height = height;
+  const ctx = c.getContext("2d");
+  if (ctx) {
+    ctx.putImageData(new ImageData(bytes, width, height), 0, 0);
+  }
+  return c.toDataURL();
+}
+
+type CursorImg = { url: string; hx: number; hy: number; w: number; h: number };
+
+export function ScreenViewer({ targetHost }: Props) {
+  const stageRef = useRef<HTMLDivElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const [sources, setSources] = useState<ScreenSources>({ monitors: [], windows: [] });
+  const [selectedSource, setSelectedSource] = useState("monitor:monitor:0");
+  const [session, setSession] = useState<ScreenSession | null>(null);
+  const [fps, setFps] = useState(0);
+  const [resLabel, setResLabel] = useState("-");
+  const [error, setError] = useState<string | null>(null);
+  const [clipboardSync, setClipboardSync] = useState(true);
+  const [sharp1to1, setSharp1to1] = useState(true);
+  const [captureKeys, setCaptureKeys] = useState(false);
+  const [escapeMode, setEscapeMode] = useState<EscapeMode>("right_ctrl");
+  const [topBarMode, setTopBarMode] = useState<TopBarMode>("hover_delay");
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [topBarVisible, setTopBarVisible] = useState(false);
+  const [cursorVis, setCursorVis] = useState(true);
+  const [cursorPos, setCursorPos] = useState({ x: 0, y: 0 });
+  const [cursorImg, setCursorImg] = useState<CursorImg | null>(null);
+  const [frameSize, setFrameSize] = useState({ w: 0, h: 0 });
+  const [stageSize, setStageSize] = useState({ w: 0, h: 0 });
+  const cursorElRef = useRef<HTMLImageElement>(null);
+  const cursorImgRef = useRef<CursorImg | null>(null);
+  cursorImgRef.current = cursorImg;
+  const cssScaleRef = useRef(1);
+
+  const cursorCacheRef = useRef<Map<number, CursorImg>>(new Map());
+  const lastMouseSentAt = useRef(0);
+  const lockSyncPendingRef = useRef(false);
+  const hoverTimerRef = useRef<number | null>(null);
+  const hideTimerRef = useRef<number | null>(null);
+  const sharp1to1Ref = useRef(sharp1to1);
+  sharp1to1Ref.current = sharp1to1;
+  const keyChainRef = useRef<Promise<void>>(Promise.resolve());
+
+  const enqueueKey = (hid: number, pressed: boolean) => {
+    keyChainRef.current = keyChainRef.current
+      .then(() => api.sendInputKey(hid, pressed))
+      .catch(() => {});
+  };
+
+  const syncLockStateIfPending = (e: {
+    getModifierState: (key: "CapsLock" | "NumLock" | "ScrollLock") => boolean;
+  }) => {
+    if (!lockSyncPendingRef.current || !session?.allow_control) return;
+    lockSyncPendingRef.current = false;
+    void api.sendInputLockState(
+      e.getModifierState("CapsLock"),
+      e.getModifierState("NumLock"),
+      e.getModifierState("ScrollLock"),
+    );
+  };
+
+  const refreshSources = async () => {
+    try {
+      setError(null);
+      const list = await api.listScreenSources(targetHost);
+      setSources(list);
+      if (list.monitors.length > 0 && !selectedSource) {
+        setSelectedSource(`monitor:${list.monitors[0].id}`);
+      }
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  useEffect(() => {
+    refreshSources();
+    const onFs = () => setIsFullscreen(document.fullscreenElement === stageRef.current);
+    const onWinBlur = () => {
+      setCaptureKeys(false);
+      void api.sendInputReleaseAll();
+    };
+    document.addEventListener("fullscreenchange", onFs);
+    window.addEventListener("blur", onWinBlur);
+    const unlistenEsc = api.onKeyboardCaptureReleased(() => {
+      setCaptureKeys(false);
+      if (document.fullscreenElement) {
+        void document.exitFullscreen().catch(() => {});
+      }
+    });
+    const unlistenScreen = api.onScreenEvent((ev: ScreenEvent) => {
+      if (ev.kind === "cursor_visibility") setCursorVis(ev.visible);
+      else if (ev.kind === "cursor_pos") setCursorPos({ x: ev.x, y: ev.y });
+      else if (ev.kind === "cursor_shape") {
+        let cached = cursorCacheRef.current.get(ev.cursor_id);
+        if (!cached && ev.rgba_base64) {
+          cached = {
+            url: rgbaBase64ToDataUrl(ev.rgba_base64, ev.width, ev.height),
+            hx: ev.hotspot_x,
+            hy: ev.hotspot_y,
+            w: ev.width,
+            h: ev.height,
+          };
+          cursorCacheRef.current.set(ev.cursor_id, cached);
+        }
+        if (cached) setCursorImg(cached);
+      } else if (ev.kind === "stopped") {
+        setSession(null);
+        setError(`Screen session stopped: ${ev.reason}`);
+      }
+    });
+    return () => {
+      document.removeEventListener("fullscreenchange", onFs);
+      window.removeEventListener("blur", onWinBlur);
+      void unlistenEsc.then((u) => u());
+      void unlistenScreen.then((u) => u());
+      void api.setKeyboardCapture(false, "right_ctrl");
+      void api.stopClipboardSync();
+      void api.stopScreenSession();
+    };
+  }, [targetHost]);
+
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver((entries) => {
+      const r = entries[0]?.contentRect;
+      if (r) setStageSize({ w: r.width, h: r.height });
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  useEffect(() => {
+    void api
+      .setKeyboardCapture(!!session && !!session.allow_control && captureKeys, escapeMode)
+      .catch((e) => setError(String(e)));
+  }, [session, captureKeys, escapeMode]);
+
+  useEffect(() => {
+    if (!session) return;
+    if (clipboardSync) {
+      void api.startClipboardSync(targetHost);
+    } else {
+      void api.stopClipboardSync();
+    }
+  }, [session, clipboardSync, targetHost]);
+
+  useEffect(() => {
+    if (!session) return;
+    if (sharp1to1) {
+      void api.screenViewportUpdate(3840, 2160);
+    } else if (stageRef.current) {
+      const rect = stageRef.current.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      void api.screenViewportUpdate(
+        Math.max(320, Math.round(rect.width * dpr)),
+        Math.max(240, Math.round(rect.height * dpr)),
+      );
+    }
+  }, [sharp1to1, session]);
+
+  useEffect(() => {
+    if (!session) return;
+    let active = true;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const gl = canvas.getContext("webgl2", { alpha: false, desynchronized: true });
+    if (!gl) {
+      setError("WebGL2 unavailable in WebView2");
+      return;
+    }
+    initWebGL2(gl, false);
+
+    let configuredW = session.width;
+    let configuredH = session.height;
+    const allocTex = (w: number, h: number) => {
+      canvas.width = w;
+      canvas.height = h;
+      gl.viewport(0, 0, w, h);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      setResLabel(`${w}x${h}`);
+      setFrameSize({ w, h });
+    };
+    allocTex(configuredW, configuredH);
+
+    let framesThisSec = 0;
+    const fpsTimer = window.setInterval(() => {
+      setFps(framesThisSec);
+      framesThisSec = 0;
+    }, 1000);
+
+    let needKeyframe = true;
+    const decoder = new VideoDecoder({
+      output(frame) {
+        try {
+          if (frame.displayWidth !== configuredW || frame.displayHeight !== configuredH) {
+            configuredW = frame.displayWidth;
+            configuredH = frame.displayHeight;
+            allocTex(configuredW, configuredH);
+          }
+          gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, frame);
+          gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+          framesThisSec += 1;
+        } finally {
+          frame.close();
+        }
+      },
+      error() {
+        needKeyframe = true;
+        void api.screenRequestKeyframe();
+      },
+    });
+
+    const configureDecoder = (w: number, h: number) => {
+      decoder.configure({
+        codec: "avc1.640028",
+        codedWidth: w,
+        codedHeight: h,
+        optimizeForLatency: true,
+        hardwareAcceleration: "prefer-hardware",
+      });
+    };
+    configureDecoder(configuredW, configuredH);
+
+    const ws = new WebSocket(`${session.ws_url}?token=${session.token}`);
+    ws.binaryType = "arraybuffer";
+    ws.onmessage = (ev) => {
+      if (!active || !(ev.data instanceof ArrayBuffer) || ev.data.byteLength <= 17) return;
+      const view = new DataView(ev.data);
+      const ptsUs = Number(view.getBigUint64(0, true));
+      const w = view.getUint32(8, true);
+      const h = view.getUint32(12, true);
+      const isKey = (view.getUint8(16) & 1) !== 0;
+      if (needKeyframe && !isKey) return;
+      needKeyframe = false;
+      if (w !== configuredW || h !== configuredH) {
+        configuredW = w;
+        configuredH = h;
+        allocTex(w, h);
+        configureDecoder(w, h);
+      }
+      const annexB = new Uint8Array(ev.data, 17);
+      decoder.decode(
+        new EncodedVideoChunk({
+          type: isKey ? "key" : "delta",
+          timestamp: ptsUs,
+          data: annexB,
+        }),
+      );
+    };
+
+    const ro = new ResizeObserver((entries) => {
+      if (sharp1to1Ref.current) return;
+      const rect = entries[0]?.contentRect;
+      if (rect) {
+        const dpr = window.devicePixelRatio || 1;
+        void api.screenViewportUpdate(
+          Math.max(320, Math.round(rect.width * dpr)),
+          Math.max(240, Math.round(rect.height * dpr)),
+        );
+      }
+    });
+    if (stageRef.current) ro.observe(stageRef.current);
+
+    return () => {
+      active = false;
+      window.clearInterval(fpsTimer);
+      ro.disconnect();
+      ws.close();
+      try {
+        decoder.close();
+      } catch {}
+    };
+  }, [session, targetHost]);
+
+  const startSessionFor = async (sourceStr: string) => {
+    try {
+      setError(null);
+      setSelectedSource(sourceStr);
+      const colonIdx = sourceStr.indexOf(":");
+      const kind = sourceStr.slice(0, colonIdx);
+      const id = sourceStr.slice(colonIdx + 1);
+      const rect = stageRef.current?.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      const vw = sharp1to1 ? 3840 : Math.max(640, Math.round((rect?.width ?? 1280) * dpr));
+      const vh = sharp1to1 ? 2160 : Math.max(360, Math.round((rect?.height ?? 720) * dpr));
+      const s = await api.startScreenSession(targetHost, kind, id, vw, vh);
+      setSession(s);
+      canvasRef.current?.focus();
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const startSession = () => startSessionFor(selectedSource);
+
+  const stopSession = async () => {
+    setCaptureKeys(false);
+    await api.stopClipboardSync();
+    await api.stopScreenSession();
+    setSession(null);
+  };
+
+  const exitCaptureAndFullscreen = () => {
+    setCaptureKeys(false);
+    if (document.fullscreenElement) {
+      void document.exitFullscreen().catch(() => {});
+    }
+  };
+
+  const handleStageMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    if ((!isFullscreen && !captureKeys) || topBarMode !== "hover_delay") return;
+    const rect = stageRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const relY = e.clientY - rect.top;
+    if (relY <= 8) {
+      if (hideTimerRef.current !== null) {
+        window.clearTimeout(hideTimerRef.current);
+        hideTimerRef.current = null;
+      }
+      if (!topBarVisible && hoverTimerRef.current === null) {
+        hoverTimerRef.current = window.setTimeout(() => {
+          hoverTimerRef.current = null;
+          setTopBarVisible(true);
+        }, 600);
+      }
+    } else if (hoverTimerRef.current !== null) {
+      window.clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = null;
+    }
+  };
+
+  const sendCombo = async (codes: number[]) => {
+    if (!session?.allow_control) return;
+    for (const c of codes) await api.sendInputKey(c, true);
+    for (const c of [...codes].reverse()) await api.sendInputKey(c, false);
+  };
+
+  const updateLocalCursor = (clientX: number, clientY: number) => {
+    const el = cursorElRef.current;
+    const img = cursorImgRef.current;
+    const stage = stageRef.current;
+    if (!el || !img || !stage) return;
+    const sRect = stage.getBoundingClientRect();
+    const sc = cssScaleRef.current;
+    const x = clientX - sRect.left - img.hx * sc;
+    const y = clientY - sRect.top - img.hy * sc;
+    el.style.transform = `translate(${x}px, ${y}px)`;
+  };
+
+  const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (session?.allow_control) updateLocalCursor(e.clientX, e.clientY);
+    if (!session?.allow_control || !canvasRef.current) return;
+    const now = performance.now();
+    if (now - lastMouseSentAt.current < 8) return;
+    lastMouseSentAt.current = now;
+    const rect = canvasRef.current.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const xn = Math.max(0, Math.min(65535, Math.round(((e.clientX - rect.left) / rect.width) * 65535)));
+    const yn = Math.max(0, Math.min(65535, Math.round(((e.clientY - rect.top) / rect.height) * 65535)));
+    void api.sendInputMouseAbs(xn, yn);
+  };
+
+  const mapButton = (btn: number) => (btn === 0 ? 1 : btn === 2 ? 2 : btn === 1 ? 3 : btn + 1);
+
+  const showOverlayTopBar =
+    (isFullscreen || captureKeys) &&
+    (topBarMode === "always" || (topBarMode === "hover_delay" && topBarVisible));
+
+  const dpr = window.devicePixelRatio || 1;
+  let canvasStyle: React.CSSProperties = {};
+  let cssScale = 1;
+  if (frameSize.w > 0 && stageSize.w > 0 && stageSize.h > 0) {
+    const s = Math.min(
+      (stageSize.w * dpr) / frameSize.w,
+      (stageSize.h * dpr) / frameSize.h,
+    );
+    const cssW = Math.max(1, Math.round(frameSize.w * s)) / dpr;
+    const cssH = Math.max(1, Math.round(frameSize.h * s)) / dpr;
+    canvasStyle = { width: `${cssW}px`, height: `${cssH}px` };
+    cssScale = cssW / frameSize.w;
+  }
+  cssScaleRef.current = cssScale;
+
+  const escapeLabel = escapeMode === "right_ctrl" ? "Правий Ctrl" : "Ctrl+Alt+Shift+Z";
+
+  return (
+    <>
+      <div className="toolbar">
+        {sources.monitors.map((m, idx) => {
+          const val = `monitor:${m.id}`;
+          const active = selectedSource === val && !!session;
+          return (
+            <button
+              key={m.id}
+              className={`btn ${active ? "primary" : ""}`}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => startSessionFor(val)}
+              title={`${m.name} (${m.width}x${m.height})`}
+            >
+              Екран {idx + 1} ({m.width}×{m.height})
+            </button>
+          );
+        })}
+        <select
+          className="select"
+          value={selectedSource}
+          onChange={(e) => setSelectedSource(e.target.value)}
+          disabled={!!session}
+        >
+          {sources.monitors.map((m) => (
+            <option key={m.id} value={`monitor:${m.id}`}>
+              Монітор: {m.name} ({m.width}×{m.height}){m.is_primary ? " *" : ""}
+            </option>
+          ))}
+          {sources.windows.map((w) => (
+            <option key={w.id} value={`window:${w.id}`}>
+              Вікно (перегляд): {w.title} [{w.process_name}]
+            </option>
+          ))}
+        </select>
+        <button className="btn" onClick={refreshSources} disabled={!!session}>
+          Оновити
+        </button>
+        {!session ? (
+          <button className="btn primary" onClick={startSession}>
+            Підключити
+          </button>
+        ) : (
+          <button className="btn danger" onClick={stopSession}>
+            Від&apos;єднати
+          </button>
+        )}
+        <span className="sep" />
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={sharp1to1}
+            onChange={(e) => setSharp1to1(e.target.checked)}
+          />
+          1:1 чітко
+        </label>
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={clipboardSync}
+            onChange={(e) => setClipboardSync(e.target.checked)}
+          />
+          Буфер
+        </label>
+        <button
+          className={`btn ${captureKeys ? "primary" : ""}`}
+          disabled={!session?.allow_control}
+          title={`Повне перехоплення Win / Alt+Tab. Вихід: ${escapeLabel}`}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => {
+            const next = !captureKeys;
+            setCaptureKeys(next);
+            if (next) canvasRef.current?.focus();
+          }}
+        >
+          {captureKeys ? "Клавіші захоплено" : "Захопити клавіші"}
+        </button>
+        <select
+          className="select"
+          value={escapeMode}
+          onChange={(e) => setEscapeMode(e.target.value as EscapeMode)}
+          title="Клавіша виходу із захоплення"
+        >
+          <option value="right_ctrl">Вихід: Правий Ctrl</option>
+          <option value="ctrl_alt_shift_z">Вихід: Ctrl+Alt+Shift+Z</option>
+        </select>
+        <select
+          className="select"
+          value={topBarMode}
+          onChange={(e) => setTopBarMode(e.target.value as TopBarMode)}
+          title="Режим верхньої панелі у Fullscreen / Захопленні"
+        >
+          <option value="hover_delay">Панель: утримання зверху</option>
+          <option value="always">Панель: постійна</option>
+          <option value="hidden">Панель: прихована</option>
+        </select>
+        <button
+          className="btn"
+          disabled={!session?.allow_control}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => sendCombo([0xe3])}
+        >
+          Win
+        </button>
+        <button
+          className="btn"
+          disabled={!session?.allow_control}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => sendCombo([0xe2, 0x2b])}
+        >
+          Alt+Tab
+        </button>
+        <button
+          className="btn"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => {
+            void stageRef.current?.requestFullscreen?.()?.then(() => {
+              const kb = (navigator as { keyboard?: { lock?: (keys?: string[]) => Promise<void> } })
+                .keyboard;
+              void kb?.lock?.(["Escape"]).catch(() => {});
+              canvasRef.current?.focus();
+            });
+          }}
+        >
+          На весь екран
+        </button>
+        <span className="status-text">
+          {session ? `${resLabel} · ${fps} FPS · ${session.allow_control ? "керування" : "перегляд"}` : "очікування"}
+        </span>
+      </div>
+
+      {error && <div className="error-banner">{error}</div>}
+
+      <div
+        ref={stageRef}
+        className="screen-stage"
+        onMouseMove={handleStageMouseMove}
+      >
+        {showOverlayTopBar && (
+          <div
+            className="overlay-topbar"
+            onMouseEnter={() => {
+              if (hideTimerRef.current !== null) {
+                window.clearTimeout(hideTimerRef.current);
+                hideTimerRef.current = null;
+              }
+            }}
+            onMouseLeave={() => {
+              if (topBarMode === "hover_delay") {
+                hideTimerRef.current = window.setTimeout(() => {
+                  setTopBarVisible(false);
+                }, 300);
+              }
+            }}
+          >
+            {sources.monitors.map((m, idx) => (
+              <button
+                key={m.id}
+                className={`btn ${selectedSource === `monitor:${m.id}` ? "primary" : ""}`}
+                onClick={() => startSessionFor(`monitor:${m.id}`)}
+              >
+                Екран {idx + 1}
+              </button>
+            ))}
+            <span className="status-text">
+              {resLabel} · {fps} FPS · Вихід: {escapeLabel}
+            </span>
+            <button className="btn danger" onClick={exitCaptureAndFullscreen}>
+              Вийти з керування
+            </button>
+          </div>
+        )}
+        <canvas
+          ref={canvasRef}
+          className="screen-canvas"
+          tabIndex={0}
+          style={{
+            ...canvasStyle,
+            cursor: session && cursorVis && cursorImg ? "none" : undefined,
+          }}
+          onMouseMove={handleMouseMove}
+          onMouseDown={(e) => {
+            canvasRef.current?.focus();
+            syncLockStateIfPending(e);
+            if (session?.allow_control) void api.sendInputMouseButton(mapButton(e.button), true);
+          }}
+          onMouseUp={(e) => {
+            if (session?.allow_control) void api.sendInputMouseButton(mapButton(e.button), false);
+          }}
+          onWheel={(e) => {
+            if (session?.allow_control) {
+              void api.sendInputMouseWheel(Math.round(-e.deltaX), Math.round(-e.deltaY));
+            }
+          }}
+          onContextMenu={(e) => e.preventDefault()}
+          onKeyDown={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (!session?.allow_control || captureKeys) return;
+            syncLockStateIfPending(e);
+            const hid = CODE_TO_HID[e.code];
+            if (hid !== undefined) enqueueKey(hid, true);
+          }}
+          onKeyUp={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (!session?.allow_control || captureKeys) return;
+            const hid = CODE_TO_HID[e.code];
+            if (hid !== undefined) enqueueKey(hid, false);
+          }}
+          onBlur={() => {
+            if (session?.allow_control) void api.sendInputReleaseAll();
+          }}
+          onFocus={() => {
+            if (session?.allow_control) {
+              lockSyncPendingRef.current = true;
+            }
+          }}
+        />
+        {session && cursorVis && cursorImg && (
+          <img
+            ref={cursorElRef}
+            src={cursorImg.url}
+            alt=""
+            className="cursor-overlay"
+            style={{
+              width: `${cursorImg.w * cssScale}px`,
+              height: `${cursorImg.h * cssScale}px`,
+              left: 0,
+              top: 0,
+              ...(session.allow_control
+                ? {}
+                : {
+                    transform: `translate(${
+                      (canvasRef.current && stageRef.current
+                        ? canvasRef.current.getBoundingClientRect().left -
+                          stageRef.current.getBoundingClientRect().left
+                        : 0) +
+                      (cursorPos.x - cursorImg.hx) * cssScale
+                    }px, ${
+                      (canvasRef.current && stageRef.current
+                        ? canvasRef.current.getBoundingClientRect().top -
+                          stageRef.current.getBoundingClientRect().top
+                        : 0) +
+                      (cursorPos.y - cursorImg.hy) * cssScale
+                    }px)`,
+                  }),
+            }}
+          />
+        )}
+      </div>
+    </>
+  );
+}

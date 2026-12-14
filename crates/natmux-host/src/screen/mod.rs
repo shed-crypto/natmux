@@ -1,0 +1,1031 @@
+//! Screen capture, H.264 `smooth` streaming, cursor updates, and input injection subsystem.
+
+pub mod capture;
+pub mod encoder;
+pub mod input;
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use natmux_net::{FramedRecvStream, FramedSendStream, NatmuxConnection, ScreenConfig};
+use natmux_proto::ErrorCode;
+use natmux_proto::wire::control::{OpenAccepted, OpenRejected};
+use natmux_proto::wire::input::InputFrame;
+use natmux_proto::wire::screen::{
+    ScreenFrame, ScreenOpen, ScreenSnapshot, ScreenSourceRef, ScreenSourcesList, screen_open,
+};
+use tokio::sync::watch;
+use tracing::{debug, warn};
+
+use self::capture::{capture_snapshot_png, list_sources};
+use self::input::InputInjector;
+use crate::audit::{AuditEventKind, AuditLogger};
+use crate::error::HostError;
+
+/// Enables Per-Monitor DPI Awareness v2 on Windows so capture and mouse coordinates use physical pixels.
+pub fn enable_per_monitor_dpi_aware_v2() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::HiDpi::{
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+        };
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ActiveScreenSession {
+    session_id: String,
+    peer_id: String,
+    allow_control: bool,
+    monitor_rect: (i32, i32, u32, u32),
+    stop_tx: watch::Sender<bool>,
+}
+
+/// Host screen subsystem enforcing a single active screen session per host.
+#[derive(Clone)]
+pub struct ScreenSubsystem {
+    config: ScreenConfig,
+    audit: Option<AuditLogger>,
+    active: Arc<Mutex<Option<ActiveScreenSession>>>,
+    active_label: Arc<Mutex<Option<String>>>,
+    next_session_seq: Arc<AtomicU64>,
+}
+
+impl ScreenSubsystem {
+    /// Creates a new [`ScreenSubsystem`] with the given [`ScreenConfig`].
+    #[must_use]
+    pub fn new(config: ScreenConfig) -> Self {
+        Self {
+            config,
+            audit: None,
+            active: Arc::new(Mutex::new(None)),
+            active_label: Arc::new(Mutex::new(None)),
+            next_session_seq: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    /// Attaches an [`AuditLogger`] to record screen session start/stop events.
+    #[must_use]
+    pub fn with_audit(mut self, audit: AuditLogger) -> Self {
+        self.audit = Some(audit);
+        self
+    }
+
+    /// Returns a shared handle to the active screen label displayed in the host tray menu.
+    #[must_use]
+    pub fn active_label_handle(&self) -> Arc<Mutex<Option<String>>> {
+        Arc::clone(&self.active_label)
+    }
+
+    /// Forces any active screen session to stop (invoked from the Windows tray "Disconnect screen").
+    pub fn disconnect_active(&self) {
+        let stop_tx = {
+            let guard = self
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.as_ref().map(|s| s.stop_tx.clone())
+        };
+        if let Some(tx) = stop_tx {
+            let _ = tx.send(true);
+        }
+    }
+
+    /// Enumerates monitors and windows on the host.
+    pub fn list_sources(&self) -> Result<ScreenSourcesList, (ErrorCode, String)> {
+        list_sources()
+    }
+
+    /// Captures a single PNG screenshot of the specified monitor or window.
+    pub fn snapshot(
+        &self,
+        source: Option<&ScreenSourceRef>,
+    ) -> Result<ScreenSnapshot, (ErrorCode, String)> {
+        capture_snapshot_png(source)
+    }
+
+    /// Handles a bidirectional `Screen` control stream (`ListSources`, `Snapshot`, or `Start`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn handle_screen_stream(
+        &self,
+        stream_id: u64,
+        open: ScreenOpen,
+        peer_id: &str,
+        peer_name: &str,
+        conn: NatmuxConnection,
+        mut send: FramedSendStream,
+        mut recv: FramedRecvStream,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> Result<(), HostError> {
+        let Some(op) = open.op else {
+            send_screen_rejected(
+                &mut send,
+                ErrorCode::InvalidArgument,
+                "missing ScreenOpen.op",
+            )
+            .await?;
+            return Ok(());
+        };
+
+        match op {
+            screen_open::Op::ListSources(_) => {
+                match tokio::task::spawn_blocking(list_sources).await {
+                    Ok(Ok(sources)) => {
+                        send.send_encoded(
+                            &ScreenFrame::Accepted(OpenAccepted {
+                                stream_id,
+                                detail: "list_sources".to_owned(),
+                            })
+                            .encode_to_bytes()?,
+                        )
+                        .await?;
+                        send.send_encoded(&ScreenFrame::Sources(sources).encode_to_bytes()?)
+                            .await?;
+                        let _ = send.finish();
+                    }
+                    Ok(Err((code, msg))) => send_screen_rejected(&mut send, code, msg).await?,
+                    Err(err) => {
+                        send_screen_rejected(&mut send, ErrorCode::Internal, err.to_string())
+                            .await?;
+                    }
+                }
+                Ok(())
+            }
+            screen_open::Op::Snapshot(req) => {
+                let source = req.source;
+                match tokio::task::spawn_blocking(move || capture_snapshot_png(source.as_ref()))
+                    .await
+                {
+                    Ok(Ok(snap)) => {
+                        send.send_encoded(
+                            &ScreenFrame::Accepted(OpenAccepted {
+                                stream_id,
+                                detail: "snapshot".to_owned(),
+                            })
+                            .encode_to_bytes()?,
+                        )
+                        .await?;
+                        send.send_encoded(&ScreenFrame::Snapshot(snap).encode_to_bytes()?)
+                            .await?;
+                        let _ = send.finish();
+                    }
+                    Ok(Err((code, msg))) => send_screen_rejected(&mut send, code, msg).await?,
+                    Err(err) => {
+                        send_screen_rejected(&mut send, ErrorCode::Internal, err.to_string())
+                            .await?;
+                    }
+                }
+                Ok(())
+            }
+            screen_open::Op::Start(start_req) => {
+                self.run_live_screen_session(
+                    stream_id,
+                    start_req,
+                    peer_id,
+                    peer_name,
+                    conn,
+                    &mut send,
+                    &mut recv,
+                    &mut shutdown,
+                )
+                .await
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_live_screen_session(
+        &self,
+        stream_id: u64,
+        start_req: natmux_proto::wire::screen::ScreenStartRequest,
+        peer_id: &str,
+        peer_name: &str,
+        conn: NatmuxConnection,
+        send: &mut FramedSendStream,
+        recv: &mut FramedRecvStream,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<(), HostError> {
+        let session_seq = self.next_session_seq.fetch_add(1, Ordering::Relaxed);
+        let session_id = format!("scr-{session_seq}");
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let keyframe_requested = Arc::new(AtomicBool::new(false));
+
+        let source_kind = start_req
+            .source
+            .as_ref()
+            .and_then(|s| natmux_proto::wire::screen::ScreenSourceKind::try_from(s.kind).ok())
+            .unwrap_or(natmux_proto::wire::screen::ScreenSourceKind::Monitor);
+        let allow_control = source_kind != natmux_proto::wire::screen::ScreenSourceKind::Window;
+
+        // Enforce single active screen session per host. If the same peer is rapidly
+        // switching monitors/reconnecting while its previous session is still unwinding,
+        // signal it to stop and wait briefly before rejecting with Busy.
+        let mut already_active = true;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(600);
+        loop {
+            let same_peer_stop = {
+                let mut guard = self
+                    .active
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match guard.as_ref() {
+                    None => {
+                        *guard = Some(ActiveScreenSession {
+                            session_id: session_id.clone(),
+                            peer_id: peer_id.to_owned(),
+                            allow_control,
+                            monitor_rect: (0, 0, 1920, 1080),
+                            stop_tx: stop_tx.clone(),
+                        });
+                        already_active = false;
+                        None
+                    }
+                    Some(existing) if existing.peer_id == peer_id => Some(existing.stop_tx.clone()),
+                    Some(_) => None,
+                }
+            };
+            if !already_active {
+                break;
+            }
+            let Some(prev_stop) = same_peer_stop else {
+                break;
+            };
+            let _ = prev_stop.send(true);
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        if already_active {
+            send_screen_rejected(
+                send,
+                ErrorCode::Busy,
+                "an active screen session is already running on this host",
+            )
+            .await?;
+            return Ok(());
+        }
+        {
+            let mut label = self
+                .active_label
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *label = Some(format!("{peer_name} ({session_id})"));
+        }
+
+        struct SessionCleanup<'a> {
+            subsystem: &'a ScreenSubsystem,
+            session_id: String,
+            peer_id: String,
+            peer_name: String,
+        }
+        impl Drop for SessionCleanup<'_> {
+            fn drop(&mut self) {
+                let mut guard = self
+                    .subsystem
+                    .active
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if guard
+                    .as_ref()
+                    .is_some_and(|s| s.session_id == self.session_id)
+                {
+                    *guard = None;
+                }
+                let mut label = self
+                    .subsystem
+                    .active_label
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *label = None;
+                if let Some(audit) = &self.subsystem.audit {
+                    audit.record(
+                        Some(&self.peer_id),
+                        Some(&self.peer_name),
+                        AuditEventKind::StreamOpen {
+                            stream_type: "screen_stop".to_owned(),
+                            detail: self.session_id.clone(),
+                        },
+                    );
+                }
+            }
+        }
+        let _cleanup = SessionCleanup {
+            subsystem: self,
+            session_id: session_id.clone(),
+            peer_id: peer_id.to_owned(),
+            peer_name: peer_name.to_owned(),
+        };
+
+        #[cfg(not(windows))]
+        {
+            let _ = (
+                stream_id,
+                start_req,
+                conn,
+                recv,
+                shutdown,
+                stop_rx,
+                keyframe_notify,
+            );
+            send_screen_rejected(
+                send,
+                ErrorCode::NoEncoder,
+                "live screen streaming is only supported on Windows hosts in v0.3",
+            )
+            .await?;
+            return Ok(());
+        }
+
+        #[cfg(windows)]
+        {
+            win_session::run_windows_session(
+                self,
+                stream_id,
+                &session_id,
+                start_req,
+                allow_control,
+                peer_id,
+                peer_name,
+                conn,
+                send,
+                recv,
+                shutdown,
+                stop_tx,
+                stop_rx,
+                keyframe_requested,
+            )
+            .await
+        }
+    }
+
+    /// Handles an inbound unidirectional `Input` stream bound to an active screen `session_id`.
+    pub async fn handle_input_stream(
+        &self,
+        mut recv: FramedRecvStream,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> Result<(), HostError> {
+        let Some(first_raw) = recv.recv_raw().await? else {
+            return Ok(());
+        };
+        let InputFrame::Header(header) = InputFrame::from_raw(first_raw)? else {
+            warn!("Input stream rejected: missing InputStreamHeader");
+            let _ = recv.stop(ErrorCode::InvalidArgument);
+            return Ok(());
+        };
+
+        let (allow_control, monitor_rect) = {
+            let guard = self
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match guard.as_ref() {
+                Some(active) if active.session_id == header.session_id => {
+                    (active.allow_control, active.monitor_rect)
+                }
+                _ => {
+                    warn!(session_id = %header.session_id, "Input stream rejected: unknown or inactive screen session");
+                    let _ = recv.stop(ErrorCode::NotFound);
+                    return Ok(());
+                }
+            }
+        };
+
+        if !allow_control {
+            warn!(session_id = %header.session_id, "Input stream rejected: capture source is view-only");
+            let _ = recv.stop(ErrorCode::Forbidden);
+            return Ok(());
+        }
+
+        let mut injector = InputInjector::new();
+        loop {
+            tokio::select! {
+                biased;
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+                frame_res = recv.recv_raw() => {
+                    match frame_res {
+                        Ok(Some(raw)) => {
+                            let still_active = {
+                                let guard = self.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                                guard.as_ref().is_some_and(|s| s.session_id == header.session_id)
+                            };
+                            if !still_active {
+                                break;
+                            }
+                            let frame = InputFrame::from_raw(raw)?;
+                            let close = matches!(frame, InputFrame::Close);
+                            injector.apply(frame, monitor_rect);
+                            if close {
+                                break;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(err) => {
+                            debug!(error = %err, "Input stream ended");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        injector.release_all();
+        Ok(())
+    }
+}
+
+/// Sends a typed `ScreenFrame::Rejected` frame.
+pub async fn send_screen_rejected(
+    send: &mut FramedSendStream,
+    code: ErrorCode,
+    message: impl Into<String>,
+) -> Result<(), HostError> {
+    let rej = ScreenFrame::Rejected(OpenRejected {
+        code: code as u32,
+        message: message.into(),
+    });
+    send.send_encoded(&rej.encode_to_bytes()?).await?;
+    let _ = send.finish();
+    Ok(())
+}
+
+#[cfg(windows)]
+mod win_session {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use natmux_net::{FramedRecvStream, FramedSendStream, NatmuxConnection};
+    use natmux_proto::ErrorCode;
+    use natmux_proto::StreamType;
+    use natmux_proto::wire::control::OpenAccepted;
+    use natmux_proto::wire::screen::{
+        CursorPosition, ScreenFrame, ScreenSourceKind, ScreenStartRequest, ScreenStop,
+    };
+    use natmux_proto::wire::video::{VideoFrame, VideoFrameChunk, VideoStreamHeader};
+    use tokio::sync::{mpsc, watch};
+    use tracing::{debug, info, warn};
+    use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFShutdown, MFStartup};
+
+    use super::capture::{
+        DesktopCapturer, WindowCapturer, parse_hwnd, parse_monitor_index, sample_cursor,
+    };
+    use super::encoder::{BitrateController, H264Encoder, select_downscale_dimensions};
+    use super::{ScreenSubsystem, send_screen_rejected};
+    use crate::audit::AuditEventKind;
+    use crate::error::HostError;
+
+    struct MfGuard;
+    impl MfGuard {
+        fn init() -> Result<Self, String> {
+            unsafe { MFStartup(MF_VERSION, 0) }.map_err(|e| e.to_string())?;
+            Ok(Self)
+        }
+    }
+    impl Drop for MfGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = MFShutdown();
+            }
+        }
+    }
+
+    enum CaptureSource {
+        Desktop(DesktopCapturer),
+        Window(WindowCapturer),
+    }
+
+    type CaptureInitResult = Result<(u32, u32, (i32, i32, u32, u32), String), (ErrorCode, String)>;
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_windows_session(
+        subsystem: &ScreenSubsystem,
+        stream_id: u64,
+        session_id: &str,
+        start_req: ScreenStartRequest,
+        allow_control: bool,
+        peer_id: &str,
+        peer_name: &str,
+        conn: NatmuxConnection,
+        send: &mut FramedSendStream,
+        recv: &mut FramedRecvStream,
+        shutdown: &mut watch::Receiver<bool>,
+        stop_tx: watch::Sender<bool>,
+        stop_rx: watch::Receiver<bool>,
+        keyframe_requested: Arc<AtomicBool>,
+    ) -> Result<(), HostError> {
+        let is_relay = conn
+            .stats_summary()
+            .paths
+            .iter()
+            .any(|p| p.is_selected && p.is_relay);
+        let relay_max_mbps = subsystem.config.relay_max_bitrate_mbps;
+        let max_fps = subsystem.config.max_fps.clamp(1, 60);
+
+        let (viewport_tx, viewport_rx) =
+            watch::channel((start_req.viewport_width, start_req.viewport_height));
+        let (screen_ev_tx, mut screen_ev_rx) = mpsc::channel::<ScreenFrame>(32);
+        let (video_tx, mut video_rx) = mpsc::channel::<VideoFrameChunk>(6);
+        let (init_tx, init_rx) = tokio::sync::oneshot::channel::<CaptureInitResult>();
+
+        let source_ref = start_req.source.clone();
+        let session_id_bg = session_id.to_owned();
+        let stop_tx_bg = stop_tx.clone();
+        let kf_bg = Arc::clone(&keyframe_requested);
+
+        std::thread::Builder::new()
+            .name(format!("natmux-screen-{session_id}"))
+            .spawn(move || {
+                capture_encode_loop(
+                    source_ref,
+                    is_relay,
+                    relay_max_mbps,
+                    max_fps,
+                    viewport_rx,
+                    stop_rx,
+                    stop_tx_bg,
+                    kf_bg,
+                    init_tx,
+                    screen_ev_tx,
+                    video_tx,
+                );
+            })
+            .map_err(|e| HostError::io("spawn screen capture thread", e))?;
+
+        let (enc_w, enc_h, monitor_rect, enc_name) = match init_rx.await {
+            Ok(Ok(info)) => info,
+            Ok(Err((code, msg))) => {
+                send_screen_rejected(send, code, msg).await?;
+                return Ok(());
+            }
+            Err(_) => {
+                send_screen_rejected(send, ErrorCode::Internal, "screen capture thread exited")
+                    .await?;
+                return Ok(());
+            }
+        };
+
+        {
+            let mut guard = subsystem
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(active) = guard.as_mut()
+                && active.session_id == session_id
+            {
+                active.monitor_rect = monitor_rect;
+            }
+        }
+
+        if let Some(audit) = &subsystem.audit {
+            audit.record(
+                Some(peer_id),
+                Some(peer_name),
+                AuditEventKind::StreamOpen {
+                    stream_type: "screen".to_owned(),
+                    detail: format!("{session_id} {enc_w}x{enc_h} ({enc_name})"),
+                },
+            );
+        }
+        info!(session_id = %session_id_bg, width = enc_w, height = enc_h, encoder = %enc_name, "screen session started");
+
+        // Open unidirectional Video stream and bind it to `session_id`.
+        let mut video_send = conn.open_uni_stream(StreamType::Video).await?;
+        video_send
+            .send_encoded(
+                &VideoFrame::Header(VideoStreamHeader {
+                    session_id: session_id.to_owned(),
+                })
+                .encode_to_bytes()?,
+            )
+            .await?;
+
+        send.send_encoded(
+            &ScreenFrame::Accepted(OpenAccepted {
+                stream_id,
+                detail: format!("{session_id}:{enc_w}x{enc_h}:control={allow_control}"),
+            })
+            .encode_to_bytes()?,
+        )
+        .await?;
+
+        let mut stop_watch = stop_tx.subscribe();
+        loop {
+            tokio::select! {
+                biased;
+
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        let _ = stop_tx.send(true);
+                        break;
+                    }
+                }
+                changed = stop_watch.changed() => {
+                    if changed.is_err() || *stop_watch.borrow() {
+                        break;
+                    }
+                }
+                Some(chunk) = video_rx.recv() => {
+                    let bytes = VideoFrame::Frame(chunk).encode_to_bytes()?;
+                    if let Err(err) = video_send.send_encoded(&bytes).await {
+                        debug!(error = %err, "video stream send failed");
+                        let _ = stop_tx.send(true);
+                        break;
+                    }
+                }
+                Some(ev) = screen_ev_rx.recv() => {
+                    let is_stop = matches!(ev, ScreenFrame::Stop(_));
+                    let _ = send.send_encoded(&ev.encode_to_bytes()?).await;
+                    if is_stop {
+                        let _ = stop_tx.send(true);
+                        break;
+                    }
+                }
+                frame_res = recv.recv_raw() => {
+                    match frame_res {
+                        Ok(Some(raw)) => {
+                            match ScreenFrame::from_raw(raw)? {
+                                ScreenFrame::ViewportUpdate(vp) => {
+                                    let _ = viewport_tx.send((vp.width, vp.height));
+                                }
+                                ScreenFrame::RequestKeyframe => {
+                                    keyframe_requested.store(true, Ordering::Release);
+                                }
+                                ScreenFrame::Stop(_) | ScreenFrame::Close => {
+                                    let _ = stop_tx.send(true);
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                        Ok(None) => {
+                            let _ = stop_tx.send(true);
+                            break;
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "Screen control stream error");
+                            let _ = stop_tx.send(true);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let _ = video_send
+            .send_encoded(&VideoFrame::Close.encode_to_bytes()?)
+            .await;
+        let _ = video_send.finish();
+        let _ = send
+            .send_encoded(&ScreenFrame::Close.encode_to_bytes()?)
+            .await;
+        let _ = send.finish();
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn capture_encode_loop(
+        source: Option<natmux_proto::wire::screen::ScreenSourceRef>,
+        is_relay: bool,
+        relay_max_mbps: u32,
+        max_fps: u32,
+        viewport_rx: watch::Receiver<(u32, u32)>,
+        stop_rx: watch::Receiver<bool>,
+        stop_tx: watch::Sender<bool>,
+        keyframe_requested: Arc<AtomicBool>,
+        init_tx: tokio::sync::oneshot::Sender<CaptureInitResult>,
+        screen_ev_tx: mpsc::Sender<ScreenFrame>,
+        video_tx: mpsc::Sender<VideoFrameChunk>,
+    ) {
+        unsafe {
+            use windows_sys::Win32::System::Threading::{
+                ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetCurrentThread, SetPriorityClass,
+                SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+            };
+            let _ = SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        }
+
+        let _mf = match MfGuard::init() {
+            Ok(g) => g,
+            Err(err) => {
+                let _ = init_tx.send(Err((ErrorCode::NoEncoder, err)));
+                return;
+            }
+        };
+
+        let (vp_w, vp_h) = *viewport_rx.borrow();
+        let (kind, id) = match source.as_ref() {
+            Some(s) => (
+                ScreenSourceKind::try_from(s.kind).unwrap_or(ScreenSourceKind::Monitor),
+                s.id.as_str(),
+            ),
+            None => (ScreenSourceKind::Monitor, "monitor:0"),
+        };
+
+        let (mut capturer, src_w, src_h, monitor_rect) = match kind {
+            ScreenSourceKind::Monitor | ScreenSourceKind::Unspecified => {
+                let idx = match parse_monitor_index(id) {
+                    Ok(i) => i,
+                    Err(e) => {
+                        let _ = init_tx.send(Err(e));
+                        return;
+                    }
+                };
+                match DesktopCapturer::new(idx, vp_w, vp_h) {
+                    Ok(cap) => {
+                        let rect = cap.monitor_rect();
+                        let (ow, oh) = select_downscale_dimensions(rect.2, rect.3, vp_w, vp_h);
+                        let mut cap = cap;
+                        let _ = cap.resize_output(ow, oh);
+                        (CaptureSource::Desktop(cap), ow, oh, rect)
+                    }
+                    Err(err) => {
+                        let _ = init_tx.send(Err((ErrorCode::Internal, err.to_string())));
+                        return;
+                    }
+                }
+            }
+            ScreenSourceKind::Window => {
+                let hwnd = match parse_hwnd(id) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        let _ = init_tx.send(Err(e));
+                        return;
+                    }
+                };
+                match WindowCapturer::new(hwnd, vp_w, vp_h) {
+                    Ok(mut cap) => {
+                        let (sw, sh) = cap.source_size();
+                        let (ow, oh) = select_downscale_dimensions(sw, sh, vp_w, vp_h);
+                        let _ = cap.rebuild_sizes(sw, sh, ow, oh);
+                        (CaptureSource::Window(cap), ow, oh, (0, 0, sw, sh))
+                    }
+                    Err(err) => {
+                        let _ = init_tx.send(Err((ErrorCode::Internal, err.to_string())));
+                        return;
+                    }
+                }
+            }
+        };
+
+        let mut bitrate_ctrl = BitrateController::new(src_w, src_h, is_relay, relay_max_mbps);
+        let mut encoder = {
+            let (dev, _, nv12_desc, _) = match &capturer {
+                CaptureSource::Desktop(c) => c.encoder_target(),
+                CaptureSource::Window(c) => c.encoder_target(),
+            };
+            match H264Encoder::new(
+                dev,
+                nv12_desc,
+                src_w,
+                src_h,
+                max_fps,
+                bitrate_ctrl.bitrate_bps(),
+            ) {
+                Ok(enc) => enc,
+                Err(err) => {
+                    let _ = init_tx.send(Err((ErrorCode::NoEncoder, err.to_string())));
+                    return;
+                }
+            }
+        };
+
+        let _ = init_tx.send(Ok((src_w, src_h, monitor_rect, encoder.name().to_owned())));
+
+        let frame_interval = Duration::from_nanos(1_000_000_000 / u64::from(max_fps.max(1)));
+        let start = Instant::now();
+        let mut seq: u64 = 0;
+        let mut emitted_first_frame = false;
+        let mut cur_out_w = src_w;
+        let mut cur_out_h = src_h;
+        let mut last_vp = (vp_w, vp_h);
+        let mut vp_changed_at: Option<Instant> = None;
+        let mut last_enc_restart = Instant::now();
+        let mut cached_cursor_ids = HashSet::new();
+        let mut last_cursor_pos = (i32::MIN, i32::MIN);
+        let mut last_cursor_vis = true;
+        let mut last_cursor_id: u64 = 0;
+
+        while !*stop_rx.borrow() {
+            let loop_t0 = Instant::now();
+
+            // 1. Check viewport resize debounce (1s).
+            let cur_vp = *viewport_rx.borrow();
+            if cur_vp != last_vp {
+                last_vp = cur_vp;
+                vp_changed_at = Some(loop_t0);
+            }
+            if let Some(changed_at) = vp_changed_at
+                && loop_t0.duration_since(changed_at) >= Duration::from_secs(1)
+                && loop_t0.duration_since(last_enc_restart) >= Duration::from_secs(1)
+            {
+                vp_changed_at = None;
+                let (sw, sh) = match &capturer {
+                    CaptureSource::Desktop(c) => (c.monitor_rect().2, c.monitor_rect().3),
+                    CaptureSource::Window(c) => c.source_size(),
+                };
+                let (nw, nh) = select_downscale_dimensions(sw, sh, cur_vp.0, cur_vp.1);
+                if (nw, nh) != (cur_out_w, cur_out_h) {
+                    let ok = match &mut capturer {
+                        CaptureSource::Desktop(c) => c.resize_output(nw, nh).is_ok(),
+                        CaptureSource::Window(c) => c.rebuild_sizes(sw, sh, nw, nh).is_ok(),
+                    };
+                    if ok {
+                        let (dev, _, nv12_desc, _) = match &capturer {
+                            CaptureSource::Desktop(c) => c.encoder_target(),
+                            CaptureSource::Window(c) => c.encoder_target(),
+                        };
+                        if let Ok(new_enc) = H264Encoder::new(
+                            dev,
+                            nv12_desc,
+                            nw,
+                            nh,
+                            max_fps,
+                            bitrate_ctrl.bitrate_bps(),
+                        ) {
+                            encoder = new_enc;
+                            cur_out_w = nw;
+                            cur_out_h = nh;
+                            last_enc_restart = Instant::now();
+                        }
+                    }
+                }
+            }
+
+            // 2. Sample cursor state for monitor sessions.
+            if matches!(capturer, CaptureSource::Desktop(_))
+                && let Some(cur) = sample_cursor(monitor_rect, &mut cached_cursor_ids)
+            {
+                if cur.visible != last_cursor_vis {
+                    last_cursor_vis = cur.visible;
+                    let _ = screen_ev_tx.try_send(ScreenFrame::CursorVisibility(
+                        natmux_proto::wire::screen::CursorVisibility {
+                            visible: cur.visible,
+                        },
+                    ));
+                }
+                if let Some((cw, ch, hx, hy, rgba)) = cur.shape {
+                    let sent = screen_ev_tx.try_send(ScreenFrame::CursorShape(
+                        natmux_proto::wire::screen::CursorShape {
+                            cursor_id: cur.cursor_id,
+                            width: cw,
+                            height: ch,
+                            hotspot_x: hx,
+                            hotspot_y: hy,
+                            rgba_bytes: rgba,
+                        },
+                    ));
+                    if sent.is_ok() {
+                        last_cursor_id = cur.cursor_id;
+                    } else {
+                        // Event queue was full: forget the id so the full shape is resent next tick.
+                        cached_cursor_ids.remove(&cur.cursor_id);
+                    }
+                } else if cur.visible && cur.cursor_id != 0 && cur.cursor_id != last_cursor_id {
+                    // Switched back to an already-sent cursor: announce the id with an empty body so
+                    // the client selects its cached image instead of keeping the previous shape.
+                    let sent = screen_ev_tx.try_send(ScreenFrame::CursorShape(
+                        natmux_proto::wire::screen::CursorShape {
+                            cursor_id: cur.cursor_id,
+                            width: 0,
+                            height: 0,
+                            hotspot_x: 0,
+                            hotspot_y: 0,
+                            rgba_bytes: Vec::new(),
+                        },
+                    ));
+                    if sent.is_ok() {
+                        last_cursor_id = cur.cursor_id;
+                    }
+                }
+                if (cur.x, cur.y) != last_cursor_pos {
+                    last_cursor_pos = (cur.x, cur.y);
+                    let _ = screen_ev_tx.try_send(ScreenFrame::CursorPos(CursorPosition {
+                        x: cur.x,
+                        y: cur.y,
+                    }));
+                }
+            }
+
+            // 3. Only capture & encode when transport channel has room (zero stale-frame queue).
+            if video_tx.capacity() == 0 {
+                if let Some(next_bps) = bitrate_ctrl.on_frame_dropped() {
+                    encoder.set_bitrate(next_bps);
+                }
+                std::thread::sleep(Duration::from_millis(8));
+                continue;
+            }
+            if let Some(next_bps) = bitrate_ctrl.maybe_step_up(loop_t0) {
+                encoder.set_bitrate(next_bps);
+            }
+
+            if keyframe_requested.swap(false, Ordering::AcqRel) {
+                encoder.force_idr();
+            }
+
+            let got_frame = match &mut capturer {
+                CaptureSource::Desktop(c) => match c.capture_nv12(30) {
+                    Ok(got) => got,
+                    Err(_) => {
+                        let _ = screen_ev_tx.try_send(ScreenFrame::Stop(ScreenStop {
+                            reason: "desktop duplication lost".to_owned(),
+                        }));
+                        let _ = stop_tx.send(true);
+                        break;
+                    }
+                },
+                CaptureSource::Window(w) => {
+                    if w.is_window_closed() {
+                        let _ = screen_ev_tx.try_send(ScreenFrame::Stop(ScreenStop {
+                            reason: "captured window closed".to_owned(),
+                        }));
+                        let _ = stop_tx.send(true);
+                        break;
+                    }
+                    match w.try_capture_nv12() {
+                        Ok(Some((nw, nh))) => {
+                            let (cur_sw, cur_sh) = w.source_size();
+                            if (nw, nh) != (cur_sw, cur_sh) {
+                                let (ow, oh) =
+                                    select_downscale_dimensions(nw, nh, cur_vp.0, cur_vp.1);
+                                if w.rebuild_sizes(nw, nh, ow, oh).is_ok() {
+                                    let (dev, _, nv12_desc, _) = w.encoder_target();
+                                    if let Ok(new_enc) = H264Encoder::new(
+                                        dev,
+                                        nv12_desc,
+                                        ow,
+                                        oh,
+                                        max_fps,
+                                        bitrate_ctrl.bitrate_bps(),
+                                    ) {
+                                        encoder = new_enc;
+                                        cur_out_w = ow;
+                                        cur_out_h = oh;
+                                    }
+                                }
+                            }
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(_) => false,
+                    }
+                }
+            };
+
+            if got_frame {
+                let (_, ctx, _, nv12_tex) = match &capturer {
+                    CaptureSource::Desktop(c) => c.encoder_target(),
+                    CaptureSource::Window(c) => c.encoder_target(),
+                };
+                if let Ok(mut packets) = encoder.encode_nv12(ctx, nv12_tex, seq, max_fps) {
+                    if !emitted_first_frame && packets.is_empty() {
+                        // Async/pipelined H.264 MFTs (e.g. NVIDIA) buffer frame 0 until another
+                        // input arrives; prime with duplicates so a static monitor emits IDR at once.
+                        for _ in 0..4 {
+                            seq += 1;
+                            match encoder.encode_nv12(ctx, nv12_tex, seq, max_fps) {
+                                Ok(more) if !more.is_empty() => {
+                                    packets = more;
+                                    break;
+                                }
+                                Ok(_) => std::thread::sleep(Duration::from_millis(5)),
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                    for pkt in packets {
+                        emitted_first_frame = true;
+                        let pts_us = start.elapsed().as_micros() as u64;
+                        let chunk = VideoFrameChunk {
+                            pts_us,
+                            width: cur_out_w,
+                            height: cur_out_h,
+                            is_keyframe: pkt.is_keyframe,
+                            annex_b: pkt.annex_b,
+                        };
+                        if video_tx.try_send(chunk).is_err() {
+                            encoder.force_idr();
+                            if let Some(next_bps) = bitrate_ctrl.on_frame_dropped() {
+                                encoder.set_bitrate(next_bps);
+                            }
+                        }
+                    }
+                }
+                seq += 1;
+            }
+
+            let elapsed = loop_t0.elapsed();
+            if elapsed < frame_interval {
+                std::thread::sleep(frame_interval - elapsed);
+            }
+        }
+    }
+}

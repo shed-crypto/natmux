@@ -6,9 +6,9 @@ use core::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 use crate::constants::{
-    MAX_CONTROL_FRAME, MAX_FS_CHUNK, MAX_PTY_FRAME, MAX_VIDEO_FRAME, PRIORITY_CLIPBOARD,
-    PRIORITY_CONTROL, PRIORITY_EXEC, PRIORITY_FS, PRIORITY_INPUT, PRIORITY_PTY, PRIORITY_SCREEN,
-    PRIORITY_VIDEO,
+    MAX_CLIPBOARD_FRAME, MAX_CONTROL_FRAME, MAX_FS_CHUNK, MAX_PTY_FRAME, MAX_SCREEN_FRAME,
+    MAX_VIDEO_FRAME, PRIORITY_CLIPBOARD, PRIORITY_CONTROL, PRIORITY_EXEC, PRIORITY_FS,
+    PRIORITY_INPUT, PRIORITY_PTY, PRIORITY_SCREEN, PRIORITY_VIDEO,
 };
 use crate::error::ProtoError;
 
@@ -98,14 +98,11 @@ impl StreamType {
     #[must_use]
     pub const fn max_frame_size(self) -> usize {
         match self {
-            Self::Control
-            | Self::Exec
-            | Self::Screen
-            | Self::Clipboard
-            | Self::Input
-            | Self::Audio => MAX_CONTROL_FRAME,
+            Self::Control | Self::Exec | Self::Input | Self::Audio => MAX_CONTROL_FRAME,
             Self::Pty => MAX_PTY_FRAME,
             Self::Fs => MAX_FS_CHUNK,
+            Self::Screen => MAX_SCREEN_FRAME,
+            Self::Clipboard => MAX_CLIPBOARD_FRAME,
             Self::Video => MAX_VIDEO_FRAME,
         }
     }

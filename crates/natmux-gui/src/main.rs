@@ -1,0 +1,110 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+//! Desktop GUI entrypoint (`natmux-gui`) powered by Tauri 2 and WebView2.
+
+mod commands;
+mod state;
+mod win32;
+
+use tauri::{Emitter, Manager};
+
+fn main() {
+    let gui_state = state::GuiState::initialize().expect("initialize natmux GUI state");
+
+    tauri::Builder::default()
+        .manage(gui_state)
+        .setup(|app| {
+            if let Some(window) = app.get_webview_window("main") {
+                #[cfg(windows)]
+                {
+                    let _ = window.with_webview(|webview| unsafe {
+                        use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3;
+                        use windows_core::Interface;
+
+                        if let Ok(core) = webview.controller().CoreWebView2() {
+                            let mut wv_pid = 0u32;
+                            if core.BrowserProcessId(&mut wv_pid).is_ok() {
+                                win32::set_webview_pid(wv_pid);
+                            }
+                            if let Ok(settings) = core.Settings() {
+                                if let Ok(s3) = settings.cast::<ICoreWebView2Settings3>() {
+                                    let _ = s3.SetAreBrowserAcceleratorKeysEnabled(false);
+                                }
+                                let _ = settings.SetAreDefaultContextMenusEnabled(false);
+                                #[cfg(not(debug_assertions))]
+                                let _ = settings.SetAreDevToolsEnabled(false);
+                            }
+                        }
+                    });
+                }
+            }
+            let mut hook_rx = win32::init_keyboard_hook();
+            let app_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                while let Some(ev) = hook_rx.recv().await {
+                    let state = app_handle.state::<state::GuiState>();
+                    match ev {
+                        win32::HookEvent::Key { hid_usage, pressed } => {
+                            commands::forward_hook_key(&state, hid_usage, pressed).await;
+                        }
+                        win32::HookEvent::Escaped => {
+                            commands::forward_hook_release_all(&state).await;
+                            let _ = app_handle.emit("keyboard-capture-released", ());
+                        }
+                    }
+                }
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::list_peers,
+            commands::peer_status,
+            commands::pair_ticket,
+            commands::pair_password,
+            commands::forget_peer,
+            commands::rename_peer,
+            commands::account_status,
+            commands::account_init,
+            commands::account_login,
+            commands::account_logout,
+            commands::list_screen_sources,
+            commands::start_screen_session,
+            commands::stop_screen_session,
+            commands::screen_viewport_update,
+            commands::screen_request_keyframe,
+            commands::send_input_key,
+            commands::send_input_mouse_abs,
+            commands::send_input_mouse_button,
+            commands::send_input_mouse_wheel,
+            commands::send_input_lock_state,
+            commands::send_input_release_all,
+            commands::set_keyboard_capture,
+            commands::start_clipboard_sync,
+            commands::stop_clipboard_sync,
+            commands::send_clipboard_text,
+            commands::open_remote_pty,
+            commands::pty_write,
+            commands::pty_resize,
+            commands::pty_detach,
+            commands::pty_close,
+            commands::list_remote_sessions,
+            commands::list_local_dir,
+            commands::list_remote_dir,
+            commands::upload_file,
+            commands::download_file,
+            commands::remote_mkdir_cmd,
+            commands::remote_remove_cmd,
+            commands::remote_rename_cmd,
+            commands::host_overview,
+            commands::host_pair_ticket,
+            commands::host_respond_confirmation_cmd,
+            commands::host_revoke_peer_cmd,
+            commands::host_set_password_cmd,
+            commands::host_attach_local_pty,
+            commands::local_pty_write,
+            commands::local_pty_resize,
+            commands::local_pty_detach,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running natmux GUI");
+}

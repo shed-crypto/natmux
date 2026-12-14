@@ -7,8 +7,9 @@ use bytes::Bytes;
 use natmux_host::{
     BackgroundSpawnSpec, HostError, HostRuntime, decode_output_with_codepage, host_attach_pty,
     host_clear_password, host_list_sessions, host_oem_codepage, host_pair, host_peers_list,
-    host_revoke_peer, host_set_password, host_set_peer_role, host_stop, is_process_alive,
-    spawn_background, wait_until_process_exits,
+    host_pending_confirmations, host_pty_events, host_respond_confirmation, host_revoke_peer,
+    host_set_password, host_set_peer_role, host_stop, is_process_alive, spawn_background,
+    wait_until_process_exits,
 };
 use natmux_net::{
     AclEntry, AclStore, AllowlistRule, AuthSource, ConfigPaths, EndpointConfig, ExecPolicyConfig,
@@ -22,6 +23,7 @@ use natmux_proto::wire::fs::{
     FsPutRequest, FsRemoveRequest, FsRenameRequest, FsStatRequest, fs_open,
 };
 use natmux_proto::wire::pty::{PtyFrame, PtyOpen, PtyResize};
+use natmux_proto::wire::screen::{ScreenFrame, ScreenListSourcesRequest, ScreenOpen, screen_open};
 use natmux_proto::{Capability, ErrorCode, Role, StreamType};
 
 static HOST_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1526,6 +1528,390 @@ async fn host_pty_detach_reattach_local_attach_exec_allowlist_and_password_ipc()
     agent_conn.close(b"done");
     term_ep.close().await;
     agent_ep.close().await;
+    shutdown.shutdown();
+    host_task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_v03_confirmation_gate_pty_events_and_screen_caps() {
+    use natmux_net::MirrorPtyMode;
+    use natmux_proto::wire::local_ipc::{ConfirmationKind, HostPtyEventKind};
+
+    let host_dir = NodeDir::new("v03-host");
+    let client_dir = NodeDir::new("v03-client");
+    let term_dir = NodeDir::new("v03-term");
+
+    let host_paths = ConfigPaths::from_dir(host_dir.path());
+    let mut host_state = init_host_state(&host_paths).unwrap();
+    host_state.config.confirm_connect = true;
+    host_state.config.host_ui.mirror_pty_to_gui = MirrorPtyMode::Interactive;
+    host_state.config.save(&host_paths.host_config()).unwrap();
+
+    let (_client_paths, client_ep) = connect_client(&client_dir).await;
+    let (_term_paths, term_ep) = connect_client(&term_dir).await;
+
+    host_state.acl.upsert(AclEntry {
+        name: "ask-admin".to_owned(),
+        endpoint_id: client_ep.id(),
+        role: Role::Admin,
+        auth_source: AuthSource::Ticket,
+        fs_roots: None,
+        exec_policy: Some(ExecPolicyConfig::Ask),
+    });
+    host_state.acl.upsert(AclEntry {
+        name: "no-screen-term".to_owned(),
+        endpoint_id: term_ep.id(),
+        role: Role::Terminal,
+        auth_source: AuthSource::Ticket,
+        fs_roots: None,
+        exec_policy: None,
+    });
+    host_state.acl.save(&host_paths.acl()).unwrap();
+
+    let endpoint_cfg = EndpointConfig::loopback(host_state.secret_key.clone());
+    let runtime = HostRuntime::bind(host_state, endpoint_cfg).await.unwrap();
+    let host_ep_addr = runtime.endpoint().addr();
+    let shutdown = runtime.shutdown_handle();
+    let gate = runtime.confirmation_gate();
+    let host_task = tokio::spawn(async move { runtime.run().await });
+
+    // 1. Without any active approver, confirm_connect rejects immediately.
+    let conn_unapproved = client_ep
+        .connect(host_ep_addr.clone(), TEST_TIMEOUT)
+        .await
+        .unwrap();
+    if client_handshake(&conn_unapproved, "ask-admin", vec![], None, TEST_TIMEOUT)
+        .await
+        .is_ok()
+    {
+        let _closed_reason = tokio::time::timeout(TEST_TIMEOUT, conn_unapproved.closed())
+            .await
+            .expect("connection should close when no approver is active");
+    }
+
+    // 2. With an active IPC approver lease (`host_pending_confirmations` + `host_respond_confirmation`),
+    //    `confirm_connect` succeeds and `ExecPolicyConfig::Ask` prompts and executes when allowed.
+    let _ = host_pending_confirmations(&host_paths).await.unwrap();
+    let hp_for_connect = host_paths.clone();
+    let approve_connect_task = tokio::spawn(async move {
+        for _ in 0..40 {
+            let items = host_pending_confirmations(&hp_for_connect).await.unwrap();
+            if let Some(item) = items
+                .into_iter()
+                .find(|i| i.kind == ConfirmationKind::Connect as i32)
+            {
+                host_respond_confirmation(&hp_for_connect, &item.id, true)
+                    .await
+                    .unwrap();
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("did not observe pending connect confirmation");
+    });
+
+    let client_conn = client_ep
+        .connect(host_ep_addr.clone(), TEST_TIMEOUT)
+        .await
+        .unwrap();
+    let _welcome = client_handshake(&client_conn, "ask-admin", vec![], None, TEST_TIMEOUT)
+        .await
+        .unwrap();
+    approve_connect_task.await.unwrap();
+
+    // ExecPolicyConfig::Ask: approve via IPC and verify command runs.
+    let _approver_guard = gate.register_approver();
+    let hp_for_exec = host_paths.clone();
+    let approve_exec_task = tokio::spawn(async move {
+        for _ in 0..40 {
+            let items = host_pending_confirmations(&hp_for_exec).await.unwrap();
+            if let Some(item) = items
+                .into_iter()
+                .find(|i| i.kind == ConfirmationKind::ExecCommand as i32)
+            {
+                host_respond_confirmation(&hp_for_exec, &item.id, true)
+                    .await
+                    .unwrap();
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("did not observe pending exec confirmation");
+    });
+
+    let exec_open = ExecOpen {
+        command: Some("echo ASK_OK".to_owned()),
+        argv: Vec::new(),
+        shell: ExecShell::Default as i32,
+        cwd: None,
+        env: BTreeMap::new(),
+        stdin: None,
+        timeout_ms: None,
+        max_output_bytes: None,
+        stream_stdin: false,
+    };
+    let (out, _err, exit) = run_exec_and_collect(&client_conn, exec_open).await.unwrap();
+    approve_exec_task.await.unwrap();
+    assert_eq!(exit.code, 0);
+    assert!(String::from_utf8_lossy(&out).contains("ASK_OK"));
+
+    // 3. `mirror_pty_to_gui` IPC events record PTY Opened and Closed.
+    let shell_profile = if cfg!(windows) { "cmd" } else { "sh" };
+    let mut pty = client_conn.open_bi_stream(StreamType::Pty).await.unwrap();
+    pty.send_encoded(
+        &PtyFrame::Open(PtyOpen {
+            shell: shell_profile.to_owned(),
+            cols: 80,
+            rows: 24,
+            cwd: None,
+            env: BTreeMap::new(),
+            ..Default::default()
+        })
+        .encode_to_bytes()
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        PtyFrame::from_raw(pty.recv_raw().await.unwrap().unwrap()).unwrap(),
+        PtyFrame::Accepted(_)
+    ));
+    let ev_open = host_pty_events(&host_paths, 0).await.unwrap();
+    assert!(
+        ev_open
+            .events
+            .iter()
+            .any(|e| e.kind == HostPtyEventKind::Opened as i32 && e.mirror_mode == "interactive")
+    );
+    let last_seq = ev_open.events.last().map_or(0, |e| e.seq);
+    pty.send_encoded(&PtyFrame::Close.encode_to_bytes().unwrap())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let ev_close = host_pty_events(&host_paths, last_seq).await.unwrap();
+    assert!(
+        ev_close
+            .events
+            .iter()
+            .any(|e| e.kind == HostPtyEventKind::Closed as i32)
+    );
+
+    // 4. `ScreenOpen::ListSources` works for Admin, and is Forbidden for Terminal role.
+    let mut scr_admin = client_conn
+        .open_bi_stream(StreamType::Screen)
+        .await
+        .unwrap();
+    scr_admin
+        .send_encoded(
+            &ScreenFrame::Open(ScreenOpen {
+                op: Some(screen_open::Op::ListSources(ScreenListSourcesRequest {})),
+            })
+            .encode_to_bytes()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let scr_first = ScreenFrame::from_raw(scr_admin.recv_raw().await.unwrap().unwrap()).unwrap();
+    #[cfg(windows)]
+    {
+        assert!(matches!(scr_first, ScreenFrame::Accepted(_)));
+        let scr_sources =
+            ScreenFrame::from_raw(scr_admin.recv_raw().await.unwrap().unwrap()).unwrap();
+        assert!(matches!(scr_sources, ScreenFrame::Sources(_)));
+    }
+    #[cfg(not(windows))]
+    {
+        assert!(matches!(scr_first, ScreenFrame::Rejected(_)));
+    }
+
+    // Terminal peer without `screen.view` gets `Forbidden`.
+    let hp_for_term = host_paths.clone();
+    let approve_term_task = tokio::spawn(async move {
+        for _ in 0..40 {
+            let items = host_pending_confirmations(&hp_for_term).await.unwrap();
+            if let Some(item) = items
+                .into_iter()
+                .find(|i| i.kind == ConfirmationKind::Connect as i32)
+            {
+                host_respond_confirmation(&hp_for_term, &item.id, true)
+                    .await
+                    .unwrap();
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("did not observe terminal peer connect confirmation");
+    });
+    let term_conn = term_ep.connect(host_ep_addr, TEST_TIMEOUT).await.unwrap();
+    let _term_welcome = client_handshake(&term_conn, "no-screen-term", vec![], None, TEST_TIMEOUT)
+        .await
+        .unwrap();
+    approve_term_task.await.unwrap();
+
+    let mut scr_term = term_conn.open_bi_stream(StreamType::Screen).await.unwrap();
+    scr_term
+        .send_encoded(
+            &ScreenFrame::Open(ScreenOpen {
+                op: Some(screen_open::Op::ListSources(ScreenListSourcesRequest {})),
+            })
+            .encode_to_bytes()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    match ScreenFrame::from_raw(scr_term.recv_raw().await.unwrap().unwrap()).unwrap() {
+        ScreenFrame::Rejected(rej) => assert_eq!(rej.error_code().unwrap(), ErrorCode::Forbidden),
+        other => panic!("expected Screen Forbidden for terminal role, got {other:?}"),
+    }
+
+    drop(_approver_guard);
+    term_conn.close(b"done");
+    client_conn.close(b"done");
+    term_ep.close().await;
+    client_ep.close().await;
+    shutdown.shutdown();
+    host_task.await.unwrap().unwrap();
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_v03_screen_start_video_and_input_stream_work() {
+    use natmux_proto::wire::input::{InputFrame, InputStreamHeader};
+    use natmux_proto::wire::screen::{
+        ScreenMode, ScreenOpen, ScreenSourceKind, ScreenSourceRef, ScreenStartRequest,
+        ScreenViewportUpdate, screen_open,
+    };
+    use natmux_proto::wire::video::VideoFrame;
+
+    let host_dir = NodeDir::new("v03-screen-host");
+    let client_dir = NodeDir::new("v03-screen-client");
+    let host_paths = ConfigPaths::from_dir(host_dir.path());
+    let mut host_state = init_host_state(&host_paths).unwrap();
+    let (_client_paths, client_ep) = connect_client(&client_dir).await;
+
+    host_state.acl.upsert(AclEntry {
+        name: "screen-client".to_owned(),
+        endpoint_id: client_ep.id(),
+        role: Role::Admin,
+        auth_source: AuthSource::Ticket,
+        fs_roots: None,
+        exec_policy: None,
+    });
+    host_state.acl.save(&host_paths.acl()).unwrap();
+
+    let host_secret = host_state.secret_key.clone();
+    let rt = HostRuntime::bind(host_state, EndpointConfig::loopback(host_secret))
+        .await
+        .unwrap();
+    let host_addr = rt.endpoint().addr();
+    let shutdown = rt.shutdown_handle();
+    let host_task = tokio::spawn(async move { rt.run().await });
+
+    let conn = client_ep.connect(host_addr, TEST_TIMEOUT).await.unwrap();
+    let _welcome = client_handshake(&conn, "screen-client", vec![], None, TEST_TIMEOUT)
+        .await
+        .unwrap();
+
+    let mut scr = conn.open_bi_stream(StreamType::Screen).await.unwrap();
+    scr.send_encoded(
+        &ScreenFrame::Open(ScreenOpen {
+            op: Some(screen_open::Op::Start(ScreenStartRequest {
+                source: Some(ScreenSourceRef {
+                    kind: ScreenSourceKind::Monitor as i32,
+                    id: "monitor:0".to_owned(),
+                }),
+                mode: ScreenMode::Smooth as i32,
+                viewport_width: 1280,
+                viewport_height: 720,
+            })),
+        })
+        .encode_to_bytes()
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let accepted = match ScreenFrame::from_raw(scr.recv_raw().await.unwrap().unwrap()).unwrap() {
+        ScreenFrame::Accepted(acc) => acc,
+        other => panic!("expected ScreenFrame::Accepted, got {other:?}"),
+    };
+    eprintln!("ACCEPTED: {:?}", accepted.detail);
+    let session_id = accepted.detail.split(':').next().unwrap().to_owned();
+
+    // Accept the Video uni-stream from host
+    let mut video_rx = tokio::time::timeout(TEST_TIMEOUT, conn.accept_uni_stream())
+        .await
+        .unwrap()
+        .unwrap();
+    let hdr = VideoFrame::from_raw(video_rx.recv_raw().await.unwrap().unwrap()).unwrap();
+    eprintln!("VIDEO HEADER: {hdr:?}");
+    let first_video = tokio::time::timeout(TEST_TIMEOUT, video_rx.recv_raw())
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("video frame after header");
+    match VideoFrame::from_raw(first_video).unwrap() {
+        VideoFrame::Frame(chunk) => {
+            eprintln!(
+                "VIDEO FRAME: {}x{} key={} bytes={}",
+                chunk.width,
+                chunk.height,
+                chunk.is_keyframe,
+                chunk.annex_b.len()
+            );
+            assert!(chunk.is_keyframe);
+            assert!(!chunk.annex_b.is_empty());
+        }
+        other => panic!("expected VideoFrame::Frame, got {other:?}"),
+    }
+
+    // Open Input uni-stream and send ViewportUpdate + ReleaseAll
+    let mut input_tx = conn.open_uni_stream(StreamType::Input).await.unwrap();
+    input_tx
+        .send_encoded(
+            &InputFrame::Header(InputStreamHeader {
+                session_id: session_id.clone(),
+            })
+            .encode_to_bytes()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    input_tx
+        .send_encoded(&InputFrame::ReleaseAll.encode_to_bytes().unwrap())
+        .await
+        .unwrap();
+    scr.send_encoded(
+        &ScreenFrame::ViewportUpdate(ScreenViewportUpdate {
+            width: 1280,
+            height: 720,
+        })
+        .encode_to_bytes()
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    // Ensure Screen stream stays open (does not immediately return Close)
+    match tokio::time::timeout(Duration::from_millis(300), scr.recv_raw()).await {
+        Ok(Ok(Some(raw))) => {
+            let f = ScreenFrame::from_raw(raw).unwrap();
+            eprintln!("SCREEN EVENT: {f:?}");
+            assert!(
+                !matches!(f, ScreenFrame::Close | ScreenFrame::Stop(_)),
+                "unexpected stop: {f:?}"
+            );
+        }
+        Ok(Ok(None)) => panic!("screen stream closed unexpectedly"),
+        Ok(Err(e)) => panic!("screen stream error: {e}"),
+        Err(_) => {}
+    }
+
+    let _ = scr
+        .send_encoded(&ScreenFrame::Close.encode_to_bytes().unwrap())
+        .await;
+    conn.close(b"done");
+    client_ep.close().await;
     shutdown.shutdown();
     host_task.await.unwrap().unwrap();
 }

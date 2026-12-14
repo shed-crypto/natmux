@@ -16,9 +16,11 @@ use natmux_net::{
 use natmux_proto::constants::{MAX_CONTROL_FRAME, MAX_PTY_FRAME};
 use natmux_proto::wire::local_ipc::{
     HostAttachPtyRequest, HostClearPasswordRequest, HostListSessionsRequest, HostPairRequest,
-    HostPairResponse, HostPeerInfo, HostPeersListRequest, HostPeersListResponse, HostRevokeRequest,
+    HostPairResponse, HostPeerInfo, HostPeersListRequest, HostPeersListResponse,
+    HostPendingConfirmationsRequest, HostPendingConfirmationsResponse, HostPtyEventsRequest,
+    HostPtyEventsResponse, HostRespondConfirmationRequest, HostRevokeRequest,
     HostSetPasswordRequest, HostSetRoleRequest, HostStopRequest, LocalIpcFrame, LocalRequest,
-    LocalResponse, StreamOpenedResponse, local_request, local_response,
+    LocalResponse, PendingConfirmationInfo, StreamOpenedResponse, local_request, local_response,
 };
 use natmux_proto::wire::pty::{PtyFrame, PtySessionsList, PtySnapshot};
 use natmux_proto::{ErrorCode, FrameDecoder, Role};
@@ -27,6 +29,7 @@ use tokio::sync::{RwLock, watch};
 use tracing::{debug, warn};
 
 use crate::audit::{AuditEventKind, AuditLogger};
+use crate::confirm::ConfirmationGate;
 use crate::error::HostError;
 use crate::pty::{LocalPtyAttachment, PtySubsystem};
 
@@ -97,6 +100,8 @@ pub struct HostIpcContext {
     pub pty: PtySubsystem,
     /// Optional structured audit logger.
     pub audit: Option<AuditLogger>,
+    /// Interactive confirmation gate (`confirm_connect` / `exec.policy = "ask"`).
+    pub confirm: Arc<ConfirmationGate>,
     /// Shutdown signal sender triggered by `HostStop`.
     pub shutdown_tx: watch::Sender<bool>,
 }
@@ -464,6 +469,50 @@ async fn dispatch_host_request(req: &LocalRequest, ctx: &HostIpcContext) -> (Loc
                 false,
             )
         }
+        local_request::Kind::HostPendingConfirmations(_) => {
+            ctx.confirm.touch_approver_lease(Duration::from_secs(3));
+            let items = ctx.confirm.list_pending();
+            (
+                LocalResponse::new(local_response::Kind::PendingConfirmations(
+                    HostPendingConfirmationsResponse { items },
+                )),
+                false,
+            )
+        }
+        local_request::Kind::HostRespondConfirmation(resp_req) => {
+            ctx.confirm.touch_approver_lease(Duration::from_secs(3));
+            let ok = ctx.confirm.respond(&resp_req.id, resp_req.allow);
+            if ok {
+                (
+                    LocalResponse::ok(Some(format!("confirmation `{}` recorded", resp_req.id))),
+                    false,
+                )
+            } else {
+                (
+                    LocalResponse::error(
+                        ErrorCode::NotFound,
+                        format!("confirmation `{}` is no longer pending", resp_req.id),
+                    ),
+                    false,
+                )
+            }
+        }
+        local_request::Kind::HostPtyEvents(events_req) => {
+            let mirror_mode = {
+                let cfg = ctx.host_config.read().await;
+                cfg.host_ui.mirror_pty_to_gui.as_str()
+            };
+            let events = ctx
+                .pty
+                .registry()
+                .events_since(events_req.after_seq, mirror_mode);
+            (
+                LocalResponse::new(local_response::Kind::HostPtyEvents(HostPtyEventsResponse {
+                    events,
+                })),
+                false,
+            )
+        }
         local_request::Kind::HostStop(_) => {
             (LocalResponse::ok(Some("host stopping".to_owned())), true)
         }
@@ -680,6 +729,74 @@ pub async fn host_clear_password(paths: &ConfigPaths) -> Result<String, HostErro
     }
 }
 
+/// Queries pending `confirm_connect` / `exec.policy = "ask"` prompts and refreshes the CLI approver lease.
+pub async fn host_pending_confirmations(
+    paths: &ConfigPaths,
+) -> Result<Vec<PendingConfirmationInfo>, HostError> {
+    let resp = send_host_request(
+        paths,
+        LocalRequest::new(local_request::Kind::HostPendingConfirmations(
+            HostPendingConfirmationsRequest {},
+        )),
+    )
+    .await?;
+    match resp.kind()? {
+        local_response::Kind::PendingConfirmations(list) => Ok(list.items.clone()),
+        local_response::Kind::Error(err) => Err(HostError::IpcRejected {
+            code: err.error_code().unwrap_or(ErrorCode::Internal),
+            message: err.message.clone(),
+        }),
+        other => Err(HostError::IpcRejected {
+            code: ErrorCode::Internal,
+            message: format!("unexpected response to HostPendingConfirmations: {other:?}"),
+        }),
+    }
+}
+
+/// Submits an approval or denial decision for a pending host confirmation prompt.
+pub async fn host_respond_confirmation(
+    paths: &ConfigPaths,
+    id: &str,
+    allow: bool,
+) -> Result<String, HostError> {
+    let resp = send_host_request(
+        paths,
+        LocalRequest::new(local_request::Kind::HostRespondConfirmation(
+            HostRespondConfirmationRequest {
+                id: id.to_owned(),
+                allow,
+            },
+        )),
+    )
+    .await?;
+    expect_ok_response(resp, "HostRespondConfirmation")
+}
+
+/// Polls host PTY lifecycle events (`Opened` / `Closed`) since `after_seq` for `mirror_pty_to_gui`.
+pub async fn host_pty_events(
+    paths: &ConfigPaths,
+    after_seq: u64,
+) -> Result<HostPtyEventsResponse, HostError> {
+    let resp = send_host_request(
+        paths,
+        LocalRequest::new(local_request::Kind::HostPtyEvents(HostPtyEventsRequest {
+            after_seq,
+        })),
+    )
+    .await?;
+    match resp.kind()? {
+        local_response::Kind::HostPtyEvents(events) => Ok(events.clone()),
+        local_response::Kind::Error(err) => Err(HostError::IpcRejected {
+            code: err.error_code().unwrap_or(ErrorCode::Internal),
+            message: err.message.clone(),
+        }),
+        other => Err(HostError::IpcRejected {
+            code: ErrorCode::Internal,
+            message: format!("unexpected response to HostPtyEvents: {other:?}"),
+        }),
+    }
+}
+
 /// Queries active and detached PTY sessions from a running host over local IPC.
 pub async fn host_list_sessions(paths: &ConfigPaths) -> Result<PtySessionsList, HostError> {
     let resp = send_host_request(
@@ -852,6 +969,7 @@ where
     let opened = LocalResponse::new(local_response::Kind::StreamOpened(StreamOpenedResponse {
         stream_id: 0,
         welcome: None,
+        detail: String::new(),
     }));
     write_ipc_frame(&mut stream, &LocalIpcFrame::Response(opened)).await?;
 
