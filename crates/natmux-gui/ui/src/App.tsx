@@ -6,17 +6,197 @@ import { FileManager } from "./components/FileManager";
 import { HostPanel } from "./components/HostPanel";
 
 type HostSubTab = "screen" | "terminals" | "files";
-type MainView =
-  | { kind: "host"; host: string }
-  | { kind: "local_host" }
-  | { kind: "account" };
+type MainSection = "computers" | "local_host" | "account";
 
-export function App() {
-  const [peers, setPeers] = useState<PeersList>({ saved: [], discovered: [] });
-  const [openHosts, setOpenHosts] = useState<string[]>([]);
-  const [mainView, setMainView] = useState<MainView>({ kind: "local_host" });
+function SessionWindow({ initialHost }: { initialHost: string }) {
+  const [openHosts, setOpenHosts] = useState<string[]>(initialHost ? [initialHost] : []);
+  const [activeHost, setActiveHost] = useState<string | null>(initialHost || null);
   const [hostSubTabs, setHostSubTabs] = useState<Record<string, HostSubTab>>({});
+  const [peers, setPeers] = useState<PeersList>({ saved: [], discovered: [] });
   const [peerStatus, setPeerStatus] = useState<PeerStatus | null>(null);
+  const [upgrading, setUpgrading] = useState(false);
+  const [upgradeInfo, setUpgradeInfo] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const openHostTab = (name: string) => {
+    setOpenHosts((prev) => (prev.includes(name) ? prev : [...prev, name]));
+    setActiveHost(name);
+  };
+
+  const closeHostTab = (name: string) => {
+    setOpenHosts((prev) => {
+      const next = prev.filter((h) => h !== name);
+      if (activeHost === name) {
+        setActiveHost(next.length > 0 ? next[next.length - 1] : null);
+      }
+      return next;
+    });
+  };
+
+  useEffect(() => {
+    const refresh = async () => {
+      try {
+        setPeers(await api.listPeers(true));
+      } catch {}
+    };
+    void refresh();
+    const unlisten = api.onSessionOpenHost((h) => openHostTab(h));
+    const t = window.setInterval(() => void refresh(), 4000);
+    return () => {
+      window.clearInterval(t);
+      void unlisten.then((u) => u());
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!activeHost) {
+      setPeerStatus(null);
+      return;
+    }
+    const poll = async () => {
+      try {
+        setPeerStatus(await api.peerStatus(activeHost));
+      } catch {
+        setPeerStatus(null);
+      }
+    };
+    void poll();
+    const t = window.setInterval(() => void poll(), 3000);
+    return () => window.clearInterval(t);
+  }, [activeHost]);
+
+  const activeSubTab: HostSubTab = activeHost ? (hostSubTabs[activeHost] ?? "screen") : "screen";
+
+  return (
+    <div className="app-shell">
+      <main className="main-area">
+        <div className="host-tabsbar">
+          {openHosts.map((h) => {
+            const isOnline = peers.saved.some((p) => p.name === h && p.connected);
+            const active = activeHost === h;
+            return (
+              <div
+                key={h}
+                className={`host-tab ${active ? "active" : ""}`}
+                onClick={() => setActiveHost(h)}
+              >
+                <span className={`dot ${isOnline ? "online" : ""}`} style={{ marginRight: 0 }} />
+                <span>{h}</span>
+                <button
+                  className="host-tab-close"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    closeHostTab(h);
+                  }}
+                >
+                  ×
+                </button>
+              </div>
+            );
+          })}
+          <button
+            className="host-tab"
+            title="Додати вкладку підключення з головного вікна"
+            onClick={() => void api.focusMainWindow()}
+          >
+            +
+          </button>
+        </div>
+
+        {activeHost && (
+          <header className="topbar">
+            <div className="nav-tabs">
+              <button
+                className={`nav-tab ${activeSubTab === "screen" ? "active" : ""}`}
+                onClick={() => setHostSubTabs((p) => ({ ...p, [activeHost]: "screen" }))}
+              >
+                Екран
+              </button>
+              <button
+                className={`nav-tab ${activeSubTab === "terminals" ? "active" : ""}`}
+                onClick={() => setHostSubTabs((p) => ({ ...p, [activeHost]: "terminals" }))}
+              >
+                Термінали
+              </button>
+              <button
+                className={`nav-tab ${activeSubTab === "files" ? "active" : ""}`}
+                onClick={() => setHostSubTabs((p) => ({ ...p, [activeHost]: "files" }))}
+              >
+                Файли
+              </button>
+            </div>
+            <div className="row">
+              {peerStatus && (
+                <>
+                  <span className={`badge ${peerStatus.connected ? "ok" : "warn"}`}>
+                    {activeHost}: {peerStatus.path_kind}
+                    {peerStatus.rtt_ms !== null ? ` · ${peerStatus.rtt_ms.toFixed(1)} ms` : ""}
+                  </span>
+                  <button
+                    className="btn"
+                    disabled={upgrading}
+                    onClick={async () => {
+                      setError(null);
+                      setUpgradeInfo(null);
+                      setUpgrading(true);
+                      try {
+                        const res = await api.upgradeHost(activeHost);
+                        setUpgradeInfo(res.detail);
+                      } catch (e) {
+                        setError(String(e));
+                      } finally {
+                        setUpgrading(false);
+                      }
+                    }}
+                  >
+                    {upgrading ? "Оновлення..." : "Оновити хост"}
+                  </button>
+                </>
+              )}
+            </div>
+          </header>
+        )}
+
+        <div className="content">
+          {error && <div className="error-banner">{error}</div>}
+          {upgradeInfo && <div className="badge ok">{upgradeInfo}</div>}
+          {!activeHost ? (
+            <div className="card">
+              Усі вкладки сесій закриті. Натисніть «+» або оберіть ПК у головному вікні.
+            </div>
+          ) : (
+            <>
+              {activeSubTab === "screen" && <ScreenViewer key={activeHost} targetHost={activeHost} />}
+              {openHosts.map((h) => {
+                const visible = h === activeHost;
+                const sub = hostSubTabs[h] ?? "screen";
+                return (
+                  <div
+                    key={h}
+                    style={{
+                      display: visible && sub !== "screen" ? "flex" : "none",
+                      flex: 1,
+                      minHeight: 0,
+                      flexDirection: "column",
+                    }}
+                  >
+                    {sub === "terminals" ? <TerminalTabs targetHost={h} /> : <FileManager targetHost={h} />}
+                  </div>
+                );
+              })}
+            </>
+          )}
+        </div>
+      </main>
+    </div>
+  );
+}
+
+function MainLauncherWindow() {
+  const [peers, setPeers] = useState<PeersList>({ saved: [], discovered: [] });
+  const [selectedHost, setSelectedHost] = useState<string | null>(null);
+  const [peerStatus, setPeerStatus] = useState<PeerStatus | null>(null);
+  const [section, setSection] = useState<MainSection>("computers");
   const [account, setAccount] = useState<AccountStatus | null>(null);
   const [localHostRunning, setLocalHostRunning] = useState(false);
   const [localHostBusy, setLocalHostBusy] = useState(false);
@@ -25,37 +205,14 @@ export function App() {
   const [pwEndpointId, setPwEndpointId] = useState("");
   const [pwValue, setPwValue] = useState("");
   const [accountKeyInput, setAccountKeyInput] = useState("");
-  const [upgrading, setUpgrading] = useState(false);
-  const [upgradeInfo, setUpgradeInfo] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-
-  const selectedHost = mainView.kind === "host" ? mainView.host : null;
-  const activeSubTab: HostSubTab = selectedHost ? (hostSubTabs[selectedHost] ?? "screen") : "screen";
-
-  const openHostTab = (name: string) => {
-    setOpenHosts((prev) => (prev.includes(name) ? prev : [...prev, name]));
-    setMainView({ kind: "host", host: name });
-  };
-
-  const closeHostTab = (name: string) => {
-    setOpenHosts((prev) => {
-      const next = prev.filter((h) => h !== name);
-      if (mainView.kind === "host" && mainView.host === name) {
-        if (next.length > 0) setMainView({ kind: "host", host: next[next.length - 1] });
-        else setMainView({ kind: "local_host" });
-      }
-      return next;
-    });
-  };
 
   const refreshPeers = async () => {
     try {
       const list = await api.listPeers(true);
       setPeers(list);
-      if (openHosts.length === 0 && list.saved.length > 0) {
-        const first = list.saved[0].name;
-        setOpenHosts([first]);
-        setMainView({ kind: "host", host: first });
+      if (!selectedHost && list.saved.length > 0) {
+        setSelectedHost(list.saved[0].name);
       }
     } catch (e) {
       setError(String(e));
@@ -103,6 +260,8 @@ export function App() {
     return () => window.clearInterval(t);
   }, [selectedHost]);
 
+  const selectedPeer = peers.saved.find((p) => p.name === selectedHost) ?? null;
+
   return (
     <div className="app-shell">
       <aside className="sidebar">
@@ -131,47 +290,29 @@ export function App() {
           </button>
         </div>
 
-        <div className="peer-list">
-          {peers.saved.map((p) => (
-            <div
-              key={p.endpoint_id}
-              className={`peer-item ${selectedHost === p.name ? "active" : ""}`}
-              onClick={() => openHostTab(p.name)}
-            >
-              <span>
-                <span className={`dot ${p.connected ? "online" : ""}`} />
-                {p.name}
-              </span>
-              <button
-                className="btn danger"
-                style={{ padding: "1px 6px" }}
-                onClick={async (e) => {
-                  e.stopPropagation();
-                  await api.forgetPeer(p.name);
-                  closeHostTab(p.name);
-                  await refreshPeers();
-                }}
-              >
-                ×
-              </button>
-            </div>
-          ))}
+        <div className="nav-tabs" style={{ flexDirection: "column", gap: 3 }}>
+          <button
+            className={`nav-tab ${section === "computers" ? "active" : ""}`}
+            style={{ textAlign: "left" }}
+            onClick={() => setSection("computers")}
+          >
+            Комп'ютери й підключення
+          </button>
+          <button
+            className={`nav-tab ${section === "local_host" ? "active" : ""}`}
+            style={{ textAlign: "left" }}
+            onClick={() => setSection("local_host")}
+          >
+            Панель хоста (цей ПК)
+          </button>
+          <button
+            className={`nav-tab ${section === "account" ? "active" : ""}`}
+            style={{ textAlign: "left" }}
+            onClick={() => setSection("account")}
+          >
+            Акаунт
+          </button>
         </div>
-
-        {peers.discovered.length > 0 && (
-          <div style={{ fontSize: 11, color: "var(--muted)" }}>
-            LAN ({peers.discovered.length}):
-            {peers.discovered.map((d) => (
-              <div
-                key={d.endpoint_id}
-                style={{ cursor: "pointer", marginTop: 3 }}
-                onClick={() => setPwEndpointId(d.endpoint_id)}
-              >
-                • {d.endpoint_id.slice(0, 12)}…
-              </div>
-            ))}
-          </div>
-        )}
 
         <div className="card" style={{ marginTop: "auto", display: "flex", flexDirection: "column", gap: 6 }}>
           <strong style={{ fontSize: 12 }}>Додати хост</strong>
@@ -190,7 +331,8 @@ export function App() {
                 const name = await api.pairTicket(ticketInput.trim());
                 setTicketInput("");
                 await refreshPeers();
-                openHostTab(name);
+                setSelectedHost(name);
+                setSection("computers");
               } catch (e) {
                 setError(String(e));
               }
@@ -221,7 +363,8 @@ export function App() {
                 const name = await api.pairPassword(pwEndpointId.trim(), pwValue);
                 setPwValue("");
                 await refreshPeers();
-                openHostTab(name);
+                setSelectedHost(name);
+                setSection("computers");
               } catch (e) {
                 setError(String(e));
               }
@@ -233,107 +376,12 @@ export function App() {
       </aside>
 
       <main className="main-area">
-        <div className="host-tabsbar">
-          {openHosts.map((h) => {
-            const isOnline = peers.saved.some((p) => p.name === h && p.connected);
-            const active = mainView.kind === "host" && mainView.host === h;
-            return (
-              <div
-                key={h}
-                className={`host-tab ${active ? "active" : ""}`}
-                onClick={() => setMainView({ kind: "host", host: h })}
-              >
-                <span className={`dot ${isOnline ? "online" : ""}`} style={{ marginRight: 0 }} />
-                <span>{h}</span>
-                <button
-                  className="host-tab-close"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    closeHostTab(h);
-                  }}
-                >
-                  ×
-                </button>
-              </div>
-            );
-          })}
-          <button
-            className={`host-tab ${mainView.kind === "local_host" ? "active" : ""}`}
-            onClick={() => setMainView({ kind: "local_host" })}
-          >
-            <span className={`dot ${localHostRunning ? "online" : ""}`} style={{ marginRight: 0 }} />
-            Панель хоста
-          </button>
-          <button
-            className={`host-tab ${mainView.kind === "account" ? "active" : ""}`}
-            onClick={() => setMainView({ kind: "account" })}
-          >
-            Акаунт
-          </button>
-        </div>
-
-        {mainView.kind === "host" && selectedHost && (
-          <header className="topbar">
-            <div className="nav-tabs">
-              <button
-                className={`nav-tab ${activeSubTab === "screen" ? "active" : ""}`}
-                onClick={() => setHostSubTabs((p) => ({ ...p, [selectedHost]: "screen" }))}
-              >
-                Екран
-              </button>
-              <button
-                className={`nav-tab ${activeSubTab === "terminals" ? "active" : ""}`}
-                onClick={() => setHostSubTabs((p) => ({ ...p, [selectedHost]: "terminals" }))}
-              >
-                Термінали
-              </button>
-              <button
-                className={`nav-tab ${activeSubTab === "files" ? "active" : ""}`}
-                onClick={() => setHostSubTabs((p) => ({ ...p, [selectedHost]: "files" }))}
-              >
-                Файли
-              </button>
-            </div>
-            <div className="row">
-              {peerStatus && (
-                <>
-                  <span className={`badge ${peerStatus.connected ? "ok" : "warn"}`}>
-                    {selectedHost}: {peerStatus.path_kind}
-                    {peerStatus.rtt_ms !== null ? ` · ${peerStatus.rtt_ms.toFixed(1)} ms` : ""}
-                  </span>
-                  <button
-                    className="btn"
-                    disabled={upgrading}
-                    onClick={async () => {
-                      setError(null);
-                      setUpgradeInfo(null);
-                      setUpgrading(true);
-                      try {
-                        const res = await api.upgradeHost(selectedHost);
-                        setUpgradeInfo(res.detail);
-                        await refreshPeers();
-                      } catch (e) {
-                        setError(String(e));
-                      } finally {
-                        setUpgrading(false);
-                      }
-                    }}
-                  >
-                    {upgrading ? "Оновлення..." : "Оновити хост"}
-                  </button>
-                </>
-              )}
-            </div>
-          </header>
-        )}
-
         <div className="content">
           {error && <div className="error-banner">{error}</div>}
-          {upgradeInfo && <div className="badge ok">{upgradeInfo}</div>}
 
-          {mainView.kind === "local_host" ? (
+          {section === "local_host" ? (
             <HostPanel />
-          ) : mainView.kind === "account" ? (
+          ) : section === "account" ? (
             <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10, maxWidth: 560 }}>
               <strong>Особистий акаунт (Ed25519 P2P Sync)</strong>
               {account?.initialized ? (
@@ -386,32 +434,111 @@ export function App() {
                 </>
               )}
             </div>
-          ) : !selectedHost ? (
-            <div className="card">Оберіть або спарте хост у лівій панелі.</div>
           ) : (
-            <>
-              {activeSubTab === "screen" && <ScreenViewer key={selectedHost} targetHost={selectedHost} />}
-              {openHosts.map((h) => {
-                const visible = h === selectedHost;
-                const sub = hostSubTabs[h] ?? "screen";
-                return (
-                  <div
-                    key={h}
-                    style={{
-                      display: visible && sub !== "screen" ? "flex" : "none",
-                      flex: 1,
-                      minHeight: 0,
-                      flexDirection: "column",
-                    }}
-                  >
-                    {sub === "terminals" ? <TerminalTabs targetHost={h} /> : <FileManager targetHost={h} />}
+            <div style={{ display: "flex", gap: 12, flex: 1, minHeight: 0 }}>
+              <div className="card" style={{ flex: 1, display: "flex", flexDirection: "column", gap: 8, overflowY: "auto" }}>
+                <strong>Збережені ПК ({peers.saved.length})</strong>
+                {peers.saved.length === 0 ? (
+                  <div style={{ color: "var(--muted)", fontSize: 12 }}>
+                    Немає збережених пристроїв. Додайте хост ліворуч.
                   </div>
-                );
-              })}
-            </>
+                ) : (
+                  peers.saved.map((p) => (
+                    <div
+                      key={p.endpoint_id}
+                      className={`peer-item ${selectedHost === p.name ? "active" : ""}`}
+                      onClick={() => setSelectedHost(p.name)}
+                      onDoubleClick={() => void api.openSessionWindow(p.name)}
+                    >
+                      <span>
+                        <span className={`dot ${p.connected ? "online" : ""}`} />
+                        {p.name}
+                      </span>
+                      <div className="row" style={{ gap: 6 }}>
+                        <button
+                          className="btn primary"
+                          style={{ padding: "2px 10px", fontSize: 12 }}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void api.openSessionWindow(p.name);
+                          }}
+                        >
+                          Підключитися
+                        </button>
+                        <button
+                          className="btn danger"
+                          style={{ padding: "2px 7px" }}
+                          onClick={async (e) => {
+                            e.stopPropagation();
+                            await api.forgetPeer(p.name);
+                            if (selectedHost === p.name) setSelectedHost(null);
+                            await refreshPeers();
+                          }}
+                        >
+                          ×
+                        </button>
+                      </div>
+                    </div>
+                  ))
+                )}
+
+                {peers.discovered.length > 0 && (
+                  <div style={{ marginTop: 8, borderTop: "1px solid var(--border)", paddingTop: 8 }}>
+                    <strong style={{ fontSize: 12 }}>Знайдені в LAN ({peers.discovered.length})</strong>
+                    {peers.discovered.map((d) => (
+                      <div
+                        key={d.endpoint_id}
+                        className="peer-item"
+                        onClick={() => setPwEndpointId(d.endpoint_id)}
+                      >
+                        <span style={{ fontFamily: "monospace", fontSize: 12 }}>{d.endpoint_id.slice(0, 20)}…</span>
+                        <span style={{ fontSize: 11, color: "var(--muted)" }}>клік для пароля</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="card" style={{ width: 320, display: "flex", flexDirection: "column", gap: 10 }}>
+                {selectedPeer ? (
+                  <>
+                    <strong style={{ fontSize: 15 }}>{selectedPeer.name}</strong>
+                    <div style={{ fontSize: 11, color: "var(--muted)", fontFamily: "monospace", wordBreak: "break-all" }}>
+                      {selectedPeer.endpoint_id}
+                    </div>
+                    {peerStatus && (
+                      <div className={`badge ${peerStatus.connected ? "ok" : "warn"}`}>
+                        {peerStatus.path_kind}
+                        {peerStatus.rtt_ms !== null ? ` · ${peerStatus.rtt_ms.toFixed(1)} ms` : ""}
+                      </div>
+                    )}
+                    <button
+                      className="btn primary"
+                      onClick={() => void api.openSessionWindow(selectedPeer.name)}
+                    >
+                      Дистанційне керування (окреме вікно)
+                    </button>
+                  </>
+                ) : (
+                  <div style={{ color: "var(--muted)", fontSize: 12 }}>
+                    Оберіть ПК зі списку, щоб переглянути статус і відкрити сесію в окремому вікні.
+                  </div>
+                )}
+              </div>
+            </div>
           )}
         </div>
       </main>
     </div>
   );
+}
+
+export function App() {
+  const params = new URLSearchParams(window.location.search);
+  const winKind = params.get("window");
+  const initialHost = params.get("host") ?? "";
+  if (winKind === "session") {
+    return <SessionWindow initialHost={initialHost} />;
+  }
+  return <MainLauncherWindow />;
 }

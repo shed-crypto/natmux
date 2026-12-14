@@ -260,6 +260,10 @@ export const api = {
   hostStart: () => invoke<void>("host_start_cmd"),
   hostStop: () => invoke<void>("host_stop_cmd"),
   hostSetAutostart: (enabled: boolean) => invoke<void>("host_set_autostart_cmd", { enabled }),
+  openSessionWindow: (host: string) => invoke<void>("open_session_window", { host }),
+  focusMainWindow: () => invoke<void>("focus_main_window"),
+  onSessionOpenHost: (cb: (host: string) => void) =>
+    listen<string>("session-open-host", (ev) => cb(ev.payload)),
   hostPairTicket: (role: string, ttlSecs?: number) =>
     invoke<HostTicket>("host_pair_ticket", { role, ttlSecs: ttlSecs ?? null }),
   hostRespondConfirmation: (id: string, allow: boolean) =>

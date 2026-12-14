@@ -114,6 +114,8 @@ fn main() {
             commands::host_start_cmd,
             commands::host_stop_cmd,
             commands::host_set_autostart_cmd,
+            commands::open_session_window,
+            commands::focus_main_window,
             commands::host_pair_ticket,
             commands::host_respond_confirmation_cmd,
             commands::host_revoke_peer_cmd,

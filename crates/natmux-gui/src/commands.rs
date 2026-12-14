@@ -1374,6 +1374,45 @@ pub async fn host_set_autostart_cmd(
 }
 
 #[tauri::command]
+pub async fn open_session_window(app: AppHandle, host: String) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("session") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+        let _ = app.emit_to("session", "session-open-host", host);
+        return Ok(());
+    }
+    let encoded: String = host
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect();
+    let url = format!("index.html?window=session&host={encoded}");
+    tauri::WebviewWindowBuilder::new(&app, "session", tauri::WebviewUrl::App(url.into()))
+        .title("natmux — Сесія")
+        .inner_size(1280.0, 820.0)
+        .min_inner_size(800.0, 520.0)
+        .build()
+        .map_err(err_str)?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn focus_main_window(app: AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn host_pair_ticket(
     state: State<'_, GuiState>,
     role: String,
