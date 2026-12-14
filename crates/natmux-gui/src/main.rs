@@ -85,6 +85,7 @@ fn main() {
             commands::stop_screen_session,
             commands::screen_viewport_update,
             commands::screen_request_keyframe,
+            commands::screen_send_sas,
             commands::send_input_key,
             commands::send_input_mouse_abs,
             commands::send_input_mouse_button,

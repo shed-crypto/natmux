@@ -21,6 +21,7 @@ const TAG_CURSOR_POS: u8 = 0x09;
 const TAG_CURSOR_VISIBILITY: u8 = 0x0A;
 const TAG_STOP: u8 = 0x0B;
 const TAG_CLOSE: u8 = 0x0C;
+const TAG_SEND_SAS: u8 = 0x0D;
 
 /// Capture source category.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, prost::Enumeration)]
@@ -301,6 +302,8 @@ pub enum ScreenFrame {
     CursorVisibility(CursorVisibility),
     /// Session stop notification or request.
     Stop(ScreenStop),
+    /// Request host service to inject Secure Attention Sequence (`Ctrl+Alt+Del`, v0.4).
+    SendSas,
     /// Clean stream close.
     Close,
 }
@@ -324,6 +327,7 @@ impl ScreenFrame {
                 encode_proto_frame(TAG_CURSOR_VISIBILITY, m, MAX_SCREEN_FRAME, dst)
             }
             Self::Stop(m) => encode_proto_frame(TAG_STOP, m, MAX_SCREEN_FRAME, dst),
+            Self::SendSas => encode_frame(TAG_SEND_SAS, &[], MAX_SCREEN_FRAME, dst),
             Self::Close => encode_frame(TAG_CLOSE, &[], MAX_SCREEN_FRAME, dst),
         }
     }
@@ -347,6 +351,7 @@ impl ScreenFrame {
             TAG_CURSOR_POS => Ok(Self::CursorPos(decode_proto_payload(raw.payload)?)),
             TAG_CURSOR_VISIBILITY => Ok(Self::CursorVisibility(decode_proto_payload(raw.payload)?)),
             TAG_STOP => Ok(Self::Stop(decode_proto_payload(raw.payload)?)),
+            TAG_SEND_SAS => Ok(Self::SendSas),
             TAG_CLOSE => Ok(Self::Close),
             tag => Err(ProtoError::UnknownFrameTag {
                 stream: StreamType::Screen,

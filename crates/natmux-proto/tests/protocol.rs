@@ -1051,6 +1051,7 @@ fn screen_video_input_clipboard_and_v03_local_ipc_roundtrips() {
             mode: ScreenMode::Auto as i32,
         }),
         ScreenFrame::RequestKeyframe,
+        ScreenFrame::SendSas,
         ScreenFrame::CursorShape(CursorShape {
             cursor_id: 7,
             width: 32,

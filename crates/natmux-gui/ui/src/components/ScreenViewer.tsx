@@ -642,6 +642,15 @@ export function ScreenViewer({ targetHost }: Props) {
         </button>
         <button
           className="btn"
+          disabled={!session?.allow_control}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => void api.screenSendSas()}
+          title="Надіслати Ctrl+Alt+Del (працює в режимі сервісу Windows)"
+        >
+          Ctrl+Alt+Del
+        </button>
+        <button
+          className="btn"
           onMouseDown={(e) => e.preventDefault()}
           onClick={() => {
             void stageRef.current?.requestFullscreen?.()?.then(() => {

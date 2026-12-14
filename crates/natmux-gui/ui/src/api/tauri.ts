@@ -189,6 +189,7 @@ export const api = {
   screenViewportUpdate: (width: number, height: number, mode?: "auto" | "crisp" | "smooth") =>
     invoke<void>("screen_viewport_update", { width, height, mode: mode ?? null }),
   screenRequestKeyframe: () => invoke<void>("screen_request_keyframe"),
+  screenSendSas: () => invoke<void>("screen_send_sas"),
 
   sendInputKey: (hidUsage: number, pressed: boolean) =>
     invoke<void>("send_input_key", { hidUsage, pressed }),
