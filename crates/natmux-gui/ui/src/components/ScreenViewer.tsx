@@ -2,13 +2,16 @@ import { useEffect, useRef, useState } from "react";
 import { api, CODE_TO_HID, type ScreenEvent, type ScreenSession, type ScreenSources } from "../api/tauri";
 import {
   IconClipboard,
-  IconKeyboard,
+  IconLock,
   IconLogOut,
   IconMaximize,
   IconMonitor,
   IconPlay,
   IconRefresh,
+  IconSliders,
   IconSquare,
+  IconUnlock,
+  IconZap,
 } from "./Icons";
 
 interface Props {
@@ -98,6 +101,7 @@ export function ScreenViewer({ targetHost }: Props) {
   const [captureKeys, setCaptureKeys] = useState(false);
   const [escapeMode, setEscapeMode] = useState<EscapeMode>("right_ctrl");
   const [topBarMode, setTopBarMode] = useState<TopBarMode>("hover_delay");
+  const [openMenu, setOpenMenu] = useState<"settings" | "actions" | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [topBarVisible, setTopBarVisible] = useState(false);
   const [cursorVis, setCursorVis] = useState(true);
@@ -532,24 +536,6 @@ export function ScreenViewer({ targetHost }: Props) {
             </button>
           );
         })}
-        <select
-          className="select"
-          value={selectedSource}
-          onChange={(e) => setSelectedSource(e.target.value)}
-          disabled={!!session}
-          style={{ maxWidth: 210 }}
-        >
-          {sources.monitors.map((m) => (
-            <option key={m.id} value={`monitor:${m.id}`}>
-              {m.name} ({m.width}×{m.height}){m.is_primary ? " *" : ""}
-            </option>
-          ))}
-          {sources.windows.map((w) => (
-            <option key={w.id} value={`window:${w.id}`}>
-              Вікно: {w.title} [{w.process_name}]
-            </option>
-          ))}
-        </select>
         <button
           className="btn icon"
           onClick={refreshSources}
@@ -570,14 +556,20 @@ export function ScreenViewer({ targetHost }: Props) {
           </button>
         )}
         <span className="sep" />
-        <label className="check" title="Піксель-у-піксель без масштабування">
-          <input
-            type="checkbox"
-            checked={sharp1to1}
-            onChange={(e) => setSharp1to1(e.target.checked)}
-          />
-          1:1
-        </label>
+        <button
+          className={`btn ${captureKeys ? "ok" : ""}`}
+          disabled={!session?.allow_control}
+          title={`Блокує Win / Alt+Tab та мишу всередині віддаленого ПК. Вихід: ${escapeLabel}`}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => {
+            const next = !captureKeys;
+            setCaptureKeys(next);
+            if (next) canvasRef.current?.focus();
+          }}
+        >
+          {captureKeys ? <IconLock size={13} /> : <IconUnlock size={13} />}
+          {captureKeys ? "Ввід захоплено" : "Перехопити ввід"}
+        </button>
         <label className="check" title="Синхронізація буфера обміну">
           <input
             type="checkbox"
@@ -587,99 +579,159 @@ export function ScreenViewer({ targetHost }: Props) {
           <IconClipboard size={13} />
           Буфер
         </label>
-        <button
-          className={`btn ${captureKeys ? "ok" : ""}`}
-          disabled={!session?.allow_control}
-          title={`Перехоплення Win / Alt+Tab. Вихід: ${escapeLabel}`}
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={() => {
-            const next = !captureKeys;
-            setCaptureKeys(next);
-            if (next) canvasRef.current?.focus();
-          }}
-        >
-          <IconKeyboard size={13} />
-          {captureKeys ? "Захоплено" : "Клавіші"}
-        </button>
-        <select
-          className="select"
-          value={screenMode}
-          onChange={(e) => {
-            const next = e.target.value as "auto" | "crisp" | "smooth";
-            setScreenMode(next);
-            if (session) {
-              const rect = stageRef.current?.getBoundingClientRect();
-              const dpr = window.devicePixelRatio || 1;
-              const vw = sharp1to1 ? 3840 : Math.max(640, Math.round((rect?.width ?? 1280) * dpr));
-              const vh = sharp1to1 ? 2160 : Math.max(360, Math.round((rect?.height ?? 720) * dpr));
-              void api.screenViewportUpdate(vw, vh, next);
-            }
-          }}
-          title="Режим кодування екрана"
-        >
-          <option value="auto">Якість: Авто</option>
-          <option value="crisp">Якість: Чіткий (1:1)</option>
-          <option value="smooth">Якість: Плавний (H.264)</option>
-        </select>
-        <select
-          className="select"
-          value={mouseMode}
-          onChange={(e) => setMouseMode(e.target.value as "auto" | "abs" | "rel")}
-          title="Режим миші (Авто вмикає відносну мишу для 3D-ігор при захопленні)"
-        >
-          <option value="auto">Миша: Авто</option>
-          <option value="abs">Миша: Абсолютна</option>
-          <option value="rel">Миша: Гра (Raw)</option>
-        </select>
-        <select
-          className="select"
-          value={escapeMode}
-          onChange={(e) => setEscapeMode(e.target.value as EscapeMode)}
-          title="Клавіша виходу із захоплення"
-        >
-          <option value="right_ctrl">Вихід: Правий Ctrl</option>
-          <option value="ctrl_alt_shift_z">Вихід: Ctrl+Alt+Shift+Z</option>
-        </select>
-        <select
-          className="select"
-          value={topBarMode}
-          onChange={(e) => setTopBarMode(e.target.value as TopBarMode)}
-          title="Режим верхньої панелі у Fullscreen / Захопленні"
-        >
-          <option value="hover_delay">Панель: утримання зверху</option>
-          <option value="always">Панель: постійна</option>
-          <option value="hidden">Панель: прихована</option>
-        </select>
-        <button
-          className="btn"
-          disabled={!session?.allow_control}
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={() => sendCombo([0xe3])}
-        >
-          Win
-        </button>
-        <button
-          className="btn"
-          disabled={!session?.allow_control}
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={() => sendCombo([0xe2, 0x2b])}
-        >
-          Alt+Tab
-        </button>
-        <button
-          className="btn"
-          disabled={!session?.allow_control}
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={() => void api.screenSendSas()}
-          title="Надіслати Ctrl+Alt+Del (працює в режимі сервісу Windows)"
-        >
-          Ctrl+Alt+Del
-        </button>
+        <label className="check" title="Піксель-у-піксель без масштабування">
+          <input
+            type="checkbox"
+            checked={sharp1to1}
+            onChange={(e) => setSharp1to1(e.target.checked)}
+          />
+          1:1
+        </label>
+
+        <div className="popover-wrap">
+          <button
+            className={`btn ${openMenu === "actions" ? "primary" : ""}`}
+            disabled={!session?.allow_control}
+            title="Надіслати системні комбінації"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => setOpenMenu((m) => (m === "actions" ? null : "actions"))}
+          >
+            <IconZap size={13} />
+            Дії
+          </button>
+          {openMenu === "actions" && (
+            <div className="popover-menu" style={{ minWidth: 160 }}>
+              <button
+                className="btn"
+                onClick={() => {
+                  sendCombo([0xe3]);
+                  setOpenMenu(null);
+                }}
+              >
+                Win
+              </button>
+              <button
+                className="btn"
+                onClick={() => {
+                  sendCombo([0xe2, 0x2b]);
+                  setOpenMenu(null);
+                }}
+              >
+                Alt+Tab
+              </button>
+              <button
+                className="btn"
+                title="Працює в режимі сервісу Windows"
+                onClick={() => {
+                  void api.screenSendSas();
+                  setOpenMenu(null);
+                }}
+              >
+                Ctrl+Alt+Del
+              </button>
+            </div>
+          )}
+        </div>
+
+        <div className="popover-wrap">
+          <button
+            className={`btn ${openMenu === "settings" ? "primary" : ""}`}
+            title="Налаштування джерела, якості, миші та виходу"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => setOpenMenu((m) => (m === "settings" ? null : "settings"))}
+          >
+            <IconSliders size={13} />
+            Параметри
+          </button>
+          {openMenu === "settings" && (
+            <div className="popover-menu">
+              <div className="popover-row">
+                <span>Джерело</span>
+                <select
+                  className="select"
+                  value={selectedSource}
+                  onChange={(e) => setSelectedSource(e.target.value)}
+                  disabled={!!session}
+                >
+                  {sources.monitors.map((m) => (
+                    <option key={m.id} value={`monitor:${m.id}`}>
+                      {m.name} ({m.width}×{m.height}){m.is_primary ? " *" : ""}
+                    </option>
+                  ))}
+                  {sources.windows.map((w) => (
+                    <option key={w.id} value={`window:${w.id}`}>
+                      Вікно: {w.title} [{w.process_name}]
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="popover-row">
+                <span>Якість</span>
+                <select
+                  className="select"
+                  value={screenMode}
+                  onChange={(e) => {
+                    const next = e.target.value as "auto" | "crisp" | "smooth";
+                    setScreenMode(next);
+                    if (session) {
+                      const rect = stageRef.current?.getBoundingClientRect();
+                      const dpr = window.devicePixelRatio || 1;
+                      const vw = sharp1to1 ? 3840 : Math.max(640, Math.round((rect?.width ?? 1280) * dpr));
+                      const vh = sharp1to1 ? 2160 : Math.max(360, Math.round((rect?.height ?? 720) * dpr));
+                      void api.screenViewportUpdate(vw, vh, next);
+                    }
+                  }}
+                >
+                  <option value="auto">Авто</option>
+                  <option value="crisp">Чіткий (1:1)</option>
+                  <option value="smooth">Плавний (H.264)</option>
+                </select>
+              </div>
+              <div className="popover-row">
+                <span>Миша</span>
+                <select
+                  className="select"
+                  value={mouseMode}
+                  onChange={(e) => setMouseMode(e.target.value as "auto" | "abs" | "rel")}
+                >
+                  <option value="auto">Авто</option>
+                  <option value="abs">Абсолютна</option>
+                  <option value="rel">Гра (Raw)</option>
+                </select>
+              </div>
+              <div className="popover-row">
+                <span>Вихід</span>
+                <select
+                  className="select"
+                  value={escapeMode}
+                  onChange={(e) => setEscapeMode(e.target.value as EscapeMode)}
+                >
+                  <option value="right_ctrl">Правий Ctrl</option>
+                  <option value="ctrl_alt_shift_z">Ctrl+Alt+Shift+Z</option>
+                </select>
+              </div>
+              <div className="popover-row">
+                <span>Панель</span>
+                <select
+                  className="select"
+                  value={topBarMode}
+                  onChange={(e) => setTopBarMode(e.target.value as TopBarMode)}
+                >
+                  <option value="hover_delay">Утримання зверху</option>
+                  <option value="always">Постійна</option>
+                  <option value="hidden">Прихована</option>
+                </select>
+              </div>
+            </div>
+          )}
+        </div>
+
         <button
           className="btn icon"
           title="На весь екран"
           onMouseDown={(e) => e.preventDefault()}
           onClick={() => {
+            setOpenMenu(null);
             void stageRef.current?.requestFullscreen?.()?.then(() => {
               const kb = (navigator as { keyboard?: { lock?: (keys?: string[]) => Promise<void> } })
                 .keyboard;
@@ -691,7 +743,7 @@ export function ScreenViewer({ targetHost }: Props) {
           <IconMaximize size={13} />
         </button>
         <span className="status-text">
-          {session ? `${resLabel} · ${fps} FPS · ${session.allow_control ? "керування" : "перегляд"}` : "очікування"}
+          {session ? `${resLabel} · ${fps} FPS` : "очікування"}
         </span>
       </div>
 

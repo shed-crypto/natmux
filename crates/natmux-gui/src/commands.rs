@@ -1394,12 +1394,15 @@ pub async fn open_session_window(app: AppHandle, host: String) -> Result<(), Str
         })
         .collect();
     let url = format!("index.html?window=session&host={encoded}");
-    let win = tauri::WebviewWindowBuilder::new(&app, "session", tauri::WebviewUrl::App(url.into()))
-        .title("natmux — Сесія")
-        .inner_size(1280.0, 820.0)
-        .min_inner_size(800.0, 520.0)
-        .build()
-        .map_err(err_str)?;
+    let mut builder =
+        tauri::WebviewWindowBuilder::new(&app, "session", tauri::WebviewUrl::App(url.into()))
+            .title("natmux — Сесія")
+            .inner_size(1280.0, 820.0)
+            .min_inner_size(800.0, 520.0);
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon).map_err(err_str)?;
+    }
+    let win = builder.build().map_err(err_str)?;
     crate::configure_webview_window(&win);
     Ok(())
 }
