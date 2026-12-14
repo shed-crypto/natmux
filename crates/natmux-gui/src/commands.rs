@@ -1377,6 +1377,22 @@ pub async fn host_set_autostart_cmd(
     Ok(())
 }
 
+fn fit_session_window_size(mon_log_w: f64, mon_log_h: f64, aspect_w: f64, aspect_h: f64) -> (f64, f64) {
+    const TOP_CHROME_PX: f64 = 136.0;
+    const SIDE_PAD_PX: f64 = 16.0;
+    let max_h = (mon_log_h * 0.82).clamp(460.0, 720.0);
+    let max_w = (mon_log_w * 0.94).max(720.0);
+    let aspect = (aspect_w / aspect_h.max(1.0)).clamp(0.5, 4.0);
+    let stage_h = (max_h - TOP_CHROME_PX).max(320.0);
+    let ideal_w = stage_h * aspect + SIDE_PAD_PX;
+    if ideal_w > max_w {
+        let clamped_h = ((max_w - SIDE_PAD_PX) / aspect + TOP_CHROME_PX).clamp(460.0, max_h);
+        (max_w, clamped_h)
+    } else {
+        (ideal_w.max(720.0), max_h)
+    }
+}
+
 #[tauri::command]
 pub async fn open_session_window(app: AppHandle, host: String) -> Result<(), String> {
     if let Some(win) = app.get_webview_window("session") {
@@ -1397,16 +1413,12 @@ pub async fn open_session_window(app: AppHandle, host: String) -> Result<(), Str
         })
         .collect();
     let url = format!("index.html?window=session&host={encoded}");
-    const TOP_CHROME_PX: f64 = 136.0;
-    const SIDE_PAD_PX: f64 = 16.0;
     let (mut win_w, mut win_h) = (984.0_f64, 680.0_f64);
     if let Ok(Some(mon)) = app.primary_monitor() {
         let scale = mon.scale_factor().max(1.0);
         let log_w = mon.size().width as f64 / scale;
         let log_h = mon.size().height as f64 / scale;
-        win_h = (log_h * 0.82).clamp(460.0, 720.0);
-        let stage_h = (win_h - TOP_CHROME_PX).max(320.0);
-        win_w = (stage_h * (16.0 / 9.0) + SIDE_PAD_PX).clamp(720.0, log_w * 0.90);
+        (win_w, win_h) = fit_session_window_size(log_w, log_h, 16.0, 9.0);
     }
     let mut builder =
         tauri::WebviewWindowBuilder::new(&app, "session", tauri::WebviewUrl::App(url.into()))
@@ -1419,6 +1431,36 @@ pub async fn open_session_window(app: AppHandle, host: String) -> Result<(), Str
     }
     let win = builder.build().map_err(err_str)?;
     crate::configure_webview_window(&win);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn fit_session_window_aspect(
+    app: AppHandle,
+    width: u32,
+    height: u32,
+) -> Result<(), String> {
+    if width == 0 || height == 0 {
+        return Ok(());
+    }
+    let Some(win) = app.get_webview_window("session") else {
+        return Ok(());
+    };
+    if win.is_maximized().unwrap_or(false) || win.is_fullscreen().unwrap_or(false) {
+        return Ok(());
+    }
+    let mon = win
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| app.primary_monitor().ok().flatten());
+    if let Some(mon) = mon {
+        let scale = mon.scale_factor().max(1.0);
+        let log_w = mon.size().width as f64 / scale;
+        let log_h = mon.size().height as f64 / scale;
+        let (win_w, win_h) = fit_session_window_size(log_w, log_h, width as f64, height as f64);
+        let _ = win.set_size(tauri::LogicalSize::new(win_w, win_h));
+    }
     Ok(())
 }
 

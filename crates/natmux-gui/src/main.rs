@@ -121,6 +121,7 @@ fn main() {
             commands::host_stop_cmd,
             commands::host_set_autostart_cmd,
             commands::open_session_window,
+            commands::fit_session_window_aspect,
             commands::focus_main_window,
             commands::host_pair_ticket,
             commands::host_respond_confirmation_cmd,

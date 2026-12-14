@@ -122,6 +122,7 @@ export function ScreenViewer({ targetHost }: Props) {
   const hideTimerRef = useRef<number | null>(null);
   const sharp1to1Ref = useRef(sharp1to1);
   sharp1to1Ref.current = sharp1to1;
+  const lastFittedRef = useRef<string>("");
   const keyChainRef = useRef<Promise<void>>(Promise.resolve());
 
   const enqueueKey = (hid: number, pressed: boolean) => {
@@ -212,6 +213,14 @@ export function ScreenViewer({ targetHost }: Props) {
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
+
+  useEffect(() => {
+    if (frameSize.w <= 0 || frameSize.h <= 0 || isFullscreen) return;
+    const key = `${frameSize.w}x${frameSize.h}`;
+    if (lastFittedRef.current === key) return;
+    lastFittedRef.current = key;
+    void api.fitSessionWindowAspect(frameSize.w, frameSize.h).catch(() => {});
+  }, [frameSize.w, frameSize.h, isFullscreen]);
 
   useEffect(() => {
     void api
