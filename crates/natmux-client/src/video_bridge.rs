@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use futures_util::SinkExt;
 use natmux_proto::wire::local_ipc::VideoBridgeResponse;
-use natmux_proto::wire::video::VideoFrameChunk;
+use natmux_proto::wire::video::{VideoFrameChunk, VideoTileFrame};
 use rand::RngCore;
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
@@ -18,10 +18,19 @@ use crate::error::ClientError;
 
 const BRIDGE_ACCEPT_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Video payload forwarded from the QUIC `Video` stream to the localhost WebSocket bridge.
+#[derive(Debug, Clone)]
+pub enum BridgedVideoFrame {
+    /// H.264 Annex B frame (`flags & 0x02 == 0`).
+    H264(VideoFrameChunk),
+    /// Lossless `zstd`-compressed tile frame (`flags & 0x02 != 0`).
+    Tiles(VideoTileFrame),
+}
+
 /// Binds a one-time localhost WebSocket endpoint forwarding `rx` frames to the first
 /// authenticated GUI client presenting `?token=<token>`.
 pub async fn spawn_video_bridge(
-    mut rx: mpsc::Receiver<VideoFrameChunk>,
+    mut rx: mpsc::Receiver<BridgedVideoFrame>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<VideoBridgeResponse, ClientError> {
     let listener = TcpListener::bind("127.0.0.1:0")
@@ -90,16 +99,56 @@ pub async fn spawn_video_bridge(
                         break;
                     }
                 }
-                chunk = rx.recv() => {
-                    let Some(chunk) = chunk else {
+                item = rx.recv() => {
+                    let Some(item) = item else {
                         break;
                     };
-                    let mut packet = Vec::with_capacity(17 + chunk.annex_b.len());
-                    packet.extend_from_slice(&chunk.pts_us.to_le_bytes());
-                    packet.extend_from_slice(&chunk.width.to_le_bytes());
-                    packet.extend_from_slice(&chunk.height.to_le_bytes());
-                    packet.push(u8::from(chunk.is_keyframe));
-                    packet.extend_from_slice(&chunk.annex_b);
+                    let packet = match item {
+                        BridgedVideoFrame::H264(chunk) => {
+                            let mut packet = Vec::with_capacity(17 + chunk.annex_b.len());
+                            packet.extend_from_slice(&chunk.pts_us.to_le_bytes());
+                            packet.extend_from_slice(&chunk.width.to_le_bytes());
+                            packet.extend_from_slice(&chunk.height.to_le_bytes());
+                            packet.push(u8::from(chunk.is_keyframe));
+                            packet.extend_from_slice(&chunk.annex_b);
+                            packet
+                        }
+                        BridgedVideoFrame::Tiles(tf) => {
+                            let mut packet = Vec::with_capacity(21 + tf.tiles.len() * 64 * 64 * 4);
+                            packet.extend_from_slice(&tf.pts_us.to_le_bytes());
+                            packet.extend_from_slice(&tf.frame_width.to_le_bytes());
+                            packet.extend_from_slice(&tf.frame_height.to_le_bytes());
+                            let mut flags = 0x02u8;
+                            if tf.is_full_frame {
+                                flags |= 0x01;
+                            }
+                            packet.push(flags);
+                            let mut valid_tiles: Vec<(u32, u32, u32, u32, Vec<u8>)> =
+                                Vec::with_capacity(tf.tiles.len());
+                            for t in tf.tiles {
+                                let expected = (t.width as usize)
+                                    .saturating_mul(t.height as usize)
+                                    .saturating_mul(4);
+                                if expected == 0 {
+                                    continue;
+                                }
+                                if let Ok(raw) = zstd::bulk::decompress(&t.zstd_rgba, expected)
+                                    && raw.len() == expected
+                                {
+                                    valid_tiles.push((t.x, t.y, t.width, t.height, raw));
+                                }
+                            }
+                            packet.extend_from_slice(&(valid_tiles.len() as u32).to_le_bytes());
+                            for (x, y, tw, th, raw) in valid_tiles {
+                                packet.extend_from_slice(&x.to_le_bytes());
+                                packet.extend_from_slice(&y.to_le_bytes());
+                                packet.extend_from_slice(&tw.to_le_bytes());
+                                packet.extend_from_slice(&th.to_le_bytes());
+                                packet.extend_from_slice(&raw);
+                            }
+                            packet
+                        }
+                    };
                     if ws.send(Message::Binary(packet.into())).await.is_err() {
                         break;
                     }

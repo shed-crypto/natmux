@@ -1048,6 +1048,7 @@ fn screen_video_input_clipboard_and_v03_local_ipc_roundtrips() {
         ScreenFrame::ViewportUpdate(ScreenViewportUpdate {
             width: 1280,
             height: 720,
+            mode: ScreenMode::Auto as i32,
         }),
         ScreenFrame::RequestKeyframe,
         ScreenFrame::CursorShape(CursorShape {

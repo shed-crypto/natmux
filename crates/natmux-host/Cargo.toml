@@ -18,6 +18,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 tracing.workspace = true
 vt100.workspace = true
+zstd.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [

@@ -505,7 +505,7 @@ impl DaemonCore {
         &self,
         target_host: &str,
         session_id: &str,
-    ) -> Result<tokio::sync::mpsc::Receiver<natmux_proto::wire::video::VideoFrameChunk>, ClientError>
+    ) -> Result<tokio::sync::mpsc::Receiver<crate::video_bridge::BridgedVideoFrame>, ClientError>
     {
         let (_, peer) = self.pool.resolve_target(target_host).await?;
         let pooled = self.pool.get_or_connect(&peer).await?;

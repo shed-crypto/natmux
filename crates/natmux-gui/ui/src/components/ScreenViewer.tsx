@@ -83,6 +83,7 @@ export function ScreenViewer({ targetHost }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [clipboardSync, setClipboardSync] = useState(true);
   const [sharp1to1, setSharp1to1] = useState(true);
+  const [screenMode, setScreenMode] = useState<"auto" | "crisp" | "smooth">("auto");
   const [captureKeys, setCaptureKeys] = useState(false);
   const [escapeMode, setEscapeMode] = useState<EscapeMode>("right_ctrl");
   const [topBarMode, setTopBarMode] = useState<TopBarMode>("hover_delay");
@@ -296,7 +297,39 @@ export function ScreenViewer({ targetHost }: Props) {
       const ptsUs = Number(view.getBigUint64(0, true));
       const w = view.getUint32(8, true);
       const h = view.getUint32(12, true);
-      const isKey = (view.getUint8(16) & 1) !== 0;
+      const flags = view.getUint8(16);
+      const isKey = (flags & 1) !== 0;
+      const isTileFrame = (flags & 2) !== 0;
+
+      if (isTileFrame) {
+        if (ev.data.byteLength < 21) return;
+        if (w !== configuredW || h !== configuredH) {
+          configuredW = w;
+          configuredH = h;
+          allocTex(w, h);
+          configureDecoder(w, h);
+        }
+        const tileCount = view.getUint32(17, true);
+        let off = 21;
+        for (let i = 0; i < tileCount; i++) {
+          if (off + 16 > ev.data.byteLength) break;
+          const tx = view.getUint32(off, true);
+          const ty = view.getUint32(off + 4, true);
+          const tw = view.getUint32(off + 8, true);
+          const th = view.getUint32(off + 12, true);
+          off += 16;
+          const byteLen = tw * th * 4;
+          if (off + byteLen > ev.data.byteLength) break;
+          const pixels = new Uint8Array(ev.data, off, byteLen);
+          gl.texSubImage2D(gl.TEXTURE_2D, 0, tx, ty, tw, th, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+          off += byteLen;
+        }
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        framesThisSec += 1;
+        needKeyframe = true;
+        return;
+      }
+
       if (needKeyframe && !isKey) return;
       needKeyframe = false;
       if (w !== configuredW || h !== configuredH) {
@@ -350,7 +383,7 @@ export function ScreenViewer({ targetHost }: Props) {
       const dpr = window.devicePixelRatio || 1;
       const vw = sharp1to1 ? 3840 : Math.max(640, Math.round((rect?.width ?? 1280) * dpr));
       const vh = sharp1to1 ? 2160 : Math.max(360, Math.round((rect?.height ?? 720) * dpr));
-      const s = await api.startScreenSession(targetHost, kind, id, vw, vh);
+      const s = await api.startScreenSession(targetHost, kind, id, vw, vh, screenMode);
       setSession(s);
       canvasRef.current?.focus();
     } catch (e) {
@@ -527,6 +560,26 @@ export function ScreenViewer({ targetHost }: Props) {
         >
           {captureKeys ? "Клавіші захоплено" : "Захопити клавіші"}
         </button>
+        <select
+          className="select"
+          value={screenMode}
+          onChange={(e) => {
+            const next = e.target.value as "auto" | "crisp" | "smooth";
+            setScreenMode(next);
+            if (session) {
+              const rect = stageRef.current?.getBoundingClientRect();
+              const dpr = window.devicePixelRatio || 1;
+              const vw = sharp1to1 ? 3840 : Math.max(640, Math.round((rect?.width ?? 1280) * dpr));
+              const vh = sharp1to1 ? 2160 : Math.max(360, Math.round((rect?.height ?? 720) * dpr));
+              void api.screenViewportUpdate(vw, vh, next);
+            }
+          }}
+          title="Режим кодування екрана"
+        >
+          <option value="auto">Якість: Авто</option>
+          <option value="crisp">Якість: Чіткий (1:1)</option>
+          <option value="smooth">Якість: Плавний (H.264)</option>
+        </select>
         <select
           className="select"
           value={escapeMode}

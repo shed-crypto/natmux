@@ -60,7 +60,7 @@ pub use screen::{
 pub use upgrade::{
     UpgradeChunk, UpgradeConfirm, UpgradeFrame, UpgradeOpen, UpgradeStage, UpgradeStatus,
 };
-pub use video::{VideoFrame, VideoFrameChunk, VideoStreamHeader};
+pub use video::{TileRect, VideoFrame, VideoFrameChunk, VideoStreamHeader, VideoTileFrame};
 
 /// Encodes a Protobuf message directly into `dst` prefixed with `[tag: u8][len: u32 LE]`.
 ///

@@ -11,6 +11,7 @@ use crate::wire::{decode_proto_payload, encode_proto_frame, frame_to_bytes};
 const TAG_HEADER: u8 = 0x01;
 const TAG_FRAME: u8 = 0x02;
 const TAG_CLOSE: u8 = 0x03;
+const TAG_TILE_FRAME: u8 = 0x04;
 
 /// Initial binding frame sent by the host on a unidirectional `Video` stream.
 #[derive(Clone, PartialEq, Eq, prost::Message)]
@@ -40,13 +41,55 @@ pub struct VideoFrameChunk {
     pub annex_b: Vec<u8>,
 }
 
+/// Single lossless dirty rectangle in a [`VideoTileFrame`].
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct TileRect {
+    /// Left X coordinate in pixels.
+    #[prost(uint32, tag = "1")]
+    pub x: u32,
+    /// Top Y coordinate in pixels.
+    #[prost(uint32, tag = "2")]
+    pub y: u32,
+    /// Rectangle width in pixels.
+    #[prost(uint32, tag = "3")]
+    pub width: u32,
+    /// Rectangle height in pixels.
+    #[prost(uint32, tag = "4")]
+    pub height: u32,
+    /// `zstd`-compressed straight `RGBA8` pixel data (`width * height * 4` bytes uncompressed).
+    #[prost(bytes = "vec", tag = "5")]
+    pub zstd_rgba: Vec<u8>,
+}
+
+/// Lossless tile-based video frame for `crisp` and `auto` modes (`v0.4`).
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct VideoTileFrame {
+    /// Monotonic presentation timestamp in microseconds since session start.
+    #[prost(uint64, tag = "1")]
+    pub pts_us: u64,
+    /// Full frame width in pixels.
+    #[prost(uint32, tag = "2")]
+    pub frame_width: u32,
+    /// Full frame height in pixels.
+    #[prost(uint32, tag = "3")]
+    pub frame_height: u32,
+    /// `true` when `tiles` cover the full frame (e.g. crisp settling or initial keyframe).
+    #[prost(bool, tag = "4")]
+    pub is_full_frame: bool,
+    /// Updated dirty rectangles (`64x64` tiles or merged dirty regions).
+    #[prost(message, repeated, tag = "5")]
+    pub tiles: Vec<TileRect>,
+}
+
 /// Typed `Video` stream frame envelope.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum VideoFrame {
     /// Stream-to-session binding header.
     Header(VideoStreamHeader),
-    /// Encoded video frame chunk.
+    /// Encoded H.264 video frame chunk.
     Frame(VideoFrameChunk),
+    /// Lossless `zstd`-compressed tile frame (`v0.4`).
+    Tiles(VideoTileFrame),
     /// Clean stream close.
     Close,
 }
@@ -57,6 +100,7 @@ impl VideoFrame {
         match self {
             Self::Header(m) => encode_proto_frame(TAG_HEADER, m, MAX_VIDEO_FRAME, dst),
             Self::Frame(m) => encode_proto_frame(TAG_FRAME, m, MAX_VIDEO_FRAME, dst),
+            Self::Tiles(m) => encode_proto_frame(TAG_TILE_FRAME, m, MAX_VIDEO_FRAME, dst),
             Self::Close => encode_frame(TAG_CLOSE, &[], MAX_VIDEO_FRAME, dst),
         }
     }
@@ -71,6 +115,7 @@ impl VideoFrame {
         match raw.tag {
             TAG_HEADER => Ok(Self::Header(decode_proto_payload(raw.payload)?)),
             TAG_FRAME => Ok(Self::Frame(decode_proto_payload(raw.payload)?)),
+            TAG_TILE_FRAME => Ok(Self::Tiles(decode_proto_payload(raw.payload)?)),
             TAG_CLOSE => Ok(Self::Close),
             tag => Err(ProtoError::UnknownFrameTag {
                 stream: StreamType::Video,

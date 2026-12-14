@@ -175,6 +175,7 @@ export const api = {
     sourceId: string,
     viewportWidth: number,
     viewportHeight: number,
+    mode?: "auto" | "crisp" | "smooth",
   ) =>
     invoke<ScreenSession>("start_screen_session", {
       targetHost,
@@ -182,10 +183,11 @@ export const api = {
       sourceId,
       viewportWidth,
       viewportHeight,
+      mode: mode ?? "auto",
     }),
   stopScreenSession: () => invoke<void>("stop_screen_session"),
-  screenViewportUpdate: (width: number, height: number) =>
-    invoke<void>("screen_viewport_update", { width, height }),
+  screenViewportUpdate: (width: number, height: number, mode?: "auto" | "crisp" | "smooth") =>
+    invoke<void>("screen_viewport_update", { width, height, mode: mode ?? null }),
   screenRequestKeyframe: () => invoke<void>("screen_request_keyframe"),
 
   sendInputKey: (hidUsage: number, pressed: boolean) =>

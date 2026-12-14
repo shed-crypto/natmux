@@ -411,6 +411,7 @@ pub async fn start_screen_session(
     source_id: String,
     viewport_width: u32,
     viewport_height: u32,
+    mode: Option<String>,
 ) -> Result<ScreenSessionDto, String> {
     stop_screen_session_inner(&state).await;
     let client = state.ensure_daemon().await?;
@@ -419,13 +420,14 @@ pub async fn start_screen_session(
     } else {
         ScreenSourceKind::Monitor
     };
+    let screen_mode = parse_screen_mode(mode.as_deref(), ScreenMode::Auto);
     let open = ScreenOpen {
         op: Some(screen_open::Op::Start(ScreenStartRequest {
             source: Some(ScreenSourceRef {
                 kind: kind as i32,
                 id: source_id,
             }),
-            mode: ScreenMode::Smooth as i32,
+            mode: screen_mode as i32,
             viewport_width,
             viewport_height,
         })),
@@ -603,10 +605,19 @@ pub async fn screen_viewport_update(
     state: State<'_, GuiState>,
     width: u32,
     height: u32,
+    mode: Option<String>,
 ) -> Result<(), String> {
     let mut guard = state.active_screen.lock().await;
     if let Some(active) = guard.as_mut() {
-        let bytes = ScreenFrame::ViewportUpdate(ScreenViewportUpdate { width, height })
+        let mode_val = match mode.as_deref() {
+            Some(m) => parse_screen_mode(Some(m), ScreenMode::Unspecified) as i32,
+            None => 0,
+        };
+        let bytes = ScreenFrame::ViewportUpdate(ScreenViewportUpdate {
+            width,
+            height,
+            mode: mode_val,
+        })
             .encode_to_bytes()
             .map_err(err_str)?;
         active
@@ -1419,6 +1430,15 @@ pub async fn local_pty_detach(
         let _ = tx.send(PtyFrame::Detach).await;
     }
     Ok(())
+}
+
+fn parse_screen_mode(mode: Option<&str>, default: ScreenMode) -> ScreenMode {
+    match mode.map(str::trim) {
+        Some("smooth") => ScreenMode::Smooth,
+        Some("crisp") => ScreenMode::Crisp,
+        Some("auto") => ScreenMode::Auto,
+        _ => default,
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -1885,6 +1885,7 @@ async fn host_v03_screen_start_video_and_input_stream_work() {
         &ScreenFrame::ViewportUpdate(ScreenViewportUpdate {
             width: 1280,
             height: 720,
+            mode: 0,
         })
         .encode_to_bytes()
         .unwrap(),

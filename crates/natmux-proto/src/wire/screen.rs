@@ -221,6 +221,9 @@ pub struct ScreenViewportUpdate {
     /// Client viewport height in physical pixels.
     #[prost(uint32, tag = "2")]
     pub height: u32,
+    /// Optional live screen mode override (`0` = keep current mode).
+    #[prost(enumeration = "ScreenMode", tag = "3")]
+    pub mode: i32,
 }
 
 /// Host cursor bitmap update (RGBA8 premultiplied/straight pixels + hotspot).
