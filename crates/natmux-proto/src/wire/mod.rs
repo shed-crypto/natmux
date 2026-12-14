@@ -31,7 +31,7 @@ pub use fs::{
 };
 pub use input::{
     InputFrame, InputStreamHeader, KeyEvent, LockStateEvent, MouseAbsEvent, MouseButtonEvent,
-    MouseWheelEvent,
+    MouseRelEvent, MouseWheelEvent,
 };
 pub use local_ipc::{
     AccountInitRequest, AccountLoginRequest, AccountLogoutRequest, AccountStatusRequest,

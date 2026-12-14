@@ -203,6 +203,8 @@ export const api = {
   sendInputReleaseAll: () => invoke<void>("send_input_release_all"),
   setKeyboardCapture: (enabled: boolean, escapeMode: "right_ctrl" | "ctrl_alt_shift_z") =>
     invoke<void>("set_keyboard_capture", { enabled, escapeMode }),
+  setRelativeMouse: (enabled: boolean) =>
+    invoke<void>("set_relative_mouse", { enabled }),
 
   startClipboardSync: (targetHost: string) =>
     invoke<void>("start_clipboard_sync", { targetHost }),
