@@ -14,6 +14,7 @@ pub mod process_tree;
 pub mod pty;
 pub mod runtime;
 pub mod screen;
+pub mod service;
 pub mod tray;
 pub mod upgrade;
 
@@ -39,6 +40,12 @@ pub use process_tree::{ProcessTreeGuard, is_process_alive, wait_until_process_ex
 pub use pty::{PtySession, PtySessionRegistry, PtySubsystem};
 pub use runtime::{HostRuntime, HostShutdownHandle};
 pub use screen::ScreenSubsystem;
+pub use service::{
+    SERVICE_DISPLAY_NAME, SERVICE_NAME, ServiceStatusInfo, default_service_config_dir,
+    install_service, is_running_in_service_session, migrate_portable_config, query_service_status,
+    render_launchd_system_plist, render_systemd_system_unit, run_service_main, send_sas,
+    switch_to_active_input_desktop, uninstall_service,
+};
 pub use tray::HostTrayHandle;
 pub use upgrade::{
     ApplyUpgradeArgs, UpgradeManager, cleanup_upgrade_artifacts, host_arch, host_os, host_version,

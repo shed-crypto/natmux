@@ -680,6 +680,11 @@ mod win_session {
                                 ScreenFrame::RequestKeyframe => {
                                     keyframe_requested.store(true, Ordering::Release);
                                 }
+                                ScreenFrame::SendSas => {
+                                    if allow_control {
+                                        let _ = crate::service::send_sas();
+                                    }
+                                }
                                 ScreenFrame::Stop(_) | ScreenFrame::Close => {
                                     let _ = stop_tx.send(true);
                                     break;

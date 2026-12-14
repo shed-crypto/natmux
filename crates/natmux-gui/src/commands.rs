@@ -646,6 +646,20 @@ pub async fn screen_request_keyframe(state: State<'_, GuiState>) -> Result<(), S
     Ok(())
 }
 
+#[tauri::command]
+pub async fn screen_send_sas(state: State<'_, GuiState>) -> Result<(), String> {
+    let mut guard = state.active_screen.lock().await;
+    if let Some(active) = guard.as_mut() {
+        let bytes = ScreenFrame::SendSas.encode_to_bytes().map_err(err_str)?;
+        active
+            .screen_send
+            .send_encoded(&bytes)
+            .await
+            .map_err(err_str)?;
+    }
+    Ok(())
+}
+
 async fn send_input_frame(state: &GuiState, frame: InputFrame) -> Result<(), String> {
     let mut guard = state.active_screen.lock().await;
     if let Some(active) = guard.as_mut()

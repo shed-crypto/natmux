@@ -117,6 +117,8 @@ pub enum HostCommand {
     Approve,
     /// Inspect or modify authorized peers in the host ACL.
     Peers(HostPeersArgs),
+    /// Install, uninstall, or inspect the system-level background service.
+    Service(HostServiceArgs),
     /// Internal detached helper used during staged remote host self-upgrade.
     #[command(hide = true)]
     ApplyUpgrade(HostApplyUpgradeArgs),
@@ -473,6 +475,32 @@ impl From<ExecShellArg> for ExecShell {
             ExecShellArg::Bash => Self::Bash,
         }
     }
+}
+
+/// Arguments for `natmux host service`.
+#[derive(Debug, Args)]
+pub struct HostServiceArgs {
+    /// Service lifecycle operation.
+    #[command(subcommand)]
+    pub command: HostServiceCommand,
+}
+
+/// Subcommands under `natmux host service`.
+#[derive(Debug, Subcommand)]
+pub enum HostServiceCommand {
+    /// Install and start the system service (Windows SCM / systemd / launchd).
+    Install {
+        /// Optional portable config directory to migrate keys and paired peers from.
+        #[arg(long, value_name = "PATH")]
+        migrate_from: Option<std::path::PathBuf>,
+    },
+    /// Stop and uninstall the system service.
+    Uninstall,
+    /// Query installation and running status of the system service.
+    Status,
+    /// Internal SCM service dispatcher entrypoint.
+    #[command(hide = true)]
+    Run,
 }
 
 /// Arguments for `natmux upgrade`.
