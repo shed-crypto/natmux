@@ -16,6 +16,7 @@ const TAG_MOUSE_WHEEL: u8 = 0x05;
 const TAG_LOCK_STATE: u8 = 0x06;
 const TAG_RELEASE_ALL: u8 = 0x07;
 const TAG_CLOSE: u8 = 0x08;
+const TAG_MOUSE_REL: u8 = 0x09;
 
 /// Initial binding frame sent by the client on a unidirectional `Input` stream.
 #[derive(Clone, PartialEq, Eq, prost::Message)]
@@ -45,6 +46,17 @@ pub struct MouseAbsEvent {
     /// Normalized Y coordinate (`0..=65535`).
     #[prost(uint32, tag = "2")]
     pub y_norm: u32,
+}
+
+/// Relative mouse movement delta in raw device units (`MOUSEEVENTF_MOVE`).
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct MouseRelEvent {
+    /// Relative horizontal delta.
+    #[prost(sint32, tag = "1")]
+    pub dx: i32,
+    /// Relative vertical delta.
+    #[prost(sint32, tag = "2")]
+    pub dy: i32,
 }
 
 /// Mouse button press or release event.
@@ -92,6 +104,8 @@ pub enum InputFrame {
     Key(KeyEvent),
     /// Normalized absolute pointer position.
     MouseAbs(MouseAbsEvent),
+    /// Relative mouse movement delta (`v0.4`).
+    MouseRel(MouseRelEvent),
     /// Mouse button press/release.
     MouseButton(MouseButtonEvent),
     /// Mouse wheel scroll event.
@@ -111,6 +125,7 @@ impl InputFrame {
             Self::Header(m) => encode_proto_frame(TAG_HEADER, m, MAX_CONTROL_FRAME, dst),
             Self::Key(m) => encode_proto_frame(TAG_KEY, m, MAX_CONTROL_FRAME, dst),
             Self::MouseAbs(m) => encode_proto_frame(TAG_MOUSE_ABS, m, MAX_CONTROL_FRAME, dst),
+            Self::MouseRel(m) => encode_proto_frame(TAG_MOUSE_REL, m, MAX_CONTROL_FRAME, dst),
             Self::MouseButton(m) => encode_proto_frame(TAG_MOUSE_BUTTON, m, MAX_CONTROL_FRAME, dst),
             Self::MouseWheel(m) => encode_proto_frame(TAG_MOUSE_WHEEL, m, MAX_CONTROL_FRAME, dst),
             Self::LockState(m) => encode_proto_frame(TAG_LOCK_STATE, m, MAX_CONTROL_FRAME, dst),
@@ -130,6 +145,7 @@ impl InputFrame {
             TAG_HEADER => Ok(Self::Header(decode_proto_payload(raw.payload)?)),
             TAG_KEY => Ok(Self::Key(decode_proto_payload(raw.payload)?)),
             TAG_MOUSE_ABS => Ok(Self::MouseAbs(decode_proto_payload(raw.payload)?)),
+            TAG_MOUSE_REL => Ok(Self::MouseRel(decode_proto_payload(raw.payload)?)),
             TAG_MOUSE_BUTTON => Ok(Self::MouseButton(decode_proto_payload(raw.payload)?)),
             TAG_MOUSE_WHEEL => Ok(Self::MouseWheel(decode_proto_payload(raw.payload)?)),
             TAG_LOCK_STATE => Ok(Self::LockState(decode_proto_payload(raw.payload)?)),

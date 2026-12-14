@@ -84,6 +84,7 @@ export function ScreenViewer({ targetHost }: Props) {
   const [clipboardSync, setClipboardSync] = useState(true);
   const [sharp1to1, setSharp1to1] = useState(true);
   const [screenMode, setScreenMode] = useState<"auto" | "crisp" | "smooth">("auto");
+  const [mouseMode, setMouseMode] = useState<"auto" | "abs" | "rel">("auto");
   const [captureKeys, setCaptureKeys] = useState(false);
   const [escapeMode, setEscapeMode] = useState<EscapeMode>("right_ctrl");
   const [topBarMode, setTopBarMode] = useState<TopBarMode>("hover_delay");
@@ -447,7 +448,21 @@ export function ScreenViewer({ targetHost }: Props) {
     el.style.transform = `translate(${x}px, ${y}px)`;
   };
 
+  const effectiveRelativeMouse = Boolean(
+    session?.allow_control &&
+      captureKeys &&
+      (mouseMode === "rel" || (mouseMode === "auto" && !cursorVis)),
+  );
+
+  useEffect(() => {
+    void api.setRelativeMouse(effectiveRelativeMouse);
+    return () => {
+      void api.setRelativeMouse(false);
+    };
+  }, [effectiveRelativeMouse]);
+
   const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (effectiveRelativeMouse) return;
     if (session?.allow_control) updateLocalCursor(e.clientX, e.clientY);
     if (!session?.allow_control || !canvasRef.current) return;
     const now = performance.now();
@@ -579,6 +594,16 @@ export function ScreenViewer({ targetHost }: Props) {
           <option value="auto">Якість: Авто</option>
           <option value="crisp">Якість: Чіткий (1:1)</option>
           <option value="smooth">Якість: Плавний (H.264)</option>
+        </select>
+        <select
+          className="select"
+          value={mouseMode}
+          onChange={(e) => setMouseMode(e.target.value as "auto" | "abs" | "rel")}
+          title="Режим миші (Авто вмикає відносну мишу для 3D-ігор при захопленні)"
+        >
+          <option value="auto">Миша: Авто</option>
+          <option value="abs">Миша: Абсолютна</option>
+          <option value="rel">Миша: Гра (Raw)</option>
         </select>
         <select
           className="select"

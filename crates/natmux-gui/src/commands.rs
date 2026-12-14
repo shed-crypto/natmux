@@ -578,6 +578,7 @@ async fn stop_screen_session_inner(state: &GuiState) {
         .screen_gen
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     crate::win32::set_keyboard_capture(false, "right_ctrl");
+    crate::win32::set_relative_mouse(false);
     let prev = state.active_screen.lock().await.take();
     if let Some(mut active) = prev {
         if let Some(mut inp) = active.input_send {
@@ -742,8 +743,22 @@ pub async fn set_keyboard_capture(
     Ok(())
 }
 
+#[tauri::command]
+pub async fn set_relative_mouse(enabled: bool) -> Result<(), String> {
+    crate::win32::set_relative_mouse(enabled);
+    Ok(())
+}
+
 pub async fn forward_hook_key(state: &GuiState, hid_usage: u32, pressed: bool) {
     let _ = send_input_frame(state, InputFrame::Key(KeyEvent { hid_usage, pressed })).await;
+}
+
+pub async fn forward_relative_mouse(state: &GuiState, dx: i32, dy: i32) {
+    let _ = send_input_frame(
+        state,
+        InputFrame::MouseRel(natmux_proto::wire::MouseRelEvent { dx, dy }),
+    )
+    .await;
 }
 
 pub async fn forward_hook_release_all(state: &GuiState) {

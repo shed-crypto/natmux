@@ -152,6 +152,7 @@ impl InputInjector {
         match frame {
             InputFrame::Key(ev) => self.inject_key(ev),
             InputFrame::MouseAbs(ev) => self.inject_mouse_abs(ev, monitor_rect),
+            InputFrame::MouseRel(ev) => platform::send_mouse_rel(ev.dx, ev.dy),
             InputFrame::MouseButton(ev) => self.inject_mouse_button(ev),
             InputFrame::MouseWheel(ev) => platform::send_mouse_wheel(ev.delta_x, ev.delta_y),
             InputFrame::LockState(ev) => platform::sync_lock_state(ev),
@@ -290,6 +291,28 @@ mod platform {
         }
     }
 
+    pub fn send_mouse_rel(dx: i32, dy: i32) {
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx,
+                    dy,
+                    mouseData: 0,
+                    dwFlags: MOUSEEVENTF_MOVE,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        unsafe {
+            SendInput(1, &input, size_of::<INPUT>() as i32);
+        }
+    }
+
     pub fn send_mouse_button(button: u32, pressed: bool) {
         let (flags, data) = match (button, pressed) {
             (1, true) => (MOUSEEVENTF_LEFTDOWN, 0),
@@ -388,6 +411,7 @@ mod platform {
 
     pub fn send_key_scancode(_sc: MappedScanCode, _pressed: bool) {}
     pub fn send_mouse_abs(_x_norm: u32, _y_norm: u32, _monitor_rect: (i32, i32, u32, u32)) {}
+    pub fn send_mouse_rel(_dx: i32, _dy: i32) {}
     pub fn send_mouse_button(_button: u32, _pressed: bool) {}
     pub fn send_mouse_wheel(_delta_x: i32, _delta_y: i32) {}
     pub fn sync_lock_state(_ev: LockStateEvent) {}

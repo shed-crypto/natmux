@@ -1119,6 +1119,7 @@ fn screen_video_input_clipboard_and_v03_local_ipc_roundtrips() {
             x_norm: 32768,
             y_norm: 16384,
         }),
+        InputFrame::MouseRel(natmux_proto::wire::MouseRelEvent { dx: -42, dy: 17 }),
         InputFrame::MouseButton(MouseButtonEvent {
             button: 1,
             pressed: true,
