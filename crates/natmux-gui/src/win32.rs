@@ -347,8 +347,11 @@ mod imp {
             let released = matches!(msg, WM_KEYUP | WM_SYSKEYUP);
             if pressed || released {
                 let esc_mode = ESCAPE_MODE.load(Ordering::Acquire);
-                let is_right_ctrl_escape =
-                    esc_mode == ESCAPE_RIGHT_CTRL && kb.vkCode == VK_RCONTROL as u32;
+                let extended = (kb.flags & LLKHF_EXTENDED) != 0;
+                let is_right_ctrl_escape = esc_mode == ESCAPE_RIGHT_CTRL
+                    && (kb.vkCode == VK_RCONTROL as u32
+                        || (extended
+                            && (kb.vkCode == VK_CONTROL as u32 || kb.scanCode == 0x1D)));
                 let is_chord_escape = esc_mode == ESCAPE_CTRL_ALT_SHIFT_Z
                     && kb.vkCode == 0x5A /* 'Z' */
                     && unsafe {
