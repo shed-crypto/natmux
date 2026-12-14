@@ -38,13 +38,13 @@ body,
 }
 
 .sidebar {
-  width: 230px;
+  width: 210px;
   background: var(--panel);
   border-right: 1px solid var(--border);
   display: flex;
   flex-direction: column;
-  padding: 10px;
-  gap: 8px;
+  padding: 8px;
+  gap: 6px;
 }
 
 .sidebar-header {
@@ -172,11 +172,14 @@ body,
 }
 
 .nav-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   background: transparent;
   border: 1px solid transparent;
   border-bottom: 2px solid transparent;
   color: var(--muted);
-  padding: 6px 11px;
+  padding: 6px 10px;
   cursor: pointer;
   font-size: 12px;
 }
@@ -249,6 +252,10 @@ body,
 }
 
 .btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
   background: #2b2b2b;
   color: var(--text);
   border: 1px solid var(--border);
@@ -256,6 +263,17 @@ body,
   padding: 4px 9px;
   cursor: pointer;
   font-size: 12px;
+  white-space: nowrap;
+}
+
+.btn.icon {
+  padding: 4px 7px;
+}
+
+.btn.ok {
+  background: #1a3322;
+  border-color: var(--ok);
+  color: #b7f5c4;
 }
 
 .btn:hover:not(:disabled) {
@@ -354,6 +372,31 @@ body,
   padding: 4px 10px;
 }
 
+.overlay-drag-handle {
+  cursor: grab;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1;
+  padding: 0 3px;
+  user-select: none;
+}
+
+.overlay-drag-handle:active {
+  cursor: grabbing;
+}
+
+.overlay-notch {
+  position: absolute;
+  top: 0;
+  transform: translateX(-50%);
+  width: 44px;
+  height: 4px;
+  background: rgba(255, 255, 255, 0.28);
+  border-radius: 0 0 3px 3px;
+  z-index: 19;
+  pointer-events: none;
+}
+
 .cursor-overlay {
   position: absolute;
   pointer-events: none;
@@ -441,4 +484,43 @@ body,
   border-radius: 3px;
   font-size: 12px;
   white-space: pre-wrap;
+}
+
+.popover-wrap {
+  position: relative;
+  display: inline-flex;
+}
+
+.popover-menu {
+  position: absolute;
+  top: calc(100% + 5px);
+  right: 0;
+  z-index: 40;
+  min-width: 250px;
+  background: #232323;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+}
+
+.popover-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.popover-row > span {
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.popover-row > select {
+  flex: 1;
+  min-width: 140px;
 }

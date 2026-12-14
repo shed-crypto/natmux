@@ -60,6 +60,7 @@ pub struct PeerStatusDto {
     pub remote_addr: Option<String>,
     pub rtt_ms: Option<f64>,
     pub host_name: Option<String>,
+    pub host_version: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -256,6 +257,7 @@ pub async fn peer_status(
             remote_addr: None,
             rtt_ms: None,
             host_name: None,
+            host_version: None,
         });
     };
     Ok(PeerStatusDto {
@@ -264,6 +266,7 @@ pub async fn peer_status(
         remote_addr: peer.direct_addrs.into_iter().next().or(peer.relay_url),
         rtt_ms: peer.rtt_ms.map(|v| v as f64),
         host_name: Some(peer.name),
+        host_version: peer.host_version,
     })
 }
 
@@ -405,6 +408,7 @@ pub async fn list_screen_sources(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn start_screen_session(
     app: AppHandle,
     state: State<'_, GuiState>,
@@ -1369,6 +1373,58 @@ pub async fn host_set_autostart_cmd(
         natmux_host::enable_autostart(&spec, &target).map_err(err_str)?;
     } else {
         natmux_host::disable_autostart(&target).map_err(err_str)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn open_session_window(app: AppHandle, host: String) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("session") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+        let _ = app.emit_to("session", "session-open-host", host);
+        return Ok(());
+    }
+    let encoded: String = host
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect();
+    let url = format!("index.html?window=session&host={encoded}");
+    let (mut win_w, mut win_h) = (1040.0_f64, 680.0_f64);
+    if let Ok(Some(mon)) = app.primary_monitor() {
+        let scale = mon.scale_factor().max(1.0);
+        let log_w = mon.size().width as f64 / scale;
+        let log_h = mon.size().height as f64 / scale;
+        win_w = (log_w * 0.86).clamp(720.0, 1160.0);
+        win_h = (log_h * 0.82).clamp(460.0, 720.0);
+    }
+    let mut builder =
+        tauri::WebviewWindowBuilder::new(&app, "session", tauri::WebviewUrl::App(url.into()))
+            .title("natmux — Сесія")
+            .inner_size(win_w, win_h)
+            .min_inner_size(720.0, 460.0)
+            .center();
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon).map_err(err_str)?;
+    }
+    let win = builder.build().map_err(err_str)?;
+    crate::configure_webview_window(&win);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn focus_main_window(app: AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
     }
     Ok(())
 }

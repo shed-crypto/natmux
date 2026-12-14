@@ -8,6 +8,33 @@ mod win32;
 
 use tauri::{Emitter, Manager};
 
+pub(crate) fn configure_webview_window(window: &tauri::WebviewWindow) {
+    #[cfg(windows)]
+    {
+        let _ = window.with_webview(|webview| unsafe {
+            use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3;
+            use windows_core::Interface;
+
+            if let Ok(core) = webview.controller().CoreWebView2() {
+                let mut wv_pid = 0u32;
+                if core.BrowserProcessId(&mut wv_pid).is_ok() {
+                    win32::set_webview_pid(wv_pid);
+                }
+                if let Ok(settings) = core.Settings() {
+                    if let Ok(s3) = settings.cast::<ICoreWebView2Settings3>() {
+                        let _ = s3.SetAreBrowserAcceleratorKeysEnabled(false);
+                    }
+                    let _ = settings.SetAreDefaultContextMenusEnabled(false);
+                    #[cfg(not(debug_assertions))]
+                    let _ = settings.SetAreDevToolsEnabled(false);
+                }
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    let _ = window;
+}
+
 fn main() {
     let gui_state = state::GuiState::initialize().expect("initialize natmux GUI state");
 
@@ -15,28 +42,7 @@ fn main() {
         .manage(gui_state)
         .setup(|app| {
             if let Some(window) = app.get_webview_window("main") {
-                #[cfg(windows)]
-                {
-                    let _ = window.with_webview(|webview| unsafe {
-                        use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3;
-                        use windows_core::Interface;
-
-                        if let Ok(core) = webview.controller().CoreWebView2() {
-                            let mut wv_pid = 0u32;
-                            if core.BrowserProcessId(&mut wv_pid).is_ok() {
-                                win32::set_webview_pid(wv_pid);
-                            }
-                            if let Ok(settings) = core.Settings() {
-                                if let Ok(s3) = settings.cast::<ICoreWebView2Settings3>() {
-                                    let _ = s3.SetAreBrowserAcceleratorKeysEnabled(false);
-                                }
-                                let _ = settings.SetAreDefaultContextMenusEnabled(false);
-                                #[cfg(not(debug_assertions))]
-                                let _ = settings.SetAreDevToolsEnabled(false);
-                            }
-                        }
-                    });
-                }
+                configure_webview_window(&window);
             }
             let mut hook_rx = win32::init_keyboard_hook();
             let app_handle = app.handle().clone();
@@ -114,6 +120,8 @@ fn main() {
             commands::host_start_cmd,
             commands::host_stop_cmd,
             commands::host_set_autostart_cmd,
+            commands::open_session_window,
+            commands::focus_main_window,
             commands::host_pair_ticket,
             commands::host_respond_confirmation_cmd,
             commands::host_revoke_peer_cmd,

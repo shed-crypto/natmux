@@ -3,7 +3,7 @@
 #[cfg(windows)]
 mod imp {
     use std::ptr;
-    use std::sync::OnceLock;
+    use std::sync::{Mutex, OnceLock};
     use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, Ordering};
 
     use tokio::sync::mpsc;
@@ -26,11 +26,11 @@ mod imp {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-        GWLP_WNDPROC, GetForegroundWindow, GetMessageW, GetWindowRect, GetWindowThreadProcessId,
-        HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG, SetCursorPos,
-        SetWindowLongPtrW, SetWindowsHookExW,
-        TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_INPUT, WM_KEYDOWN,
-        WM_KEYUP, WM_MOUSEMOVE, WM_SYSKEYDOWN, WM_SYSKEYUP,
+        GA_ROOTOWNER, GWLP_WNDPROC, GetAncestor, GetForegroundWindow, GetMessageW, GetWindowRect,
+        GetWindowThreadProcessId, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG,
+        SetCursorPos, SetWindowLongPtrW, SetWindowsHookExW, TranslateMessage,
+        UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_INPUT, WM_KEYDOWN, WM_KEYUP,
+        WM_MOUSEMOVE, WM_SYSKEYDOWN, WM_SYSKEYUP,
     };
 
     #[derive(Debug, Clone, Copy)]
@@ -50,7 +50,7 @@ mod imp {
     static HOOK_ERROR: AtomicU32 = AtomicU32::new(0);
     static ESCAPE_MODE: AtomicU8 = AtomicU8::new(ESCAPE_RIGHT_CTRL);
     static OUR_PID: AtomicU32 = AtomicU32::new(0);
-    static WEBVIEW_PID: AtomicU32 = AtomicU32::new(0);
+    static WEBVIEW_PIDS: OnceLock<Mutex<Vec<u32>>> = OnceLock::new();
     static EVENT_TX: OnceLock<mpsc::UnboundedSender<HookEvent>> = OnceLock::new();
 
     struct ClipboardGuard;
@@ -161,9 +161,17 @@ mod imp {
         rx
     }
 
-    /// Records the WebView2 browser process ID so fullscreen/widget windows are recognized.
+    /// Records a WebView2 browser process ID so fullscreen/session/widget windows are recognized.
     pub fn set_webview_pid(pid: u32) {
-        WEBVIEW_PID.store(pid, Ordering::Release);
+        if pid == 0 {
+            return;
+        }
+        let list = WEBVIEW_PIDS.get_or_init(|| Mutex::new(Vec::new()));
+        if let Ok(mut guard) = list.lock()
+            && !guard.contains(&pid)
+        {
+            guard.push(pid);
+        }
     }
 
     /// Returns an error when the low-level keyboard hook could not be installed.
@@ -291,7 +299,7 @@ mod imp {
                     let raw = unsafe { &*(buf.as_ptr().cast::<RAWINPUT>()) };
                     if raw.header.dwType == RIM_TYPEMOUSE {
                         let mouse = unsafe { raw.data.mouse };
-                        if (mouse.usFlags & MOUSE_MOVE_ABSOLUTE as u16) == 0 {
+                        if (mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0 {
                             if mouse.lLastX != 0 {
                                 ACCUM_DX.fetch_add(mouse.lLastX, Ordering::Relaxed);
                             }
@@ -322,6 +330,21 @@ mod imp {
         unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
     }
 
+    fn pid_is_ours(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        if pid == OUR_PID.load(Ordering::Relaxed) {
+            return true;
+        }
+        if let Some(list) = WEBVIEW_PIDS.get()
+            && let Ok(guard) = list.lock()
+        {
+            return guard.contains(&pid);
+        }
+        false
+    }
+
     fn is_our_window_foreground() -> bool {
         let fg: HWND = unsafe { GetForegroundWindow() };
         if fg.is_null() {
@@ -331,8 +354,20 @@ mod imp {
         unsafe {
             GetWindowThreadProcessId(fg, &mut pid);
         }
-        let wv_pid = WEBVIEW_PID.load(Ordering::Acquire);
-        pid == OUR_PID.load(Ordering::Relaxed) || (wv_pid != 0 && pid == wv_pid)
+        if pid_is_ours(pid) {
+            return true;
+        }
+        let root: HWND = unsafe { GetAncestor(fg, GA_ROOTOWNER) };
+        if !root.is_null() && root != fg {
+            let mut root_pid = 0u32;
+            unsafe {
+                GetWindowThreadProcessId(root, &mut root_pid);
+            }
+            if pid_is_ours(root_pid) {
+                return true;
+            }
+        }
+        false
     }
 
     unsafe extern "system" fn ll_keyboard_proc(
