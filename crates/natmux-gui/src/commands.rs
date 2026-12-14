@@ -197,6 +197,8 @@ pub struct HostPtyEventDto {
 #[derive(Debug, Serialize)]
 pub struct HostOverviewDto {
     pub running: bool,
+    pub endpoint_id: Option<String>,
+    pub autostart_enabled: bool,
     pub peers: Vec<HostPeerDto>,
     pub sessions: Vec<RemoteSessionDto>,
     pub pending_confirmations: Vec<PendingConfirmationDto>,
@@ -1220,9 +1222,18 @@ pub async fn host_overview(
     state: State<'_, GuiState>,
     after_pty_seq: u64,
 ) -> Result<HostOverviewDto, String> {
+    let autostart_enabled = natmux_host::AutostartTarget::default_for_os()
+        .and_then(|t| natmux_host::is_autostart_enabled(&t))
+        .unwrap_or(false);
+    let local_endpoint_id = natmux_net::init_host_state(&state.paths)
+        .ok()
+        .map(|s| s.secret_key.public().to_string());
+
     let Ok(peers_resp) = host_peers_list(&state.paths).await else {
         return Ok(HostOverviewDto {
             running: false,
+            endpoint_id: local_endpoint_id,
+            autostart_enabled,
             peers: Vec::new(),
             sessions: Vec::new(),
             pending_confirmations: Vec::new(),
@@ -1287,6 +1298,8 @@ pub async fn host_overview(
 
     Ok(HostOverviewDto {
         running: true,
+        endpoint_id: local_endpoint_id,
+        autostart_enabled,
         peers: peers_resp
             .into_iter()
             .map(|p| HostPeerDto {
@@ -1300,6 +1313,64 @@ pub async fn host_overview(
         pending_confirmations,
         pty_events,
     })
+}
+
+#[tauri::command]
+pub async fn host_start_cmd(state: State<'_, GuiState>) -> Result<(), String> {
+    if host_peers_list(&state.paths).await.is_ok() {
+        return Ok(());
+    }
+    let spec = natmux_host::BackgroundSpawnSpec {
+        program: state.daemon_bin.clone(),
+        args: vec![
+            "--config-dir".to_owned(),
+            state.paths.dir().to_string_lossy().into_owned(),
+            "host".to_owned(),
+            "start".to_owned(),
+        ],
+        env: Vec::new(),
+        current_dir: None,
+    };
+    natmux_host::spawn_background(&spec).map_err(err_str)?;
+    for _ in 0..20 {
+        if host_peers_list(&state.paths).await.is_ok() {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn host_stop_cmd(state: State<'_, GuiState>) -> Result<(), String> {
+    natmux_host::host_stop(&state.paths)
+        .await
+        .map(|_| ())
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn host_set_autostart_cmd(
+    state: State<'_, GuiState>,
+    enabled: bool,
+) -> Result<(), String> {
+    let target = natmux_host::AutostartTarget::default_for_os().map_err(err_str)?;
+    let spec = natmux_host::AutostartSpec {
+        entry_name: "natmux-host".to_owned(),
+        executable: state.daemon_bin.clone(),
+        args: vec![
+            "--config-dir".to_owned(),
+            state.paths.dir().to_string_lossy().into_owned(),
+            "host".to_owned(),
+            "start".to_owned(),
+        ],
+    };
+    if enabled {
+        natmux_host::enable_autostart(&spec, &target).map_err(err_str)?;
+    } else {
+        natmux_host::disable_autostart(&target).map_err(err_str)?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
