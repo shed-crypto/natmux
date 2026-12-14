@@ -666,7 +666,7 @@ impl DaemonCore {
 
         // Wait for old host to stop and restart, then force a fresh QUIC connection.
         self.pool.disconnect(&peer.endpoint_id).await;
-        tokio::time::sleep(Duration::from_millis(800)).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
 
         let deadline =
             Instant::now() + Duration::from_secs(u64::from(confirm_timeout_secs).max(20));

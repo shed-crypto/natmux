@@ -47,10 +47,14 @@ pub const fn host_version() -> &'static str {
 /// Returns capability/platform feature tags advertised in `Welcome.features`.
 #[must_use]
 pub fn welcome_features() -> Vec<String> {
-    vec![
+    let mut features = vec![
         format!("platform:{}-{}", host_os(), host_arch()),
         format!("version:{}", host_version()),
-    ]
+    ];
+    if crate::service::is_running_in_service_session() {
+        features.push("service".to_owned());
+    }
+    features
 }
 
 /// Best-effort cleanup of leftover `.staged`, `.bak`, and `.updater.exe` files next to `target_binary`.
@@ -527,11 +531,17 @@ pub struct ApplyUpgradeArgs {
 /// Executes the detached swap, two-stage watchdog, and automatic rollback if the new binary fails.
 pub async fn run_apply_upgrade(args: ApplyUpgradeArgs) -> Result<(), HostError> {
     let paths = ConfigPaths::from_dir(&args.config_dir);
+    let is_service = crate::service::query_service_status(&args.config_dir)
+        .map(|s| s.installed && s.running)
+        .unwrap_or(false);
     let _ = send_host_request(
         &paths,
         LocalRequest::new(local_request::Kind::HostStop(HostStopRequest {})),
     )
     .await;
+    if is_service {
+        stop_platform_service();
+    }
 
     if !wait_for_pid_exit(args.old_pid, Duration::from_secs(6)).await {
         force_terminate_pid(args.old_pid);
@@ -558,11 +568,11 @@ pub async fn run_apply_upgrade(args: ApplyUpgradeArgs) -> Result<(), HostError> 
         });
     }
 
-    let mut new_child = match start_detached_host(&args.target, &args.config_dir) {
+    let mut new_child = match start_upgraded_host(&args.target, &args.config_dir, is_service) {
         Ok(child) => child,
         Err(err) => {
             warn!(error = %err, "failed to launch upgraded host; rolling back");
-            rollback_binary(&args, &paths).await;
+            rollback_binary(&args, &paths, is_service).await;
             return Err(err);
         }
     };
@@ -571,7 +581,9 @@ pub async fn run_apply_upgrade(args: ApplyUpgradeArgs) -> Result<(), HostError> 
     let ipc_deadline = Instant::now() + Duration::from_secs(args.ipc_timeout_secs.max(3));
     let mut level1_ok = false;
     while Instant::now() < ipc_deadline {
-        if let Ok(Some(_exit)) = new_child.try_wait() {
+        if let Some(child) = new_child.as_mut()
+            && let Ok(Some(_exit)) = child.try_wait()
+        {
             break;
         }
         if let Ok(resp) = send_host_request(
@@ -596,8 +608,10 @@ pub async fn run_apply_upgrade(args: ApplyUpgradeArgs) -> Result<(), HostError> 
 
     if !level1_ok {
         warn!("upgraded host failed level-1 IPC health-check; rolling back");
-        let _ = new_child.kill();
-        rollback_binary(&args, &paths).await;
+        if let Some(mut child) = new_child.take() {
+            let _ = child.kill();
+        }
+        rollback_binary(&args, &paths, is_service).await;
         return Err(HostError::IpcRejected {
             code: ErrorCode::Internal,
             message: "upgraded host failed local IPC health-check and rolled back".to_owned(),
@@ -609,7 +623,9 @@ pub async fn run_apply_upgrade(args: ApplyUpgradeArgs) -> Result<(), HostError> 
         let confirm_deadline =
             Instant::now() + Duration::from_secs(args.confirm_timeout_secs.max(5));
         while Instant::now() < confirm_deadline {
-            if let Ok(Some(_exit)) = new_child.try_wait() {
+            if let Some(child) = new_child.as_mut()
+                && let Ok(Some(_exit)) = child.try_wait()
+            {
                 break;
             }
             if let Ok(resp) = send_host_request(
@@ -629,8 +645,10 @@ pub async fn run_apply_upgrade(args: ApplyUpgradeArgs) -> Result<(), HostError> 
         }
 
         warn!("upgraded host did not receive client QUIC confirmation in time; rolling back");
-        let _ = new_child.kill();
-        rollback_binary(&args, &paths).await;
+        if let Some(mut child) = new_child.take() {
+            let _ = child.kill();
+        }
+        rollback_binary(&args, &paths, is_service).await;
         return Err(HostError::IpcRejected {
             code: ErrorCode::Internal,
             message: "upgraded host missed client QUIC confirmation and rolled back".to_owned(),
@@ -641,18 +659,21 @@ pub async fn run_apply_upgrade(args: ApplyUpgradeArgs) -> Result<(), HostError> 
     Ok(())
 }
 
-async fn rollback_binary(args: &ApplyUpgradeArgs, paths: &ConfigPaths) {
+async fn rollback_binary(args: &ApplyUpgradeArgs, paths: &ConfigPaths, is_service: bool) {
     let _ = send_host_request(
         paths,
         LocalRequest::new(local_request::Kind::HostStop(HostStopRequest {})),
     )
     .await;
+    if is_service {
+        stop_platform_service();
+    }
     tokio::time::sleep(Duration::from_millis(400)).await;
     let _ = fs::remove_file(&args.target);
     if args.backup.exists() {
         let _ = fs::rename(&args.backup, &args.target);
     }
-    let _ = start_detached_host(&args.target, &args.config_dir);
+    let _ = start_upgraded_host(&args.target, &args.config_dir, is_service);
     if let Ok(audit) = AuditLogger::open(args.config_dir.join("audit.jsonl")) {
         audit.record(
             None,
@@ -662,6 +683,48 @@ async fn rollback_binary(args: &ApplyUpgradeArgs, paths: &ConfigPaths) {
                 detail: format!("expected_version={}", args.expected_version),
             },
         );
+    }
+}
+
+fn start_upgraded_host(
+    binary: &Path,
+    config_dir: &Path,
+    is_service: bool,
+) -> Result<Option<std::process::Child>, HostError> {
+    if is_service {
+        start_platform_service();
+        return Ok(None);
+    }
+    start_detached_host(binary, config_dir).map(Some)
+}
+
+fn stop_platform_service() {
+    #[cfg(windows)]
+    {
+        let _ = Command::new("sc")
+            .args(["stop", crate::service::SERVICE_NAME])
+            .output();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = Command::new("systemctl")
+            .args(["stop", "natmux.service"])
+            .output();
+    }
+}
+
+fn start_platform_service() {
+    #[cfg(windows)]
+    {
+        let _ = Command::new("sc")
+            .args(["start", crate::service::SERVICE_NAME])
+            .output();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = Command::new("systemctl")
+            .args(["start", "natmux.service"])
+            .output();
     }
 }
 
