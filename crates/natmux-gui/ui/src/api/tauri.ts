@@ -262,6 +262,8 @@ export const api = {
   hostStop: () => invoke<void>("host_stop_cmd"),
   hostSetAutostart: (enabled: boolean) => invoke<void>("host_set_autostart_cmd", { enabled }),
   openSessionWindow: (host: string) => invoke<void>("open_session_window", { host }),
+  fitSessionWindowAspect: (width: number, height: number) =>
+    invoke<void>("fit_session_window_aspect", { width, height }),
   focusMainWindow: () => invoke<void>("focus_main_window"),
   onSessionOpenHost: (cb: (host: string) => void) =>
     listen<string>("session-open-host", (ev) => cb(ev.payload)),
