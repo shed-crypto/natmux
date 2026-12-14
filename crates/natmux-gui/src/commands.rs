@@ -1394,11 +1394,20 @@ pub async fn open_session_window(app: AppHandle, host: String) -> Result<(), Str
         })
         .collect();
     let url = format!("index.html?window=session&host={encoded}");
+    let (mut win_w, mut win_h) = (1040.0_f64, 680.0_f64);
+    if let Ok(Some(mon)) = app.primary_monitor() {
+        let scale = mon.scale_factor().max(1.0);
+        let log_w = mon.size().width as f64 / scale;
+        let log_h = mon.size().height as f64 / scale;
+        win_w = (log_w * 0.86).clamp(720.0, 1160.0);
+        win_h = (log_h * 0.82).clamp(460.0, 720.0);
+    }
     let mut builder =
         tauri::WebviewWindowBuilder::new(&app, "session", tauri::WebviewUrl::App(url.into()))
             .title("natmux — Сесія")
-            .inner_size(1280.0, 820.0)
-            .min_inner_size(800.0, 520.0);
+            .inner_size(win_w, win_h)
+            .min_inner_size(720.0, 460.0)
+            .center();
     if let Some(icon) = app.default_window_icon().cloned() {
         builder = builder.icon(icon).map_err(err_str)?;
     }

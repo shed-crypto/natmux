@@ -16,7 +16,8 @@
         "width": 780,
         "height": 540,
         "minWidth": 660,
-        "minHeight": 460
+        "minHeight": 460,
+        "center": true
       }
     ],
     "security": {
