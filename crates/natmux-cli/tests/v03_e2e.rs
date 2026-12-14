@@ -142,6 +142,7 @@ async fn e2e_v03_daemon_client_screen_start_subscribe_video_and_input() {
             &ScreenFrame::ViewportUpdate(ScreenViewportUpdate {
                 width: 1280,
                 height: 720,
+                mode: 0,
             })
             .encode_to_bytes()
             .unwrap(),
