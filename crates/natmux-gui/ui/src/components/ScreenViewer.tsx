@@ -405,6 +405,10 @@ export function ScreenViewer({ targetHost }: Props) {
   const startSessionFor = async (sourceStr: string) => {
     try {
       setError(null);
+      if (session) {
+        await api.stopScreenSession().catch(() => {});
+        setSession(null);
+      }
       setSelectedSource(sourceStr);
       const colonIdx = sourceStr.indexOf(":");
       const kind = sourceStr.slice(0, colonIdx);

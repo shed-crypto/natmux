@@ -997,7 +997,14 @@ mod win_session {
                 enc.set_bitrate(next_bps);
             }
 
-            if auto_ctrl.active() == ActiveCodec::Crisp || encoder.is_none() {
+            let low_bandwidth = bitrate_ctrl.bitrate_bps() < 900_000
+                || (is_relay
+                    && last_mode_sent == ScreenMode::Auto
+                    && bitrate_ctrl.bitrate_bps() < 1_500_000);
+            let use_crisp = encoder.is_none()
+                || (auto_ctrl.active() == ActiveCodec::Crisp
+                    && !(last_mode_sent == ScreenMode::Auto && low_bandwidth));
+            if use_crisp {
                 let got_bgra = match &mut capturer {
                     CaptureSource::Desktop(c) => match c.capture_bgra(30, &mut bgra_buf) {
                         Ok(got) => got,
