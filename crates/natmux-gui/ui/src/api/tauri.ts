@@ -139,6 +139,8 @@ export interface HostPtyEvent {
 
 export interface HostOverview {
   running: boolean;
+  endpoint_id: string | null;
+  autostart_enabled: boolean;
   peers: HostPeer[];
   sessions: RemoteSession[];
   pending_confirmations: PendingConfirmation[];
@@ -255,6 +257,9 @@ export const api = {
     ),
 
   hostOverview: (afterPtySeq: number) => invoke<HostOverview>("host_overview", { afterPtySeq }),
+  hostStart: () => invoke<void>("host_start_cmd"),
+  hostStop: () => invoke<void>("host_stop_cmd"),
+  hostSetAutostart: (enabled: boolean) => invoke<void>("host_set_autostart_cmd", { enabled }),
   hostPairTicket: (role: string, ttlSecs?: number) =>
     invoke<HostTicket>("host_pair_ticket", { role, ttlSecs: ttlSecs ?? null }),
   hostRespondConfirmation: (id: string, allow: boolean) =>
