@@ -54,6 +54,18 @@ fn main() {
                     }
                 }
             });
+            let app_handle_mouse = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let mut tick = tokio::time::interval(std::time::Duration::from_millis(4));
+                loop {
+                    tick.tick().await;
+                    let (dx, dy) = win32::take_relative_mouse_delta();
+                    if dx != 0 || dy != 0 {
+                        let state = app_handle_mouse.state::<state::GuiState>();
+                        commands::forward_relative_mouse(&state, dx, dy).await;
+                    }
+                }
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -63,6 +75,7 @@ fn main() {
             commands::pair_password,
             commands::forget_peer,
             commands::rename_peer,
+            commands::upgrade_host,
             commands::account_status,
             commands::account_init,
             commands::account_login,
@@ -72,6 +85,7 @@ fn main() {
             commands::stop_screen_session,
             commands::screen_viewport_update,
             commands::screen_request_keyframe,
+            commands::screen_send_sas,
             commands::send_input_key,
             commands::send_input_mouse_abs,
             commands::send_input_mouse_button,
@@ -79,6 +93,7 @@ fn main() {
             commands::send_input_lock_state,
             commands::send_input_release_all,
             commands::set_keyboard_capture,
+            commands::set_relative_mouse,
             commands::start_clipboard_sync,
             commands::stop_clipboard_sync,
             commands::send_clipboard_text,

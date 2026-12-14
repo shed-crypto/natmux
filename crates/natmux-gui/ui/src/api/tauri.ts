@@ -175,6 +175,7 @@ export const api = {
     sourceId: string,
     viewportWidth: number,
     viewportHeight: number,
+    mode?: "auto" | "crisp" | "smooth",
   ) =>
     invoke<ScreenSession>("start_screen_session", {
       targetHost,
@@ -182,11 +183,13 @@ export const api = {
       sourceId,
       viewportWidth,
       viewportHeight,
+      mode: mode ?? "auto",
     }),
   stopScreenSession: () => invoke<void>("stop_screen_session"),
-  screenViewportUpdate: (width: number, height: number) =>
-    invoke<void>("screen_viewport_update", { width, height }),
+  screenViewportUpdate: (width: number, height: number, mode?: "auto" | "crisp" | "smooth") =>
+    invoke<void>("screen_viewport_update", { width, height, mode: mode ?? null }),
   screenRequestKeyframe: () => invoke<void>("screen_request_keyframe"),
+  screenSendSas: () => invoke<void>("screen_send_sas"),
 
   sendInputKey: (hidUsage: number, pressed: boolean) =>
     invoke<void>("send_input_key", { hidUsage, pressed }),
@@ -201,6 +204,8 @@ export const api = {
   sendInputReleaseAll: () => invoke<void>("send_input_release_all"),
   setKeyboardCapture: (enabled: boolean, escapeMode: "right_ctrl" | "ctrl_alt_shift_z") =>
     invoke<void>("set_keyboard_capture", { enabled, escapeMode }),
+  setRelativeMouse: (enabled: boolean) =>
+    invoke<void>("set_relative_mouse", { enabled }),
 
   startClipboardSync: (targetHost: string) =>
     invoke<void>("start_clipboard_sync", { targetHost }),
@@ -243,6 +248,11 @@ export const api = {
     invoke<void>("remote_remove_cmd", { targetHost, path, recursive }),
   remoteRename: (targetHost: string, fromPath: string, toPath: string) =>
     invoke<void>("remote_rename_cmd", { targetHost, fromPath, toPath }),
+  upgradeHost: (host: string, binaryPath?: string) =>
+    invoke<{ previous_version: string; new_version: string; rolled_back: boolean; detail: string }>(
+      "upgrade_host",
+      { host, binaryPath: binaryPath ?? null },
+    ),
 
   hostOverview: (afterPtySeq: number) => invoke<HostOverview>("host_overview", { afterPtySeq }),
   hostPairTicket: (role: string, ttlSecs?: number) =>

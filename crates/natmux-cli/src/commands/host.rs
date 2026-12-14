@@ -6,10 +6,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use natmux_host::{
-    AutostartSpec, AutostartTarget, HostRuntime, LocalAttachedPtyStream, disable_autostart,
-    enable_autostart, host_attach_pty, host_clear_password, host_pair, host_peers_list,
-    host_pending_confirmations, host_respond_confirmation, host_revoke_peer, host_set_password,
-    host_set_peer_role, host_stop, spawn_background,
+    ApplyUpgradeArgs, AutostartSpec, AutostartTarget, HostRuntime, LocalAttachedPtyStream,
+    default_service_config_dir, disable_autostart, enable_autostart, host_attach_pty,
+    host_clear_password, host_pair, host_peers_list, host_pending_confirmations,
+    host_respond_confirmation, host_revoke_peer, host_set_password, host_set_peer_role, host_stop,
+    install_service, query_service_status, run_apply_upgrade, run_service_main, spawn_background,
+    uninstall_service,
 };
 use natmux_net::{EndpointConfig, init_host_state, parse_duration, render_qr_compact};
 use natmux_proto::constants::{MAX_PTY_FRAME, PAIR_TTL_SECS};
@@ -22,8 +24,8 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 
 use crate::cli::{
-    HostArgs, HostAttachArgs, HostAutostartCommand, HostCommand, HostPairArgs, HostPeersCommand,
-    HostSetPasswordArgs, HostStartArgs,
+    HostApplyUpgradeArgs, HostArgs, HostAttachArgs, HostAutostartCommand, HostCommand,
+    HostPairArgs, HostPeersCommand, HostServiceCommand, HostSetPasswordArgs, HostStartArgs,
 };
 use crate::commands::shell::{
     DetachDetector, RawTerminalGuard, ShellInputEvent, initial_terminal_size,
@@ -54,8 +56,69 @@ pub async fn run(ctx: &Context, args: HostArgs) -> Result<i32, CliError> {
                 set_role(ctx, &name, role.into()).await?;
             }
         },
+        HostCommand::ApplyUpgrade(apply) => apply_upgrade_host(ctx, apply).await?,
+        HostCommand::Service(svc) => run_service_cmd(ctx, svc.command)?,
     }
     Ok(0)
+}
+
+fn run_service_cmd(ctx: &Context, cmd: HostServiceCommand) -> Result<(), CliError> {
+    let svc_cfg = if ctx.paths.dir() != natmux_net::ConfigPaths::resolve()?.dir() {
+        ctx.paths.dir().to_path_buf()
+    } else {
+        default_service_config_dir()
+    };
+    match cmd {
+        HostServiceCommand::Install { migrate_from } => {
+            let exe = current_exe()?;
+            let src = migrate_from.unwrap_or_else(|| ctx.paths.dir().to_path_buf());
+            let msg = install_service(&exe, &svc_cfg, Some(&src))?;
+            emit(
+                ctx.format,
+                &serde_json::json!({ "status": "installed", "message": msg }),
+                msg,
+            )?;
+        }
+        HostServiceCommand::Uninstall => {
+            let msg = uninstall_service()?;
+            emit(
+                ctx.format,
+                &serde_json::json!({ "status": "uninstalled", "message": msg }),
+                msg,
+            )?;
+        }
+        HostServiceCommand::Status => {
+            let st = query_service_status(&svc_cfg)?;
+            let human = format!(
+                "service: {} (installed={}, running={}, config={})",
+                st.state,
+                st.installed,
+                st.running,
+                st.config_dir.display()
+            );
+            emit(ctx.format, &st, human)?;
+        }
+        HostServiceCommand::Run => {
+            run_service_main(ctx.paths.dir().to_path_buf())?;
+        }
+    }
+    Ok(())
+}
+
+async fn apply_upgrade_host(ctx: &Context, args: HostApplyUpgradeArgs) -> Result<(), CliError> {
+    run_apply_upgrade(ApplyUpgradeArgs {
+        config_dir: ctx.paths.dir().to_path_buf(),
+        target: args.target,
+        staged: args.staged,
+        backup: args.backup,
+        old_pid: args.old_pid,
+        expected_version: args.expected_version,
+        ipc_timeout_secs: args.ipc_timeout_secs,
+        confirm_timeout_secs: args.confirm_timeout_secs,
+        require_client_confirm: args.require_client_confirm,
+    })
+    .await?;
+    Ok(())
 }
 
 #[derive(Serialize)]

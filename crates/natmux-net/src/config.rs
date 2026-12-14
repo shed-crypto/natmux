@@ -559,6 +559,9 @@ pub struct HostConfig {
     /// Screen capture and streaming settings (`v0.3`).
     #[serde(default)]
     pub screen: ScreenConfig,
+    /// Allow admin peers to remotely upgrade the host binary (`v0.4`).
+    #[serde(default = "default_true")]
+    pub allow_remote_upgrade: bool,
 }
 
 /// Host-side PTY mirroring mode in `natmux-gui`.
@@ -640,6 +643,7 @@ impl Default for HostConfig {
             confirm_connect: false,
             host_ui: HostUiConfig::default(),
             screen: ScreenConfig::default(),
+            allow_remote_upgrade: true,
         }
     }
 }

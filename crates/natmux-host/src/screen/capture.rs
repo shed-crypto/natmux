@@ -478,6 +478,8 @@ mod win {
         monitor_rect: (i32, i32, u32, u32),
         converter: VideoConverter,
         has_frame: bool,
+        staging_bgra: Option<(ID3D11Texture2D, u32, u32)>,
+        last_tex: Option<ID3D11Texture2D>,
     }
 
     impl DesktopCapturer {
@@ -505,6 +507,8 @@ mod win {
                 monitor_rect: (rect.left, rect.top, src_w, src_h),
                 converter,
                 has_frame: false,
+                staging_bgra: None,
+                last_tex: None,
             })
         }
 
@@ -564,6 +568,7 @@ mod win {
                     let res = desktop_res.unwrap();
                     let tex: ID3D11Texture2D = res.cast()?;
                     let conv_res = self.converter.convert_bgra_to_nv12(&self.ctx, &tex);
+                    self.last_tex = Some(tex);
                     unsafe {
                         let _ = self.dupl.ReleaseFrame();
                     }
@@ -616,6 +621,79 @@ mod win {
                 Err(err) => Err(err),
             }
         }
+
+        /// Captures the next desktop frame into tightly packed `BGRA8` (`dst`).
+        /// Returns `Ok(Some((width, height)))` on a new frame or `Ok(None)` on timeout.
+        pub fn capture_bgra(
+            &mut self,
+            timeout_ms: u32,
+            dst: &mut Vec<u8>,
+        ) -> windows::core::Result<Option<(u32, u32)>> {
+            let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut desktop_res: Option<IDXGIResource> = None;
+            let (_, _, w, h) = self.monitor_rect;
+
+            match unsafe {
+                self.dupl
+                    .AcquireNextFrame(timeout_ms, &mut frame_info, &mut desktop_res)
+            } {
+                Ok(()) => {
+                    let res = desktop_res.unwrap();
+                    let tex: ID3D11Texture2D = res.cast()?;
+                    let rb_res = readback_texture_bgra(
+                        &self.device,
+                        &self.ctx,
+                        &mut self.staging_bgra,
+                        &tex,
+                        w,
+                        h,
+                        dst,
+                    );
+                    self.last_tex = Some(tex);
+                    unsafe {
+                        let _ = self.dupl.ReleaseFrame();
+                    }
+                    rb_res?;
+                    self.has_frame = true;
+                    Ok(Some((w, h)))
+                }
+                Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                    if !self.has_frame {
+                        let (x, y, w, h) = self.monitor_rect;
+                        if let Ok(bgra) = capture_rect_gdi_bgra(x, y, w, h) {
+                            *dst = bgra;
+                            self.has_frame = true;
+                            return Ok(Some((w, h)));
+                        }
+                    }
+                    Ok(None)
+                }
+                Err(err) => Err(err),
+            }
+        }
+
+        /// Reads back the most recently captured frame into `dst` (for `Auto` crisp settling).
+        pub fn readback_last_bgra(
+            &mut self,
+            dst: &mut Vec<u8>,
+        ) -> windows::core::Result<(u32, u32)> {
+            let (x, y, w, h) = self.monitor_rect;
+            if let Some(tex) = &self.last_tex {
+                readback_texture_bgra(
+                    &self.device,
+                    &self.ctx,
+                    &mut self.staging_bgra,
+                    tex,
+                    w,
+                    h,
+                    dst,
+                )?;
+                return Ok((w, h));
+            }
+            let bgra = capture_rect_gdi_bgra(x, y, w, h)?;
+            *dst = bgra;
+            Ok((w, h))
+        }
     }
 
     /// `Windows.Graphics.Capture` single-window capturer (view-only in v0.3).
@@ -628,6 +706,8 @@ mod win {
         session: GraphicsCaptureSession,
         latest_tex: Arc<Mutex<Option<(ID3D11Texture2D, u32, u32)>>>,
         converter: VideoConverter,
+        staging_bgra: Option<(ID3D11Texture2D, u32, u32)>,
+        last_tex: Option<(ID3D11Texture2D, u32, u32)>,
     }
 
     impl WindowCapturer {
@@ -692,6 +772,8 @@ mod win {
                 session,
                 latest_tex,
                 converter,
+                staging_bgra: None,
+                last_tex: None,
             })
         }
 
@@ -765,7 +847,60 @@ mod win {
                 return Ok(Some((w, h)));
             }
             self.converter.convert_bgra_to_nv12(&self.ctx, &tex)?;
+            self.last_tex = Some((tex, w, h));
             Ok(Some((w, h)))
+        }
+
+        /// Consumes the latest WGC frame into tightly packed `BGRA8` (`dst`).
+        pub fn try_capture_bgra(
+            &mut self,
+            dst: &mut Vec<u8>,
+        ) -> windows::core::Result<Option<(u32, u32)>> {
+            let next = {
+                let mut guard = self
+                    .latest_tex
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.take()
+            };
+            let Some((tex, w, h)) = next else {
+                return Ok(None);
+            };
+            readback_texture_bgra(
+                &self.device,
+                &self.ctx,
+                &mut self.staging_bgra,
+                &tex,
+                w,
+                h,
+                dst,
+            )?;
+            self.last_tex = Some((tex, w, h));
+            Ok(Some((w, h)))
+        }
+
+        /// Reads back the most recently captured WGC frame into `dst`.
+        pub fn readback_last_bgra(
+            &mut self,
+            dst: &mut Vec<u8>,
+        ) -> windows::core::Result<Option<(u32, u32)>> {
+            if let Some((tex, w, h)) = &self.last_tex {
+                readback_texture_bgra(
+                    &self.device,
+                    &self.ctx,
+                    &mut self.staging_bgra,
+                    tex,
+                    *w,
+                    *h,
+                    dst,
+                )?;
+                return Ok(Some((*w, *h)));
+            }
+            if let Ok((bgra, w, h)) = capture_window_gdi_bgra(self.hwnd) {
+                *dst = bgra;
+                return Ok(Some((w, h)));
+            }
+            Ok(None)
         }
     }
 
@@ -1110,6 +1245,60 @@ mod win {
         };
         unsafe { ctx.Unmap(&staging, 0) };
         snap
+    }
+
+    fn readback_texture_bgra(
+        device: &ID3D11Device,
+        ctx: &ID3D11DeviceContext,
+        staging_slot: &mut Option<(ID3D11Texture2D, u32, u32)>,
+        tex: &ID3D11Texture2D,
+        width: u32,
+        height: u32,
+        dst: &mut Vec<u8>,
+    ) -> windows::core::Result<()> {
+        let need_new = match staging_slot {
+            Some((_, sw, sh)) => *sw != width || *sh != height,
+            None => true,
+        };
+        if need_new {
+            let staging_desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut staging = None;
+            unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging))? };
+            *staging_slot = Some((staging.unwrap(), width, height));
+        }
+        let (staging, _, _) = staging_slot.as_ref().unwrap();
+        unsafe { ctx.CopyResource(staging, tex) };
+
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe { ctx.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))? };
+        let row_bytes = (width as usize) * 4;
+        let total = row_bytes * (height as usize);
+        dst.resize(total, 0);
+        let pitch = mapped.RowPitch as usize;
+        let src_ptr = mapped.pData as *const u8;
+        unsafe {
+            for r in 0..(height as usize) {
+                let src_row = std::slice::from_raw_parts(src_ptr.add(r * pitch), row_bytes);
+                let dst_off = r * row_bytes;
+                dst[dst_off..dst_off + row_bytes].copy_from_slice(src_row);
+            }
+            ctx.Unmap(staging, 0);
+        }
+        Ok(())
     }
 
     /// Samples current cursor visibility, position, and RGBA8 shape (caching seen `HCURSOR` IDs).

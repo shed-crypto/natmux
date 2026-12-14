@@ -59,6 +59,8 @@ pub enum Commands {
     Ls(LsArgs),
     /// Start an MCP JSON-RPC 2.0 stdio server proxying to a remote host.
     Mcp(McpArgs),
+    /// Remotely upgrade a paired admin host with automatic rollback on failure.
+    Upgrade(UpgradeArgs),
 }
 
 /// Arguments for `natmux account`.
@@ -115,6 +117,11 @@ pub enum HostCommand {
     Approve,
     /// Inspect or modify authorized peers in the host ACL.
     Peers(HostPeersArgs),
+    /// Install, uninstall, or inspect the system-level background service.
+    Service(HostServiceArgs),
+    /// Internal detached helper used during staged remote host self-upgrade.
+    #[command(hide = true)]
+    ApplyUpgrade(HostApplyUpgradeArgs),
 }
 
 /// Arguments for `natmux host set-password`.
@@ -468,6 +475,79 @@ impl From<ExecShellArg> for ExecShell {
             ExecShellArg::Bash => Self::Bash,
         }
     }
+}
+
+/// Arguments for `natmux host service`.
+#[derive(Debug, Args)]
+pub struct HostServiceArgs {
+    /// Service lifecycle operation.
+    #[command(subcommand)]
+    pub command: HostServiceCommand,
+}
+
+/// Subcommands under `natmux host service`.
+#[derive(Debug, Subcommand)]
+pub enum HostServiceCommand {
+    /// Install and start the system service (Windows SCM / systemd / launchd).
+    Install {
+        /// Optional portable config directory to migrate keys and paired peers from.
+        #[arg(long, value_name = "PATH")]
+        migrate_from: Option<std::path::PathBuf>,
+    },
+    /// Stop and uninstall the system service.
+    Uninstall,
+    /// Query installation and running status of the system service.
+    Status,
+    /// Internal SCM service dispatcher entrypoint.
+    #[command(hide = true)]
+    Run,
+}
+
+/// Arguments for `natmux upgrade`.
+#[derive(Debug, Args)]
+pub struct UpgradeArgs {
+    /// Target host alias or endpoint ID.
+    pub host: String,
+
+    /// Optional local path to the binary to upload (defaults to current `natmux` executable).
+    pub binary_path: Option<String>,
+
+    /// Do not require `UpgradeConfirm` over QUIC after restart (only local IPC health-check).
+    #[arg(long)]
+    pub no_confirm: bool,
+
+    /// Network confirmation timeout in seconds before automatic rollback.
+    #[arg(long, default_value_t = 35)]
+    pub timeout_secs: u32,
+}
+
+/// Internal arguments for `natmux host apply-upgrade`.
+#[derive(Debug, Args)]
+pub struct HostApplyUpgradeArgs {
+    /// Active executable path to replace.
+    #[arg(long)]
+    pub target: std::path::PathBuf,
+    /// Staged verified executable path.
+    #[arg(long)]
+    pub staged: std::path::PathBuf,
+    /// Backup executable path for rollback.
+    #[arg(long)]
+    pub backup: std::path::PathBuf,
+    /// PID of the running host process to stop before swapping.
+    #[arg(long)]
+    pub old_pid: u32,
+    /// Expected version string of the new host binary.
+    #[arg(long)]
+    pub expected_version: String,
+    /// Local IPC health-check timeout in seconds.
+    #[arg(long, default_value_t = 15)]
+    pub ipc_timeout_secs: u64,
+    /// Network confirmation timeout in seconds.
+    #[arg(long, default_value_t = 35)]
+    pub confirm_timeout_secs: u64,
+    /// Require `UpgradeConfirm` over QUIC before finalizing.
+    #[arg(long)]
+    pub require_client_confirm: bool,
 }
 
 #[cfg(test)]

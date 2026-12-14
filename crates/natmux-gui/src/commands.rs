@@ -411,6 +411,7 @@ pub async fn start_screen_session(
     source_id: String,
     viewport_width: u32,
     viewport_height: u32,
+    mode: Option<String>,
 ) -> Result<ScreenSessionDto, String> {
     stop_screen_session_inner(&state).await;
     let client = state.ensure_daemon().await?;
@@ -419,13 +420,14 @@ pub async fn start_screen_session(
     } else {
         ScreenSourceKind::Monitor
     };
+    let screen_mode = parse_screen_mode(mode.as_deref(), ScreenMode::Auto);
     let open = ScreenOpen {
         op: Some(screen_open::Op::Start(ScreenStartRequest {
             source: Some(ScreenSourceRef {
                 kind: kind as i32,
                 id: source_id,
             }),
-            mode: ScreenMode::Smooth as i32,
+            mode: screen_mode as i32,
             viewport_width,
             viewport_height,
         })),
@@ -576,6 +578,7 @@ async fn stop_screen_session_inner(state: &GuiState) {
         .screen_gen
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     crate::win32::set_keyboard_capture(false, "right_ctrl");
+    crate::win32::set_relative_mouse(false);
     let prev = state.active_screen.lock().await.take();
     if let Some(mut active) = prev {
         if let Some(mut inp) = active.input_send {
@@ -603,10 +606,19 @@ pub async fn screen_viewport_update(
     state: State<'_, GuiState>,
     width: u32,
     height: u32,
+    mode: Option<String>,
 ) -> Result<(), String> {
     let mut guard = state.active_screen.lock().await;
     if let Some(active) = guard.as_mut() {
-        let bytes = ScreenFrame::ViewportUpdate(ScreenViewportUpdate { width, height })
+        let mode_val = match mode.as_deref() {
+            Some(m) => parse_screen_mode(Some(m), ScreenMode::Unspecified) as i32,
+            None => 0,
+        };
+        let bytes = ScreenFrame::ViewportUpdate(ScreenViewportUpdate {
+            width,
+            height,
+            mode: mode_val,
+        })
             .encode_to_bytes()
             .map_err(err_str)?;
         active
@@ -625,6 +637,20 @@ pub async fn screen_request_keyframe(state: State<'_, GuiState>) -> Result<(), S
         let bytes = ScreenFrame::RequestKeyframe
             .encode_to_bytes()
             .map_err(err_str)?;
+        active
+            .screen_send
+            .send_encoded(&bytes)
+            .await
+            .map_err(err_str)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn screen_send_sas(state: State<'_, GuiState>) -> Result<(), String> {
+    let mut guard = state.active_screen.lock().await;
+    if let Some(active) = guard.as_mut() {
+        let bytes = ScreenFrame::SendSas.encode_to_bytes().map_err(err_str)?;
         active
             .screen_send
             .send_encoded(&bytes)
@@ -731,8 +757,22 @@ pub async fn set_keyboard_capture(
     Ok(())
 }
 
+#[tauri::command]
+pub async fn set_relative_mouse(enabled: bool) -> Result<(), String> {
+    crate::win32::set_relative_mouse(enabled);
+    Ok(())
+}
+
 pub async fn forward_hook_key(state: &GuiState, hid_usage: u32, pressed: bool) {
     let _ = send_input_frame(state, InputFrame::Key(KeyEvent { hid_usage, pressed })).await;
+}
+
+pub async fn forward_relative_mouse(state: &GuiState, dx: i32, dy: i32) {
+    let _ = send_input_frame(
+        state,
+        InputFrame::MouseRel(natmux_proto::wire::MouseRelEvent { dx, dy }),
+    )
+    .await;
 }
 
 pub async fn forward_hook_release_all(state: &GuiState) {
@@ -1419,4 +1459,40 @@ pub async fn local_pty_detach(
         let _ = tx.send(PtyFrame::Detach).await;
     }
     Ok(())
+}
+
+fn parse_screen_mode(mode: Option<&str>, default: ScreenMode) -> ScreenMode {
+    match mode.map(str::trim) {
+        Some("smooth") => ScreenMode::Smooth,
+        Some("crisp") => ScreenMode::Crisp,
+        Some("auto") => ScreenMode::Auto,
+        _ => default,
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UpgradeHostResult {
+    pub previous_version: String,
+    pub new_version: String,
+    pub rolled_back: bool,
+    pub detail: String,
+}
+
+#[tauri::command]
+pub async fn upgrade_host(
+    state: State<'_, GuiState>,
+    host: String,
+    binary_path: Option<String>,
+) -> Result<UpgradeHostResult, String> {
+    let client = state.ensure_daemon().await?;
+    let resp = client
+        .upgrade_host(&host, binary_path, true, 35)
+        .await
+        .map_err(err_str)?;
+    Ok(UpgradeHostResult {
+        previous_version: resp.previous_version,
+        new_version: resp.new_version,
+        rolled_back: resp.rolled_back,
+        detail: resp.detail,
+    })
 }

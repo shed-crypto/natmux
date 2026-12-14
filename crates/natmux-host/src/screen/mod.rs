@@ -1,6 +1,7 @@
 //! Screen capture, H.264 `smooth` streaming, cursor updates, and input injection subsystem.
 
 pub mod capture;
+pub mod crisp;
 pub mod encoder;
 pub mod input;
 
@@ -497,6 +498,15 @@ mod win_session {
         }
     }
 
+    use super::crisp::{ActiveCodec, AutoModeController, CRISP_MAX_FPS, CrispTileEncoder};
+    use natmux_proto::wire::screen::ScreenMode;
+    use natmux_proto::wire::video::VideoTileFrame;
+
+    enum OutgoingVideo {
+        H264(VideoFrameChunk),
+        Tiles(VideoTileFrame),
+    }
+
     enum CaptureSource {
         Desktop(DesktopCapturer),
         Window(WindowCapturer),
@@ -529,10 +539,17 @@ mod win_session {
         let relay_max_mbps = subsystem.config.relay_max_bitrate_mbps;
         let max_fps = subsystem.config.max_fps.clamp(1, 60);
 
-        let (viewport_tx, viewport_rx) =
-            watch::channel((start_req.viewport_width, start_req.viewport_height));
+        let initial_mode = match ScreenMode::try_from(start_req.mode).unwrap_or(ScreenMode::Auto) {
+            ScreenMode::Unspecified => ScreenMode::Auto,
+            m => m,
+        };
+        let (viewport_tx, viewport_rx) = watch::channel((
+            start_req.viewport_width,
+            start_req.viewport_height,
+            initial_mode,
+        ));
         let (screen_ev_tx, mut screen_ev_rx) = mpsc::channel::<ScreenFrame>(32);
-        let (video_tx, mut video_rx) = mpsc::channel::<VideoFrameChunk>(6);
+        let (video_tx, mut video_rx) = mpsc::channel::<OutgoingVideo>(6);
         let (init_tx, init_rx) = tokio::sync::oneshot::channel::<CaptureInitResult>();
 
         let source_ref = start_req.source.clone();
@@ -632,8 +649,11 @@ mod win_session {
                         break;
                     }
                 }
-                Some(chunk) = video_rx.recv() => {
-                    let bytes = VideoFrame::Frame(chunk).encode_to_bytes()?;
+                Some(item) = video_rx.recv() => {
+                    let bytes = match item {
+                        OutgoingVideo::H264(chunk) => VideoFrame::Frame(chunk).encode_to_bytes()?,
+                        OutgoingVideo::Tiles(tiles) => VideoFrame::Tiles(tiles).encode_to_bytes()?,
+                    };
                     if let Err(err) = video_send.send_encoded(&bytes).await {
                         debug!(error = %err, "video stream send failed");
                         let _ = stop_tx.send(true);
@@ -653,10 +673,17 @@ mod win_session {
                         Ok(Some(raw)) => {
                             match ScreenFrame::from_raw(raw)? {
                                 ScreenFrame::ViewportUpdate(vp) => {
-                                    let _ = viewport_tx.send((vp.width, vp.height));
+                                    let mode = ScreenMode::try_from(vp.mode)
+                                        .unwrap_or(ScreenMode::Unspecified);
+                                    let _ = viewport_tx.send((vp.width, vp.height, mode));
                                 }
                                 ScreenFrame::RequestKeyframe => {
                                     keyframe_requested.store(true, Ordering::Release);
+                                }
+                                ScreenFrame::SendSas => {
+                                    if allow_control {
+                                        let _ = crate::service::send_sas();
+                                    }
                                 }
                                 ScreenFrame::Stop(_) | ScreenFrame::Close => {
                                     let _ = stop_tx.send(true);
@@ -696,13 +723,13 @@ mod win_session {
         is_relay: bool,
         relay_max_mbps: u32,
         max_fps: u32,
-        viewport_rx: watch::Receiver<(u32, u32)>,
+        viewport_rx: watch::Receiver<(u32, u32, ScreenMode)>,
         stop_rx: watch::Receiver<bool>,
         stop_tx: watch::Sender<bool>,
         keyframe_requested: Arc<AtomicBool>,
         init_tx: tokio::sync::oneshot::Sender<CaptureInitResult>,
         screen_ev_tx: mpsc::Sender<ScreenFrame>,
-        video_tx: mpsc::Sender<VideoFrameChunk>,
+        video_tx: mpsc::Sender<OutgoingVideo>,
     ) {
         unsafe {
             use windows_sys::Win32::System::Threading::{
@@ -721,7 +748,7 @@ mod win_session {
             }
         };
 
-        let (vp_w, vp_h) = *viewport_rx.borrow();
+        let (vp_w, vp_h, initial_mode) = *viewport_rx.borrow();
         let (kind, id) = match source.as_ref() {
             Some(s) => (
                 ScreenSourceKind::try_from(s.kind).unwrap_or(ScreenSourceKind::Monitor),
@@ -790,17 +817,25 @@ mod win_session {
                 max_fps,
                 bitrate_ctrl.bitrate_bps(),
             ) {
-                Ok(enc) => enc,
-                Err(err) => {
+                Ok(enc) => Some(enc),
+                Err(err) if initial_mode == ScreenMode::Smooth => {
                     let _ = init_tx.send(Err((ErrorCode::NoEncoder, err.to_string())));
                     return;
+                }
+                Err(err) => {
+                    warn!(error = %err, "no H.264 encoder available; falling back to crisp tile mode");
+                    None
                 }
             }
         };
 
-        let _ = init_tx.send(Ok((src_w, src_h, monitor_rect, encoder.name().to_owned())));
+        let enc_name = encoder
+            .as_ref()
+            .map_or_else(|| "crisp-zstd".to_owned(), |e| e.name().to_owned());
+        let _ = init_tx.send(Ok((src_w, src_h, monitor_rect, enc_name)));
 
         let frame_interval = Duration::from_nanos(1_000_000_000 / u64::from(max_fps.max(1)));
+        let crisp_interval = Duration::from_nanos(1_000_000_000 / u64::from(CRISP_MAX_FPS));
         let start = Instant::now();
         let mut seq: u64 = 0;
         let mut emitted_first_frame = false;
@@ -813,12 +848,41 @@ mod win_session {
         let mut last_cursor_pos = (i32::MIN, i32::MIN);
         let mut last_cursor_vis = true;
         let mut last_cursor_id: u64 = 0;
+        let effective_initial_mode = if encoder.is_none() {
+            ScreenMode::Crisp
+        } else {
+            initial_mode
+        };
+        let mut auto_ctrl = AutoModeController::new(effective_initial_mode, start);
+        let mut crisp_enc = CrispTileEncoder::new();
+        let mut bgra_buf = Vec::new();
+        let mut last_mode_sent = effective_initial_mode;
+        let mut pending_full_crisp = true;
 
         while !*stop_rx.borrow() {
             let loop_t0 = Instant::now();
 
-            // 1. Check viewport resize debounce (1s).
-            let cur_vp = *viewport_rx.borrow();
+            // 1. Check viewport resize debounce (1s) and live mode override.
+            let (cur_vp_w, cur_vp_h, cur_mode) = *viewport_rx.borrow();
+            let cur_vp = (cur_vp_w, cur_vp_h);
+            if cur_mode != ScreenMode::Unspecified && cur_mode != last_mode_sent {
+                let target_mode = if encoder.is_none() {
+                    ScreenMode::Crisp
+                } else {
+                    cur_mode
+                };
+                last_mode_sent = target_mode;
+                let d = auto_ctrl.set_mode(target_mode, loop_t0);
+                if d.force_idr
+                    && let Some(enc) = &encoder
+                {
+                    enc.force_idr();
+                }
+                if d.force_full_crisp || d.codec == ActiveCodec::Crisp {
+                    crisp_enc.reset();
+                    pending_full_crisp = true;
+                }
+            }
             if cur_vp != last_vp {
                 last_vp = cur_vp;
                 vp_changed_at = Some(loop_t0);
@@ -843,15 +907,17 @@ mod win_session {
                             CaptureSource::Desktop(c) => c.encoder_target(),
                             CaptureSource::Window(c) => c.encoder_target(),
                         };
-                        if let Ok(new_enc) = H264Encoder::new(
-                            dev,
-                            nv12_desc,
-                            nw,
-                            nh,
-                            max_fps,
-                            bitrate_ctrl.bitrate_bps(),
-                        ) {
-                            encoder = new_enc;
+                        if encoder.is_some()
+                            && let Ok(new_enc) = H264Encoder::new(
+                                dev,
+                                nv12_desc,
+                                nw,
+                                nh,
+                                max_fps,
+                                bitrate_ctrl.bitrate_bps(),
+                            )
+                        {
+                            encoder = Some(new_enc);
                             cur_out_w = nw;
                             cur_out_h = nh;
                             last_enc_restart = Instant::now();
@@ -917,18 +983,78 @@ mod win_session {
 
             // 3. Only capture & encode when transport channel has room (zero stale-frame queue).
             if video_tx.capacity() == 0 {
-                if let Some(next_bps) = bitrate_ctrl.on_frame_dropped() {
-                    encoder.set_bitrate(next_bps);
+                if let Some(next_bps) = bitrate_ctrl.on_frame_dropped()
+                    && let Some(enc) = &encoder
+                {
+                    enc.set_bitrate(next_bps);
                 }
                 std::thread::sleep(Duration::from_millis(8));
                 continue;
             }
-            if let Some(next_bps) = bitrate_ctrl.maybe_step_up(loop_t0) {
-                encoder.set_bitrate(next_bps);
+            if let Some(next_bps) = bitrate_ctrl.maybe_step_up(loop_t0)
+                && let Some(enc) = &encoder
+            {
+                enc.set_bitrate(next_bps);
             }
 
-            if keyframe_requested.swap(false, Ordering::AcqRel) {
-                encoder.force_idr();
+            if auto_ctrl.active() == ActiveCodec::Crisp || encoder.is_none() {
+                let got_bgra = match &mut capturer {
+                    CaptureSource::Desktop(c) => match c.capture_bgra(30, &mut bgra_buf) {
+                        Ok(got) => got,
+                        Err(_) => {
+                            let _ = screen_ev_tx.try_send(ScreenFrame::Stop(ScreenStop {
+                                reason: "desktop duplication lost".to_owned(),
+                            }));
+                            let _ = stop_tx.send(true);
+                            break;
+                        }
+                    },
+                    CaptureSource::Window(w) => {
+                        if w.is_window_closed() {
+                            let _ = screen_ev_tx.try_send(ScreenFrame::Stop(ScreenStop {
+                                reason: "captured window closed".to_owned(),
+                            }));
+                            let _ = stop_tx.send(true);
+                            break;
+                        }
+                        w.try_capture_bgra(&mut bgra_buf).ok().flatten()
+                    }
+                };
+                if let Some((bw, bh)) = got_bgra {
+                    let force_full = std::mem::take(&mut pending_full_crisp);
+                    let pts_us = start.elapsed().as_micros() as u64;
+                    if let Ok((maybe_tile, changed_frac)) =
+                        crisp_enc.encode_bgra(&bgra_buf, bw, bh, pts_us, force_full)
+                    {
+                        if let Some(tf) = maybe_tile {
+                            let _ = video_tx.try_send(OutgoingVideo::Tiles(tf));
+                        }
+                        let d = auto_ctrl.evaluate(changed_frac, true, loop_t0);
+                        if d.force_idr
+                            && let Some(enc) = &encoder
+                        {
+                            enc.force_idr();
+                        }
+                    }
+                } else {
+                    let d = auto_ctrl.evaluate(0.0, false, loop_t0);
+                    if d.force_idr
+                        && let Some(enc) = &encoder
+                    {
+                        enc.force_idr();
+                    }
+                }
+                let elapsed = loop_t0.elapsed();
+                if elapsed < crisp_interval {
+                    std::thread::sleep(crisp_interval - elapsed);
+                }
+                continue;
+            }
+
+            if keyframe_requested.swap(false, Ordering::AcqRel)
+                && let Some(enc) = &encoder
+            {
+                enc.force_idr();
             }
 
             let got_frame = match &mut capturer {
@@ -966,7 +1092,7 @@ mod win_session {
                                         max_fps,
                                         bitrate_ctrl.bitrate_bps(),
                                     ) {
-                                        encoder = new_enc;
+                                        encoder = Some(new_enc);
                                         cur_out_w = ow;
                                         cur_out_h = oh;
                                     }
@@ -980,18 +1106,18 @@ mod win_session {
                 }
             };
 
-            if got_frame {
+            if got_frame && let Some(enc) = &mut encoder {
                 let (_, ctx, _, nv12_tex) = match &capturer {
                     CaptureSource::Desktop(c) => c.encoder_target(),
                     CaptureSource::Window(c) => c.encoder_target(),
                 };
-                if let Ok(mut packets) = encoder.encode_nv12(ctx, nv12_tex, seq, max_fps) {
+                if let Ok(mut packets) = enc.encode_nv12(ctx, nv12_tex, seq, max_fps) {
                     if !emitted_first_frame && packets.is_empty() {
                         // Async/pipelined H.264 MFTs (e.g. NVIDIA) buffer frame 0 until another
                         // input arrives; prime with duplicates so a static monitor emits IDR at once.
                         for _ in 0..4 {
                             seq += 1;
-                            match encoder.encode_nv12(ctx, nv12_tex, seq, max_fps) {
+                            match enc.encode_nv12(ctx, nv12_tex, seq, max_fps) {
                                 Ok(more) if !more.is_empty() => {
                                     packets = more;
                                     break;
@@ -1011,15 +1137,34 @@ mod win_session {
                             is_keyframe: pkt.is_keyframe,
                             annex_b: pkt.annex_b,
                         };
-                        if video_tx.try_send(chunk).is_err() {
-                            encoder.force_idr();
+                        if video_tx.try_send(OutgoingVideo::H264(chunk)).is_err() {
+                            enc.force_idr();
                             if let Some(next_bps) = bitrate_ctrl.on_frame_dropped() {
-                                encoder.set_bitrate(next_bps);
+                                enc.set_bitrate(next_bps);
                             }
                         }
                     }
                 }
                 seq += 1;
+            }
+
+            let d = auto_ctrl.evaluate(if got_frame { 1.0 } else { 0.0 }, got_frame, loop_t0);
+            if d.force_full_crisp {
+                crisp_enc.reset();
+                let last_bgra = match &mut capturer {
+                    CaptureSource::Desktop(c) => c.readback_last_bgra(&mut bgra_buf).ok(),
+                    CaptureSource::Window(w) => w.readback_last_bgra(&mut bgra_buf).ok().flatten(),
+                };
+                if let Some((bw, bh)) = last_bgra {
+                    let pts_us = start.elapsed().as_micros() as u64;
+                    if let Ok((Some(tf), _)) =
+                        crisp_enc.encode_bgra(&bgra_buf, bw, bh, pts_us, true)
+                    {
+                        let _ = video_tx.try_send(OutgoingVideo::Tiles(tf));
+                    }
+                } else {
+                    pending_full_crisp = true;
+                }
             }
 
             let elapsed = loop_t0.elapsed();

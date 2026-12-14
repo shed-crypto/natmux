@@ -4,10 +4,10 @@
 mod imp {
     use std::ptr;
     use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, Ordering};
 
     use tokio::sync::mpsc;
-    use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
         OpenClipboard, SetClipboardData,
@@ -20,11 +20,17 @@ mod imp {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, VK_CONTROL, VK_MENU, VK_RCONTROL, VK_SHIFT,
     };
+    use windows_sys::Win32::UI::Input::{
+        GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
+        RID_INPUT, RIDEV_INPUTSINK, RIM_TYPEMOUSE, RegisterRawInputDevices,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW,
-        GetWindowThreadProcessId, HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG, SetWindowsHookExW,
-        TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN,
-        WM_SYSKEYUP,
+        CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+        GWLP_WNDPROC, GetForegroundWindow, GetMessageW, GetWindowRect, GetWindowThreadProcessId,
+        HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG, SetCursorPos,
+        SetWindowLongPtrW, SetWindowsHookExW,
+        TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_INPUT, WM_KEYDOWN,
+        WM_KEYUP, WM_MOUSEMOVE, WM_SYSKEYDOWN, WM_SYSKEYUP,
     };
 
     #[derive(Debug, Clone, Copy)]
@@ -37,6 +43,9 @@ mod imp {
     const ESCAPE_CTRL_ALT_SHIFT_Z: u8 = 1;
 
     static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static RELATIVE_MOUSE_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static ACCUM_DX: AtomicI32 = AtomicI32::new(0);
+    static ACCUM_DY: AtomicI32 = AtomicI32::new(0);
     static HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
     static HOOK_ERROR: AtomicU32 = AtomicU32::new(0);
     static ESCAPE_MODE: AtomicU8 = AtomicU8::new(ESCAPE_RIGHT_CTRL);
@@ -130,10 +139,19 @@ mod imp {
                     return;
                 }
                 HOOK_INSTALLED.store(true, Ordering::Release);
+                let mouse_hook: HHOOK =
+                    SetWindowsHookExW(WH_MOUSE_LL, Some(ll_mouse_proc), hmod, 0);
+                let raw_hwnd = setup_raw_input_window(hmod);
                 let mut msg = MSG::default();
                 while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
+                }
+                if !raw_hwnd.is_null() {
+                    let _ = DestroyWindow(raw_hwnd);
+                }
+                if !mouse_hook.is_null() {
+                    let _ = UnhookWindowsHookEx(mouse_hook);
                 }
                 if !hook.is_null() {
                     let _ = UnhookWindowsHookEx(hook);
@@ -170,6 +188,138 @@ mod imp {
         };
         ESCAPE_MODE.store(mode, Ordering::Release);
         HOOK_ACTIVE.store(enabled, Ordering::Release);
+    }
+
+    /// Enables or disables Win32 Raw Input relative mouse capture (`MouseRel`).
+    pub fn set_relative_mouse(enabled: bool) {
+        RELATIVE_MOUSE_ACTIVE.store(enabled, Ordering::Release);
+        if enabled {
+            // Center the OS cursor inside our foreground window so clicks land on the canvas.
+            unsafe {
+                let fg = GetForegroundWindow();
+                if !fg.is_null() {
+                    let mut rc = RECT::default();
+                    if GetWindowRect(fg, &mut rc) != 0 {
+                        let cx = (rc.left + rc.right) / 2;
+                        let cy = (rc.top + rc.bottom) / 2;
+                        let _ = SetCursorPos(cx, cy);
+                    }
+                }
+            }
+        } else {
+            ACCUM_DX.store(0, Ordering::Release);
+            ACCUM_DY.store(0, Ordering::Release);
+        }
+    }
+
+    /// Atomically drains accumulated relative mouse `(dx, dy)` deltas since the last poll.
+    pub fn take_relative_mouse_delta() -> (i32, i32) {
+        let dx = ACCUM_DX.swap(0, Ordering::AcqRel);
+        let dy = ACCUM_DY.swap(0, Ordering::AcqRel);
+        (dx, dy)
+    }
+
+    unsafe fn setup_raw_input_window(hmod: windows_sys::Win32::Foundation::HINSTANCE) -> HWND {
+        let class_name: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                ptr::null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                ptr::null_mut(),
+                hmod,
+                ptr::null(),
+            )
+        };
+        if hwnd.is_null() {
+            return ptr::null_mut();
+        }
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, raw_input_wnd_proc as *const () as isize);
+        }
+        let rid = RAWINPUTDEVICE {
+            usUsagePage: 0x01,
+            usUsage: 0x02,
+            dwFlags: RIDEV_INPUTSINK,
+            hwndTarget: hwnd,
+        };
+        unsafe {
+            let _ = RegisterRawInputDevices(&rid, 1, std::mem::size_of::<RAWINPUTDEVICE>() as u32);
+        }
+        hwnd
+    }
+
+    unsafe extern "system" fn raw_input_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_INPUT
+            && RELATIVE_MOUSE_ACTIVE.load(Ordering::Acquire)
+            && is_our_window_foreground()
+        {
+            let mut size: u32 = 0;
+            let header_sz = std::mem::size_of::<RAWINPUTHEADER>() as u32;
+            unsafe {
+                GetRawInputData(
+                    lparam as HRAWINPUT,
+                    RID_INPUT,
+                    ptr::null_mut(),
+                    &mut size,
+                    header_sz,
+                );
+            }
+            if size > 0 && size <= 256 {
+                let mut buf = [0u8; 256];
+                let got = unsafe {
+                    GetRawInputData(
+                        lparam as HRAWINPUT,
+                        RID_INPUT,
+                        buf.as_mut_ptr().cast(),
+                        &mut size,
+                        header_sz,
+                    )
+                };
+                if got != u32::MAX && got as usize >= std::mem::size_of::<RAWINPUT>() {
+                    let raw = unsafe { &*(buf.as_ptr().cast::<RAWINPUT>()) };
+                    if raw.header.dwType == RIM_TYPEMOUSE {
+                        let mouse = unsafe { raw.data.mouse };
+                        if (mouse.usFlags & MOUSE_MOVE_ABSOLUTE as u16) == 0 {
+                            if mouse.lLastX != 0 {
+                                ACCUM_DX.fetch_add(mouse.lLastX, Ordering::Relaxed);
+                            }
+                            if mouse.lLastY != 0 {
+                                ACCUM_DY.fetch_add(mouse.lLastY, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+            }
+            return 0;
+        }
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    unsafe extern "system" fn ll_mouse_proc(
+        code: i32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if code >= 0
+            && (wparam as u32) == WM_MOUSEMOVE
+            && RELATIVE_MOUSE_ACTIVE.load(Ordering::Acquire)
+            && is_our_window_foreground()
+        {
+            return 1;
+        }
+        unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
     }
 
     fn is_our_window_foreground() -> bool {
@@ -209,6 +359,9 @@ mod imp {
                 if is_right_ctrl_escape || is_chord_escape {
                     if pressed {
                         HOOK_ACTIVE.store(false, Ordering::Release);
+                        RELATIVE_MOUSE_ACTIVE.store(false, Ordering::Release);
+                        ACCUM_DX.store(0, Ordering::Release);
+                        ACCUM_DY.store(0, Ordering::Release);
                         if let Some(tx) = EVENT_TX.get() {
                             let _ = tx.send(HookEvent::Escaped);
                         }
@@ -290,7 +443,8 @@ mod imp {
 #[cfg(windows)]
 pub use imp::{
     HookEvent, clipboard_sequence_number, init_keyboard_hook, keyboard_hook_status,
-    read_clipboard_text, set_keyboard_capture, set_webview_pid, write_clipboard_text,
+    read_clipboard_text, set_keyboard_capture, set_relative_mouse, set_webview_pid,
+    take_relative_mouse_delta, write_clipboard_text,
 };
 
 #[cfg(not(windows))]
@@ -313,6 +467,10 @@ mod imp {
         tokio::sync::mpsc::unbounded_channel().1
     }
     pub fn set_keyboard_capture(_enabled: bool, _escape_mode: &str) {}
+    pub fn set_relative_mouse(_enabled: bool) {}
+    pub fn take_relative_mouse_delta() -> (i32, i32) {
+        (0, 0)
+    }
     pub fn set_webview_pid(_pid: u32) {}
     pub fn keyboard_hook_status() -> Result<(), String> {
         Ok(())
@@ -322,5 +480,6 @@ mod imp {
 #[cfg(not(windows))]
 pub use imp::{
     HookEvent, clipboard_sequence_number, init_keyboard_hook, keyboard_hook_status,
-    read_clipboard_text, set_keyboard_capture, set_webview_pid, write_clipboard_text,
+    read_clipboard_text, set_keyboard_capture, set_relative_mouse, set_webview_pid,
+    take_relative_mouse_delta, write_clipboard_text,
 };

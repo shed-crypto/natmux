@@ -14,7 +14,9 @@ use natmux_proto::wire::control::{AccountPeerRecord, OpenAccepted, OpenRejected,
 use natmux_proto::wire::input::{InputFrame, InputStreamHeader};
 use natmux_proto::wire::local_ipc::{PairByPasswordRequest, PairResponse};
 use natmux_proto::wire::pty::{PtyFrame, PtySessionsList};
-use natmux_proto::wire::video::{VideoFrame, VideoFrameChunk};
+use natmux_proto::wire::video::VideoFrame;
+
+use crate::video_bridge::BridgedVideoFrame;
 use natmux_proto::{ErrorCode, ProtoError, StreamType};
 use prost::Message;
 use tokio::sync::{Mutex, Notify, RwLock, mpsc};
@@ -33,7 +35,7 @@ pub struct PooledHostConn {
     welcome: Welcome,
     // Keep the Control bidirectional stream open for the connection lifetime; dropping it sends FIN/STOP_SENDING.
     _control_stream: Mutex<FramedBiStream>,
-    video_routes: Arc<Mutex<HashMap<String, mpsc::Sender<VideoFrameChunk>>>>,
+    video_routes: Arc<Mutex<HashMap<String, mpsc::Sender<BridgedVideoFrame>>>>,
     video_routes_notify: Arc<Notify>,
 }
 
@@ -49,7 +51,7 @@ impl PooledHostConn {
     }
 
     /// Registers a bounded (`capacity = 2`) receiver for inbound `Video` frames of `session_id`.
-    pub async fn subscribe_video(&self, session_id: &str) -> mpsc::Receiver<VideoFrameChunk> {
+    pub async fn subscribe_video(&self, session_id: &str) -> mpsc::Receiver<BridgedVideoFrame> {
         let (tx, rx) = mpsc::channel(2);
         {
             let mut guard = self.video_routes.lock().await;
@@ -667,7 +669,7 @@ impl ConnectionPool {
 
 async fn pump_inbound_uni_streams(
     conn: NatmuxConnection,
-    video_routes: Arc<Mutex<HashMap<String, mpsc::Sender<VideoFrameChunk>>>>,
+    video_routes: Arc<Mutex<HashMap<String, mpsc::Sender<BridgedVideoFrame>>>>,
     video_notify: Arc<Notify>,
 ) {
     loop {
@@ -689,7 +691,7 @@ async fn pump_inbound_uni_streams(
 
 async fn route_video_uni_stream(
     recv: &mut FramedRecvStream,
-    video_routes: Arc<Mutex<HashMap<String, mpsc::Sender<VideoFrameChunk>>>>,
+    video_routes: Arc<Mutex<HashMap<String, mpsc::Sender<BridgedVideoFrame>>>>,
     video_notify: Arc<Notify>,
 ) -> Result<(), ClientError> {
     let Some(first_raw) = recv.recv_raw().await? else {
@@ -726,13 +728,21 @@ async fn route_video_uni_stream(
 
     while let Some(raw) = recv.recv_raw().await? {
         match VideoFrame::from_raw(raw)? {
-            VideoFrame::Frame(chunk) => match tx.try_send(chunk) {
+            VideoFrame::Frame(chunk) => match tx.try_send(BridgedVideoFrame::H264(chunk)) {
                 Ok(()) => {}
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     // Drop frame under backpressure to keep glass-to-glass latency bounded.
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => break,
             },
+            VideoFrame::Tiles(tiles) => {
+                // Tile frames are stateful deltas; wait briefly or drop if full.
+                if let Err(mpsc::error::TrySendError::Closed(_)) =
+                    tx.try_send(BridgedVideoFrame::Tiles(tiles))
+                {
+                    break;
+                }
+            }
             VideoFrame::Close => break,
             VideoFrame::Header(_) => {}
         }

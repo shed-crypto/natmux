@@ -83,6 +83,8 @@ export function ScreenViewer({ targetHost }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [clipboardSync, setClipboardSync] = useState(true);
   const [sharp1to1, setSharp1to1] = useState(true);
+  const [screenMode, setScreenMode] = useState<"auto" | "crisp" | "smooth">("auto");
+  const [mouseMode, setMouseMode] = useState<"auto" | "abs" | "rel">("auto");
   const [captureKeys, setCaptureKeys] = useState(false);
   const [escapeMode, setEscapeMode] = useState<EscapeMode>("right_ctrl");
   const [topBarMode, setTopBarMode] = useState<TopBarMode>("hover_delay");
@@ -256,9 +258,13 @@ export function ScreenViewer({ targetHost }: Props) {
     }, 1000);
 
     let needKeyframe = true;
+    let lastTilePts = 0;
     const decoder = new VideoDecoder({
       output(frame) {
         try {
+          if (frame.timestamp < lastTilePts) {
+            return;
+          }
           if (frame.displayWidth !== configuredW || frame.displayHeight !== configuredH) {
             configuredW = frame.displayWidth;
             configuredH = frame.displayHeight;
@@ -296,7 +302,40 @@ export function ScreenViewer({ targetHost }: Props) {
       const ptsUs = Number(view.getBigUint64(0, true));
       const w = view.getUint32(8, true);
       const h = view.getUint32(12, true);
-      const isKey = (view.getUint8(16) & 1) !== 0;
+      const flags = view.getUint8(16);
+      const isKey = (flags & 1) !== 0;
+      const isTileFrame = (flags & 2) !== 0;
+
+      if (isTileFrame) {
+        if (ev.data.byteLength < 21) return;
+        lastTilePts = ptsUs;
+        if (w !== configuredW || h !== configuredH) {
+          configuredW = w;
+          configuredH = h;
+          allocTex(w, h);
+          configureDecoder(w, h);
+        }
+        const tileCount = view.getUint32(17, true);
+        let off = 21;
+        for (let i = 0; i < tileCount; i++) {
+          if (off + 16 > ev.data.byteLength) break;
+          const tx = view.getUint32(off, true);
+          const ty = view.getUint32(off + 4, true);
+          const tw = view.getUint32(off + 8, true);
+          const th = view.getUint32(off + 12, true);
+          off += 16;
+          const byteLen = tw * th * 4;
+          if (off + byteLen > ev.data.byteLength) break;
+          const pixels = new Uint8Array(ev.data, off, byteLen);
+          gl.texSubImage2D(gl.TEXTURE_2D, 0, tx, ty, tw, th, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+          off += byteLen;
+        }
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        framesThisSec += 1;
+        needKeyframe = true;
+        return;
+      }
+
       if (needKeyframe && !isKey) return;
       needKeyframe = false;
       if (w !== configuredW || h !== configuredH) {
@@ -350,7 +389,7 @@ export function ScreenViewer({ targetHost }: Props) {
       const dpr = window.devicePixelRatio || 1;
       const vw = sharp1to1 ? 3840 : Math.max(640, Math.round((rect?.width ?? 1280) * dpr));
       const vh = sharp1to1 ? 2160 : Math.max(360, Math.round((rect?.height ?? 720) * dpr));
-      const s = await api.startScreenSession(targetHost, kind, id, vw, vh);
+      const s = await api.startScreenSession(targetHost, kind, id, vw, vh, screenMode);
       setSession(s);
       canvasRef.current?.focus();
     } catch (e) {
@@ -414,7 +453,21 @@ export function ScreenViewer({ targetHost }: Props) {
     el.style.transform = `translate(${x}px, ${y}px)`;
   };
 
+  const effectiveRelativeMouse = Boolean(
+    session?.allow_control &&
+      captureKeys &&
+      (mouseMode === "rel" || (mouseMode === "auto" && !cursorVis)),
+  );
+
+  useEffect(() => {
+    void api.setRelativeMouse(effectiveRelativeMouse);
+    return () => {
+      void api.setRelativeMouse(false);
+    };
+  }, [effectiveRelativeMouse]);
+
   const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (effectiveRelativeMouse) return;
     if (session?.allow_control) updateLocalCursor(e.clientX, e.clientY);
     if (!session?.allow_control || !canvasRef.current) return;
     const now = performance.now();
@@ -529,6 +582,36 @@ export function ScreenViewer({ targetHost }: Props) {
         </button>
         <select
           className="select"
+          value={screenMode}
+          onChange={(e) => {
+            const next = e.target.value as "auto" | "crisp" | "smooth";
+            setScreenMode(next);
+            if (session) {
+              const rect = stageRef.current?.getBoundingClientRect();
+              const dpr = window.devicePixelRatio || 1;
+              const vw = sharp1to1 ? 3840 : Math.max(640, Math.round((rect?.width ?? 1280) * dpr));
+              const vh = sharp1to1 ? 2160 : Math.max(360, Math.round((rect?.height ?? 720) * dpr));
+              void api.screenViewportUpdate(vw, vh, next);
+            }
+          }}
+          title="Режим кодування екрана"
+        >
+          <option value="auto">Якість: Авто</option>
+          <option value="crisp">Якість: Чіткий (1:1)</option>
+          <option value="smooth">Якість: Плавний (H.264)</option>
+        </select>
+        <select
+          className="select"
+          value={mouseMode}
+          onChange={(e) => setMouseMode(e.target.value as "auto" | "abs" | "rel")}
+          title="Режим миші (Авто вмикає відносну мишу для 3D-ігор при захопленні)"
+        >
+          <option value="auto">Миша: Авто</option>
+          <option value="abs">Миша: Абсолютна</option>
+          <option value="rel">Миша: Гра (Raw)</option>
+        </select>
+        <select
+          className="select"
           value={escapeMode}
           onChange={(e) => setEscapeMode(e.target.value as EscapeMode)}
           title="Клавіша виходу із захоплення"
@@ -561,6 +644,15 @@ export function ScreenViewer({ targetHost }: Props) {
           onClick={() => sendCombo([0xe2, 0x2b])}
         >
           Alt+Tab
+        </button>
+        <button
+          className="btn"
+          disabled={!session?.allow_control}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => void api.screenSendSas()}
+          title="Надіслати Ctrl+Alt+Del (працює в режимі сервісу Windows)"
+        >
+          Ctrl+Alt+Del
         </button>
         <button
           className="btn"
@@ -669,7 +761,7 @@ export function ScreenViewer({ targetHost }: Props) {
             }
           }}
         />
-        {session && cursorVis && cursorImg && (
+        {session && cursorVis && cursorImg && !effectiveRelativeMouse && (
           <img
             ref={cursorElRef}
             src={cursorImg.url}

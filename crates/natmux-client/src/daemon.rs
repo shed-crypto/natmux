@@ -1,6 +1,7 @@
 //! Client daemon lifecycle, idle-timeout shutdown, and management RPC execution.
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -11,12 +12,18 @@ use natmux_net::{
     init_client_state,
 };
 use natmux_proto::StreamType;
+use natmux_proto::constants::{DEFAULT_UPGRADE_CONFIRM_TIMEOUT_SECS, UPGRADE_CHUNK_BYTES};
+use natmux_proto::types::ErrorCode;
 use natmux_proto::wire::control::OpenAccepted;
 use natmux_proto::wire::local_ipc::{
     AccountStatusResponse, DaemonStatusResponse, ListPeersResponse, PairByPasswordRequest,
-    PairResponse, PeerConnectionStatus, SavedPeerInfo,
+    PairResponse, PeerConnectionStatus, SavedPeerInfo, UpgradeHostRequest, UpgradeHostResponse,
 };
 use natmux_proto::wire::pty::PtySessionsList;
+use natmux_proto::wire::upgrade::{
+    UpgradeChunk, UpgradeConfirm, UpgradeFrame, UpgradeOpen, UpgradeStage,
+};
+use prost::Message;
 use tokio::sync::{Notify, RwLock, watch};
 use tokio::task::JoinSet;
 use tracing::{debug, warn};
@@ -498,7 +505,7 @@ impl DaemonCore {
         &self,
         target_host: &str,
         session_id: &str,
-    ) -> Result<tokio::sync::mpsc::Receiver<natmux_proto::wire::video::VideoFrameChunk>, ClientError>
+    ) -> Result<tokio::sync::mpsc::Receiver<crate::video_bridge::BridgedVideoFrame>, ClientError>
     {
         let (_, peer) = self.pool.resolve_target(target_host).await?;
         let pooled = self.pool.get_or_connect(&peer).await?;
@@ -516,6 +523,218 @@ impl DaemonCore {
         Ok((pooled, send))
     }
 
+    pub(crate) async fn upgrade_host(
+        &self,
+        req: &UpgradeHostRequest,
+    ) -> Result<UpgradeHostResponse, ClientError> {
+        let binary_path = match req.binary_path.as_deref().map(str::trim) {
+            Some(p) if !p.is_empty() => PathBuf::from(p),
+            _ => std::env::current_exe().map_err(|source| ClientError::Io {
+                context: "resolve current executable for upgrade",
+                source,
+            })?,
+        };
+        let bytes = tokio::fs::read(&binary_path)
+            .await
+            .map_err(|source| ClientError::Io {
+                context: "read upgrade binary",
+                source,
+            })?;
+        if bytes.is_empty() {
+            return Err(ClientError::RemoteRejected {
+                code: ErrorCode::InvalidArgument,
+                message: format!("upgrade binary {} is empty", binary_path.display()),
+            });
+        }
+        let digest = blake3::hash(&bytes);
+        let total_bytes = bytes.len() as u64;
+        let detected_os = detect_binary_os(&bytes);
+
+        let (peer_name_opt, peer) = self.pool.resolve_target(&req.target_host).await?;
+        let peer_name = peer_name_opt.unwrap_or_else(|| req.target_host.clone());
+        let pooled = self.pool.get_or_connect(&peer).await?;
+        let welcome = pooled.welcome().clone();
+
+        let previous_version = welcome
+            .features
+            .iter()
+            .find_map(|f| f.strip_prefix("version:"))
+            .unwrap_or("unknown")
+            .to_owned();
+        let host_platform = welcome
+            .features
+            .iter()
+            .find_map(|f| f.strip_prefix("platform:"))
+            .unwrap_or("");
+        let (host_os, host_arch) = host_platform
+            .split_once('-')
+            .unwrap_or((std::env::consts::OS, std::env::consts::ARCH));
+
+        if !welcome.caps.iter().any(|c| c == "host.upgrade") {
+            return Err(ClientError::RemoteRejected {
+                code: ErrorCode::Unsupported,
+                message: format!(
+                    "host '{}' (version {}) does not advertise host.upgrade capability (requires v0.4.0+ admin)",
+                    peer_name, previous_version
+                ),
+            });
+        }
+
+        if let Some(bin_os) = detected_os
+            && bin_os != host_os
+        {
+            return Err(ClientError::RemoteRejected {
+                code: ErrorCode::InvalidArgument,
+                message: format!(
+                    "binary {} is for '{}' but host '{}' runs '{}'",
+                    binary_path.display(),
+                    bin_os,
+                    peer_name,
+                    host_os
+                ),
+            });
+        }
+
+        let target_version = probe_binary_version(&binary_path)
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+        let confirm_timeout_secs = if req.rollback_timeout_secs == 0 {
+            DEFAULT_UPGRADE_CONFIRM_TIMEOUT_SECS
+        } else {
+            req.rollback_timeout_secs
+        };
+
+        let open = UpgradeOpen {
+            target_version: target_version.clone(),
+            target_os: host_os.to_owned(),
+            target_arch: host_arch.to_owned(),
+            total_bytes,
+            blake3: digest.as_bytes().to_vec(),
+            rollback_timeout_secs: confirm_timeout_secs,
+            require_client_confirm: req.require_client_confirm,
+        };
+        let open_bytes = open.encode_to_vec();
+        let (_pooled, bi, _accepted) = self
+            .pool
+            .open_bi_stream_with_retry(&peer, StreamType::Upgrade, &open_bytes)
+            .await?;
+        let (mut bi_send, mut bi_recv) = bi.into_split();
+
+        let mut offset = 0u64;
+        for chunk in bytes.chunks(UPGRADE_CHUNK_BYTES) {
+            let frame_bytes = UpgradeFrame::Chunk(UpgradeChunk {
+                offset,
+                data: chunk.to_vec(),
+            })
+            .encode_to_bytes()?;
+            bi_send.send_encoded(&frame_bytes).await?;
+            offset = offset.saturating_add(chunk.len() as u64);
+        }
+        let commit_bytes = UpgradeFrame::Commit.encode_to_bytes()?;
+        bi_send.send_encoded(&commit_bytes).await?;
+        bi_send.finish()?;
+
+        let mut switching = false;
+        while let Some(raw) = bi_recv.recv_raw().await? {
+            let frame = UpgradeFrame::from_raw(raw)?;
+            match frame {
+                UpgradeFrame::Status(status) => {
+                    let stage = UpgradeStage::try_from(status.stage).unwrap_or(UpgradeStage::Error);
+                    match stage {
+                        UpgradeStage::Switching => {
+                            switching = true;
+                            break;
+                        }
+                        UpgradeStage::Error | UpgradeStage::RolledBack => {
+                            return Err(ClientError::RemoteRejected {
+                                code: ErrorCode::Internal,
+                                message: status.detail,
+                            });
+                        }
+                        UpgradeStage::Staging | UpgradeStage::Verified => {}
+                    }
+                }
+                UpgradeFrame::Close => break,
+                _ => {}
+            }
+        }
+        if !switching {
+            return Err(ClientError::RemoteRejected {
+                code: ErrorCode::Internal,
+                message: "upgrade stream closed before host entered switching stage".to_owned(),
+            });
+        }
+
+        // Wait for old host to stop and restart, then force a fresh QUIC connection.
+        self.pool.disconnect(&peer.endpoint_id).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+
+        let deadline =
+            Instant::now() + Duration::from_secs(u64::from(confirm_timeout_secs).max(20));
+        while Instant::now() < deadline {
+            match self.pool.get_or_connect(&peer).await {
+                Ok(new_conn) => {
+                    let new_ver = new_conn
+                        .welcome()
+                        .features
+                        .iter()
+                        .find_map(|f| f.strip_prefix("version:"))
+                        .unwrap_or("unknown")
+                        .to_owned();
+                    if new_ver == target_version {
+                        if req.require_client_confirm {
+                            let confirm_bytes = UpgradeFrame::Confirm(UpgradeConfirm {
+                                expected_version: target_version.clone(),
+                                blake3: digest.as_bytes().to_vec(),
+                            })
+                            .encode_to_bytes()?;
+                            let confirm_bi = new_conn
+                                .connection()
+                                .open_bi_stream(StreamType::Upgrade)
+                                .await?;
+                            let (mut c_send, mut c_recv) = confirm_bi.into_split();
+                            c_send.send_encoded(&confirm_bytes).await?;
+                            let _ = c_send.finish();
+                            let _ = c_recv.recv_raw().await;
+                        }
+                        return Ok(UpgradeHostResponse {
+                            previous_version: previous_version.clone(),
+                            new_version: new_ver,
+                            rolled_back: false,
+                            detail: format!(
+                                "host '{}' upgraded {} -> {}",
+                                peer_name, previous_version, target_version
+                            ),
+                        });
+                    }
+                    if new_ver == previous_version && previous_version != target_version {
+                        return Ok(UpgradeHostResponse {
+                            previous_version: previous_version.clone(),
+                            new_version: new_ver,
+                            rolled_back: true,
+                            detail: format!(
+                                "host '{}' rolled back to {}",
+                                peer_name, previous_version
+                            ),
+                        });
+                    }
+                    self.pool.disconnect(&peer.endpoint_id).await;
+                }
+                Err(_) => {
+                    self.pool.disconnect(&peer.endpoint_id).await;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+
+        Err(ClientError::RemoteRejected {
+            code: ErrorCode::Internal,
+            message: format!(
+                "timed out waiting for '{}' to reconnect after upgrade",
+                peer_name
+            ),
+        })
+    }
+
     fn elapsed_ms(&self) -> u64 {
         u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
@@ -524,6 +743,33 @@ impl DaemonCore {
         self.last_activity_ms
             .store(self.elapsed_ms(), Ordering::Release);
     }
+}
+
+fn detect_binary_os(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"MZ") {
+        Some("windows")
+    } else if bytes.starts_with(b"\x7fELF") {
+        Some("linux")
+    } else if bytes.starts_with(&[0xCF, 0xFA, 0xED, 0xFE])
+        || bytes.starts_with(&[0xFE, 0xED, 0xFA, 0xCF])
+        || bytes.starts_with(&[0xCA, 0xFE, 0xBA, 0xBE])
+    {
+        Some("macos")
+    } else {
+        None
+    }
+}
+
+fn probe_binary_version(binary: &PathBuf) -> Option<String> {
+    let out = std::process::Command::new(binary)
+        .arg("--version")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.split_whitespace().last().map(str::to_owned)
 }
 
 async fn run_daemon_loop(
