@@ -25,6 +25,7 @@ export interface PeerStatus {
   remote_addr: string | null;
   rtt_ms: number | null;
   host_name: string | null;
+  host_version: string | null;
 }
 
 export interface AccountStatus {

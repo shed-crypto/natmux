@@ -60,6 +60,7 @@ pub struct PeerStatusDto {
     pub remote_addr: Option<String>,
     pub rtt_ms: Option<f64>,
     pub host_name: Option<String>,
+    pub host_version: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -256,6 +257,7 @@ pub async fn peer_status(
             remote_addr: None,
             rtt_ms: None,
             host_name: None,
+            host_version: None,
         });
     };
     Ok(PeerStatusDto {
@@ -264,6 +266,7 @@ pub async fn peer_status(
         remote_addr: peer.direct_addrs.into_iter().next().or(peer.relay_url),
         rtt_ms: peer.rtt_ms.map(|v| v as f64),
         host_name: Some(peer.name),
+        host_version: peer.host_version,
     })
 }
 

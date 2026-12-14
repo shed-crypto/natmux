@@ -144,7 +144,9 @@ function SessionWindow({ initialHost }: { initialHost: string }) {
               {peerStatus && (
                 <>
                   <span className={`badge ${peerStatus.connected ? "ok" : "warn"}`}>
-                    {activeHost}: {peerStatus.path_kind}
+                    {activeHost}
+                    {peerStatus.host_version ? ` · v${peerStatus.host_version}` : ""} ·{" "}
+                    {peerStatus.path_kind}
                     {peerStatus.rtt_ms !== null ? ` · ${peerStatus.rtt_ms.toFixed(1)} ms` : ""}
                   </span>
                   <button
@@ -506,6 +508,7 @@ function MainLauncherWindow() {
                           <strong style={{ fontSize: 13 }}>{p.name}</strong>
                           {active && peerStatus && (
                             <span className={`badge ${peerStatus.connected ? "ok" : "warn"}`}>
+                              {peerStatus.host_version ? `v${peerStatus.host_version} · ` : ""}
                               {peerStatus.path_kind}
                               {peerStatus.rtt_ms !== null ? ` · ${peerStatus.rtt_ms.toFixed(1)} ms` : ""}
                             </span>

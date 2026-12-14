@@ -498,6 +498,9 @@ pub struct PeerConnectionStatus {
     /// Known direct socket addresses (`IP:port`).
     #[prost(string, repeated, tag = "7")]
     pub direct_addrs: Vec<String>,
+    /// Remote host binary version advertised in `HelloOk.features` (`version:<ver>`).
+    #[prost(string, optional, tag = "8")]
+    pub host_version: Option<String>,
 }
 
 /// Daemon status response returned by [`StatusRequest`].

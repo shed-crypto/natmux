@@ -372,6 +372,31 @@ body,
   padding: 4px 10px;
 }
 
+.overlay-drag-handle {
+  cursor: grab;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1;
+  padding: 0 3px;
+  user-select: none;
+}
+
+.overlay-drag-handle:active {
+  cursor: grabbing;
+}
+
+.overlay-notch {
+  position: absolute;
+  top: 0;
+  transform: translateX(-50%);
+  width: 44px;
+  height: 4px;
+  background: rgba(255, 255, 255, 0.28);
+  border-radius: 0 0 3px 3px;
+  z-index: 19;
+  pointer-events: none;
+}
+
 .cursor-overlay {
   position: absolute;
   pointer-events: none;

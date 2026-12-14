@@ -257,6 +257,13 @@ impl DaemonCore {
                 .unwrap_or(peer)
         };
 
+        let host_version = pooled
+            .welcome()
+            .features
+            .iter()
+            .find_map(|f| f.strip_prefix("version:"))
+            .map(str::to_owned);
+
         Ok(DaemonStatusResponse {
             daemon_running: true,
             client_endpoint_id,
@@ -275,6 +282,7 @@ impl DaemonCore {
                     .into_iter()
                     .map(|addr| addr.to_string())
                     .collect(),
+                host_version,
             }),
         })
     }

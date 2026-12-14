@@ -101,6 +101,7 @@ export function ScreenViewer({ targetHost }: Props) {
   const [captureKeys, setCaptureKeys] = useState(false);
   const [escapeMode, setEscapeMode] = useState<EscapeMode>("right_ctrl");
   const [topBarMode, setTopBarMode] = useState<TopBarMode>("hover_delay");
+  const [topBarX, setTopBarX] = useState(50);
   const [openMenu, setOpenMenu] = useState<"settings" | "actions" | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [topBarVisible, setTopBarVisible] = useState(false);
@@ -431,8 +432,11 @@ export function ScreenViewer({ targetHost }: Props) {
     if ((!isFullscreen && !captureKeys) || topBarMode !== "hover_delay") return;
     const rect = stageRef.current?.getBoundingClientRect();
     if (!rect) return;
+    const relX = e.clientX - rect.left;
     const relY = e.clientY - rect.top;
-    if (relY <= 8) {
+    const barCenterX = (topBarX / 100) * rect.width;
+    const inBarZone = relY <= 8 && Math.abs(relX - barCenterX) <= 170;
+    if (inBarZone) {
       if (hideTimerRef.current !== null) {
         window.clearTimeout(hideTimerRef.current);
         hideTimerRef.current = null;
@@ -447,6 +451,22 @@ export function ScreenViewer({ targetHost }: Props) {
       window.clearTimeout(hoverTimerRef.current);
       hoverTimerRef.current = null;
     }
+  };
+
+  const startTopBarDrag = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const rect = stageRef.current?.getBoundingClientRect();
+    if (!rect || rect.width <= 0) return;
+    const onMove = (ev: MouseEvent) => {
+      const pct = ((ev.clientX - rect.left) / rect.width) * 100;
+      setTopBarX(Math.max(12, Math.min(88, pct)));
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
   };
 
   const sendCombo = async (codes: number[]) => {
@@ -559,7 +579,7 @@ export function ScreenViewer({ targetHost }: Props) {
         <button
           className={`btn ${captureKeys ? "ok" : ""}`}
           disabled={!session?.allow_control}
-          title={`Блокує Win / Alt+Tab та мишу всередині віддаленого ПК. Вихід: ${escapeLabel}`}
+          title={`Перенаправляє Win, Alt+Tab і мишу на віддалений ПК (щоб не спрацьовували на вашому). Вихід: ${escapeLabel}`}
           onMouseDown={(e) => e.preventDefault()}
           onClick={() => {
             const next = !captureKeys;
@@ -568,7 +588,7 @@ export function ScreenViewer({ targetHost }: Props) {
           }}
         >
           {captureKeys ? <IconLock size={13} /> : <IconUnlock size={13} />}
-          {captureKeys ? "Ввід захоплено" : "Перехопити ввід"}
+          {captureKeys ? "Ввід на тому ПК" : "Передати ввід"}
         </button>
         <label className="check" title="Синхронізація буфера обміну">
           <input
@@ -754,9 +774,13 @@ export function ScreenViewer({ targetHost }: Props) {
         className="screen-stage"
         onMouseMove={handleStageMouseMove}
       >
+        {(isFullscreen || captureKeys) && topBarMode === "hover_delay" && !showOverlayTopBar && (
+          <div className="overlay-notch" style={{ left: `${topBarX}%` }} />
+        )}
         {showOverlayTopBar && (
           <div
             className="overlay-topbar"
+            style={{ left: `${topBarX}%` }}
             onMouseEnter={() => {
               if (hideTimerRef.current !== null) {
                 window.clearTimeout(hideTimerRef.current);
@@ -771,6 +795,13 @@ export function ScreenViewer({ targetHost }: Props) {
               }
             }}
           >
+            <span
+              className="overlay-drag-handle"
+              title="Перетягніть панель уздовж верхнього краю"
+              onMouseDown={startTopBarDrag}
+            >
+              ⋮⋮
+            </span>
             {sources.monitors.map((m, idx) => (
               <button
                 key={m.id}
