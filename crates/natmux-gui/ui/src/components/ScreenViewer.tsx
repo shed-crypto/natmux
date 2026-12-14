@@ -1,5 +1,15 @@
 import { useEffect, useRef, useState } from "react";
 import { api, CODE_TO_HID, type ScreenEvent, type ScreenSession, type ScreenSources } from "../api/tauri";
+import {
+  IconClipboard,
+  IconKeyboard,
+  IconLogOut,
+  IconMaximize,
+  IconMonitor,
+  IconPlay,
+  IconRefresh,
+  IconSquare,
+} from "./Icons";
 
 interface Props {
   targetHost: string;
@@ -515,9 +525,10 @@ export function ScreenViewer({ targetHost }: Props) {
               className={`btn ${active ? "primary" : ""}`}
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => startSessionFor(val)}
-              title={`${m.name} (${m.width}x${m.height})`}
+              title={`${m.name} (${m.width}×${m.height})`}
             >
-              Екран {idx + 1} ({m.width}×{m.height})
+              <IconMonitor size={13} />
+              {idx + 1}
             </button>
           );
         })}
@@ -526,51 +537,60 @@ export function ScreenViewer({ targetHost }: Props) {
           value={selectedSource}
           onChange={(e) => setSelectedSource(e.target.value)}
           disabled={!!session}
+          style={{ maxWidth: 210 }}
         >
           {sources.monitors.map((m) => (
             <option key={m.id} value={`monitor:${m.id}`}>
-              Монітор: {m.name} ({m.width}×{m.height}){m.is_primary ? " *" : ""}
+              {m.name} ({m.width}×{m.height}){m.is_primary ? " *" : ""}
             </option>
           ))}
           {sources.windows.map((w) => (
             <option key={w.id} value={`window:${w.id}`}>
-              Вікно (перегляд): {w.title} [{w.process_name}]
+              Вікно: {w.title} [{w.process_name}]
             </option>
           ))}
         </select>
-        <button className="btn" onClick={refreshSources} disabled={!!session}>
-          Оновити
+        <button
+          className="btn icon"
+          onClick={refreshSources}
+          disabled={!!session}
+          title="Оновити джерела"
+        >
+          <IconRefresh size={13} />
         </button>
         {!session ? (
           <button className="btn primary" onClick={startSession}>
+            <IconPlay size={13} />
             Підключити
           </button>
         ) : (
           <button className="btn danger" onClick={stopSession}>
-            Від&apos;єднати
+            <IconSquare size={13} />
+            Стоп
           </button>
         )}
         <span className="sep" />
-        <label className="check">
+        <label className="check" title="Піксель-у-піксель без масштабування">
           <input
             type="checkbox"
             checked={sharp1to1}
             onChange={(e) => setSharp1to1(e.target.checked)}
           />
-          1:1 чітко
+          1:1
         </label>
-        <label className="check">
+        <label className="check" title="Синхронізація буфера обміну">
           <input
             type="checkbox"
             checked={clipboardSync}
             onChange={(e) => setClipboardSync(e.target.checked)}
           />
+          <IconClipboard size={13} />
           Буфер
         </label>
         <button
-          className={`btn ${captureKeys ? "primary" : ""}`}
+          className={`btn ${captureKeys ? "ok" : ""}`}
           disabled={!session?.allow_control}
-          title={`Повне перехоплення Win / Alt+Tab. Вихід: ${escapeLabel}`}
+          title={`Перехоплення Win / Alt+Tab. Вихід: ${escapeLabel}`}
           onMouseDown={(e) => e.preventDefault()}
           onClick={() => {
             const next = !captureKeys;
@@ -578,7 +598,8 @@ export function ScreenViewer({ targetHost }: Props) {
             if (next) canvasRef.current?.focus();
           }}
         >
-          {captureKeys ? "Клавіші захоплено" : "Захопити клавіші"}
+          <IconKeyboard size={13} />
+          {captureKeys ? "Захоплено" : "Клавіші"}
         </button>
         <select
           className="select"
@@ -655,7 +676,8 @@ export function ScreenViewer({ targetHost }: Props) {
           Ctrl+Alt+Del
         </button>
         <button
-          className="btn"
+          className="btn icon"
+          title="На весь екран"
           onMouseDown={(e) => e.preventDefault()}
           onClick={() => {
             void stageRef.current?.requestFullscreen?.()?.then(() => {
@@ -666,7 +688,7 @@ export function ScreenViewer({ targetHost }: Props) {
             });
           }}
         >
-          На весь екран
+          <IconMaximize size={13} />
         </button>
         <span className="status-text">
           {session ? `${resLabel} · ${fps} FPS · ${session.allow_control ? "керування" : "перегляд"}` : "очікування"}
@@ -702,15 +724,18 @@ export function ScreenViewer({ targetHost }: Props) {
                 key={m.id}
                 className={`btn ${selectedSource === `monitor:${m.id}` ? "primary" : ""}`}
                 onClick={() => startSessionFor(`monitor:${m.id}`)}
+                title={`${m.name} (${m.width}×${m.height})`}
               >
-                Екран {idx + 1}
+                <IconMonitor size={12} />
+                {idx + 1}
               </button>
             ))}
             <span className="status-text">
               {resLabel} · {fps} FPS · Вихід: {escapeLabel}
             </span>
             <button className="btn danger" onClick={exitCaptureAndFullscreen}>
-              Вийти з керування
+              <IconLogOut size={12} />
+              Вийти
             </button>
           </div>
         )}

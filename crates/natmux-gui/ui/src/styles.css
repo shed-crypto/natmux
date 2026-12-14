@@ -38,13 +38,13 @@ body,
 }
 
 .sidebar {
-  width: 230px;
+  width: 210px;
   background: var(--panel);
   border-right: 1px solid var(--border);
   display: flex;
   flex-direction: column;
-  padding: 10px;
-  gap: 8px;
+  padding: 8px;
+  gap: 6px;
 }
 
 .sidebar-header {
@@ -172,11 +172,14 @@ body,
 }
 
 .nav-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   background: transparent;
   border: 1px solid transparent;
   border-bottom: 2px solid transparent;
   color: var(--muted);
-  padding: 6px 11px;
+  padding: 6px 10px;
   cursor: pointer;
   font-size: 12px;
 }
@@ -249,6 +252,10 @@ body,
 }
 
 .btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
   background: #2b2b2b;
   color: var(--text);
   border: 1px solid var(--border);
@@ -256,6 +263,17 @@ body,
   padding: 4px 9px;
   cursor: pointer;
   font-size: 12px;
+  white-space: nowrap;
+}
+
+.btn.icon {
+  padding: 4px 7px;
+}
+
+.btn.ok {
+  background: #1a3322;
+  border-color: var(--ok);
+  color: #b7f5c4;
 }
 
 .btn:hover:not(:disabled) {

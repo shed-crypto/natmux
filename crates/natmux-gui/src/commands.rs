@@ -405,6 +405,7 @@ pub async fn list_screen_sources(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn start_screen_session(
     app: AppHandle,
     state: State<'_, GuiState>,
@@ -1393,12 +1394,13 @@ pub async fn open_session_window(app: AppHandle, host: String) -> Result<(), Str
         })
         .collect();
     let url = format!("index.html?window=session&host={encoded}");
-    tauri::WebviewWindowBuilder::new(&app, "session", tauri::WebviewUrl::App(url.into()))
+    let win = tauri::WebviewWindowBuilder::new(&app, "session", tauri::WebviewUrl::App(url.into()))
         .title("natmux — Сесія")
         .inner_size(1280.0, 820.0)
         .min_inner_size(800.0, 520.0)
         .build()
         .map_err(err_str)?;
+    crate::configure_webview_window(&win);
     Ok(())
 }
 
