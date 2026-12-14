@@ -7,7 +7,7 @@ mod imp {
     use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, Ordering};
 
     use tokio::sync::mpsc;
-    use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
         OpenClipboard, SetClipboardData,
@@ -26,8 +26,9 @@ mod imp {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-        GWLP_WNDPROC, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, HHOOK,
-        HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG, SetWindowLongPtrW, SetWindowsHookExW,
+        GWLP_WNDPROC, GetForegroundWindow, GetMessageW, GetWindowRect, GetWindowThreadProcessId,
+        HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG, SetCursorPos,
+        SetWindowLongPtrW, SetWindowsHookExW,
         TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_INPUT, WM_KEYDOWN,
         WM_KEYUP, WM_MOUSEMOVE, WM_SYSKEYDOWN, WM_SYSKEYUP,
     };
@@ -192,7 +193,20 @@ mod imp {
     /// Enables or disables Win32 Raw Input relative mouse capture (`MouseRel`).
     pub fn set_relative_mouse(enabled: bool) {
         RELATIVE_MOUSE_ACTIVE.store(enabled, Ordering::Release);
-        if !enabled {
+        if enabled {
+            // Center the OS cursor inside our foreground window so clicks land on the canvas.
+            unsafe {
+                let fg = GetForegroundWindow();
+                if !fg.is_null() {
+                    let mut rc = RECT::default();
+                    if GetWindowRect(fg, &mut rc) != 0 {
+                        let cx = (rc.left + rc.right) / 2;
+                        let cy = (rc.top + rc.bottom) / 2;
+                        let _ = SetCursorPos(cx, cy);
+                    }
+                }
+            }
+        } else {
             ACCUM_DX.store(0, Ordering::Release);
             ACCUM_DY.store(0, Ordering::Release);
         }

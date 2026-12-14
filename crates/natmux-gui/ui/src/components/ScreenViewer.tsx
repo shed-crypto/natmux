@@ -258,9 +258,13 @@ export function ScreenViewer({ targetHost }: Props) {
     }, 1000);
 
     let needKeyframe = true;
+    let lastTilePts = 0;
     const decoder = new VideoDecoder({
       output(frame) {
         try {
+          if (frame.timestamp < lastTilePts) {
+            return;
+          }
           if (frame.displayWidth !== configuredW || frame.displayHeight !== configuredH) {
             configuredW = frame.displayWidth;
             configuredH = frame.displayHeight;
@@ -304,6 +308,7 @@ export function ScreenViewer({ targetHost }: Props) {
 
       if (isTileFrame) {
         if (ev.data.byteLength < 21) return;
+        lastTilePts = ptsUs;
         if (w !== configuredW || h !== configuredH) {
           configuredW = w;
           configuredH = h;
@@ -756,7 +761,7 @@ export function ScreenViewer({ targetHost }: Props) {
             }
           }}
         />
-        {session && cursorVis && cursorImg && (
+        {session && cursorVis && cursorImg && !effectiveRelativeMouse && (
           <img
             ref={cursorElRef}
             src={cursorImg.url}
