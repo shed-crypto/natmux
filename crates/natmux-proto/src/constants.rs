@@ -4,7 +4,7 @@
 pub const ALPN: &[u8] = b"natmux/1";
 
 /// Minor protocol version advertised in `Hello` and `Welcome`.
-pub const PROTO_MINOR: u32 = 3;
+pub const PROTO_MINOR: u32 = 4;
 
 /// Human-readable prefix for serialized pairing tickets.
 pub const TICKET_PREFIX: &str = "natmux1";
@@ -84,6 +84,9 @@ pub const PRIORITY_VIDEO: i32 = 3;
 /// QUIC stream priority for `Fs` file transfer streams (lowest).
 pub const PRIORITY_FS: i32 = 1;
 
+/// QUIC stream priority for `Upgrade` streams.
+pub const PRIORITY_UPGRADE: i32 = 4;
+
 /// Fixed byte length of the `[tag: u8][len: u32 LE]` frame header.
 pub const FRAME_HEADER_LEN: usize = 5;
 
@@ -98,6 +101,21 @@ pub const MAX_FS_CHUNK: usize = 256 * 1024;
 
 /// Maximum payload size in bytes for encoded video frames (16 MiB).
 pub const MAX_VIDEO_FRAME: usize = 16 * 1024 * 1024;
+
+/// Maximum payload size in bytes for remote upgrade stream frames (384 KiB).
+pub const MAX_UPGRADE_FRAME: usize = 384 * 1024;
+
+/// Chunk payload size in bytes used when streaming a staged binary during remote upgrade (256 KiB).
+pub const UPGRADE_CHUNK_BYTES: usize = 256 * 1024;
+
+/// Maximum permitted binary size in bytes for remote upgrade (128 MiB).
+pub const MAX_UPGRADE_BINARY_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Default local IPC health-check timeout in seconds after switching to a new host binary.
+pub const DEFAULT_UPGRADE_IPC_TIMEOUT_SECS: u64 = 15;
+
+/// Default network confirmation timeout in seconds before `apply-upgrade` rolls back.
+pub const DEFAULT_UPGRADE_CONFIRM_TIMEOUT_SECS: u32 = 35;
 
 /// Maximum payload size in bytes for `Screen` control, snapshot, and cursor frames (16 MiB).
 pub const MAX_SCREEN_FRAME: usize = 16 * 1024 * 1024;

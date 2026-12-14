@@ -15,6 +15,7 @@ pub mod pty;
 pub mod runtime;
 pub mod screen;
 pub mod tray;
+pub mod upgrade;
 
 pub use audit::{AuditEvent, AuditEventKind, AuditLogger};
 pub use autostart::{
@@ -39,3 +40,7 @@ pub use pty::{PtySession, PtySessionRegistry, PtySubsystem};
 pub use runtime::{HostRuntime, HostShutdownHandle};
 pub use screen::ScreenSubsystem;
 pub use tray::HostTrayHandle;
+pub use upgrade::{
+    ApplyUpgradeArgs, UpgradeManager, cleanup_upgrade_artifacts, host_arch, host_os, host_version,
+    run_apply_upgrade, verify_staged_binary, welcome_features,
+};

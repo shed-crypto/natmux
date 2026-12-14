@@ -32,6 +32,7 @@ use crate::audit::{AuditEventKind, AuditLogger};
 use crate::confirm::ConfirmationGate;
 use crate::error::HostError;
 use crate::pty::{LocalPtyAttachment, PtySubsystem};
+use crate::upgrade::UpgradeManager;
 
 const IPC_READ_BUF_BYTES: usize = 4096;
 #[cfg(windows)]
@@ -104,6 +105,8 @@ pub struct HostIpcContext {
     pub confirm: Arc<ConfirmationGate>,
     /// Shutdown signal sender triggered by `HostStop`.
     pub shutdown_tx: watch::Sender<bool>,
+    /// Upgrade manager for `HostUpgradeStatus` local IPC queries (`v0.4`).
+    pub upgrade: Option<UpgradeManager>,
 }
 
 /// Running host local IPC server bound to a per-`ConfigPaths` pipe or Unix socket.
@@ -510,6 +513,22 @@ async fn dispatch_host_request(req: &LocalRequest, ctx: &HostIpcContext) -> (Loc
                 LocalResponse::new(local_response::Kind::HostPtyEvents(HostPtyEventsResponse {
                     events,
                 })),
+                false,
+            )
+        }
+        local_request::Kind::HostUpgradeStatus(_) => {
+            let resp = if let Some(upgrade) = &ctx.upgrade {
+                upgrade.status_response()
+            } else {
+                natmux_proto::wire::HostUpgradeStatusResponse {
+                    version: crate::upgrade::host_version().to_owned(),
+                    client_confirmed: false,
+                    os: crate::upgrade::host_os().to_owned(),
+                    arch: crate::upgrade::host_arch().to_owned(),
+                }
+            };
+            (
+                LocalResponse::new(local_response::Kind::HostUpgradeStatus(resp)),
                 false,
             )
         }

@@ -1420,3 +1420,30 @@ pub async fn local_pty_detach(
     }
     Ok(())
 }
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UpgradeHostResult {
+    pub previous_version: String,
+    pub new_version: String,
+    pub rolled_back: bool,
+    pub detail: String,
+}
+
+#[tauri::command]
+pub async fn upgrade_host(
+    state: State<'_, GuiState>,
+    host: String,
+    binary_path: Option<String>,
+) -> Result<UpgradeHostResult, String> {
+    let client = state.ensure_daemon().await?;
+    let resp = client
+        .upgrade_host(&host, binary_path, true, 35)
+        .await
+        .map_err(err_str)?;
+    Ok(UpgradeHostResult {
+        previous_version: resp.previous_version,
+        new_version: resp.new_version,
+        rolled_back: resp.rolled_back,
+        detail: resp.detail,
+    })
+}

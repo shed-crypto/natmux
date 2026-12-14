@@ -6,10 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use natmux_host::{
-    AutostartSpec, AutostartTarget, HostRuntime, LocalAttachedPtyStream, disable_autostart,
-    enable_autostart, host_attach_pty, host_clear_password, host_pair, host_peers_list,
-    host_pending_confirmations, host_respond_confirmation, host_revoke_peer, host_set_password,
-    host_set_peer_role, host_stop, spawn_background,
+    ApplyUpgradeArgs, AutostartSpec, AutostartTarget, HostRuntime, LocalAttachedPtyStream,
+    disable_autostart, enable_autostart, host_attach_pty, host_clear_password, host_pair,
+    host_peers_list, host_pending_confirmations, host_respond_confirmation, host_revoke_peer,
+    host_set_password, host_set_peer_role, host_stop, run_apply_upgrade, spawn_background,
 };
 use natmux_net::{EndpointConfig, init_host_state, parse_duration, render_qr_compact};
 use natmux_proto::constants::{MAX_PTY_FRAME, PAIR_TTL_SECS};
@@ -22,8 +22,8 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 
 use crate::cli::{
-    HostArgs, HostAttachArgs, HostAutostartCommand, HostCommand, HostPairArgs, HostPeersCommand,
-    HostSetPasswordArgs, HostStartArgs,
+    HostApplyUpgradeArgs, HostArgs, HostAttachArgs, HostAutostartCommand, HostCommand,
+    HostPairArgs, HostPeersCommand, HostSetPasswordArgs, HostStartArgs,
 };
 use crate::commands::shell::{
     DetachDetector, RawTerminalGuard, ShellInputEvent, initial_terminal_size,
@@ -54,8 +54,25 @@ pub async fn run(ctx: &Context, args: HostArgs) -> Result<i32, CliError> {
                 set_role(ctx, &name, role.into()).await?;
             }
         },
+        HostCommand::ApplyUpgrade(apply) => apply_upgrade_host(ctx, apply).await?,
     }
     Ok(0)
+}
+
+async fn apply_upgrade_host(ctx: &Context, args: HostApplyUpgradeArgs) -> Result<(), CliError> {
+    run_apply_upgrade(ApplyUpgradeArgs {
+        config_dir: ctx.paths.dir().to_path_buf(),
+        target: args.target,
+        staged: args.staged,
+        backup: args.backup,
+        old_pid: args.old_pid,
+        expected_version: args.expected_version,
+        ipc_timeout_secs: args.ipc_timeout_secs,
+        confirm_timeout_secs: args.confirm_timeout_secs,
+        require_client_confirm: args.require_client_confirm,
+    })
+    .await?;
+    Ok(())
 }
 
 #[derive(Serialize)]

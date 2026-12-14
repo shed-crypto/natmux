@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::constants::{
     MAX_CLIPBOARD_FRAME, MAX_CONTROL_FRAME, MAX_FS_CHUNK, MAX_PTY_FRAME, MAX_SCREEN_FRAME,
-    MAX_VIDEO_FRAME, PRIORITY_CLIPBOARD, PRIORITY_CONTROL, PRIORITY_EXEC, PRIORITY_FS,
-    PRIORITY_INPUT, PRIORITY_PTY, PRIORITY_SCREEN, PRIORITY_VIDEO,
+    MAX_UPGRADE_FRAME, MAX_VIDEO_FRAME, PRIORITY_CLIPBOARD, PRIORITY_CONTROL, PRIORITY_EXEC,
+    PRIORITY_FS, PRIORITY_INPUT, PRIORITY_PTY, PRIORITY_SCREEN, PRIORITY_UPGRADE, PRIORITY_VIDEO,
 };
 use crate::error::ProtoError;
 
@@ -38,6 +38,8 @@ pub enum StreamType {
     Input = 8,
     /// Reserved for v0.5 audio datagrams and control stream.
     Audio = 9,
+    /// Bidirectional remote host self-upgrade stream (v0.4).
+    Upgrade = 10,
 }
 
 impl StreamType {
@@ -52,6 +54,7 @@ impl StreamType {
         Self::Video,
         Self::Input,
         Self::Audio,
+        Self::Upgrade,
     ];
 
     /// Returns the wire byte identifier for this stream type.
@@ -73,6 +76,7 @@ impl StreamType {
             Self::Video => "video",
             Self::Input => "input",
             Self::Audio => "audio",
+            Self::Upgrade => "upgrade",
         }
     }
 
@@ -91,6 +95,7 @@ impl StreamType {
             Self::Video => Some(PRIORITY_VIDEO),
             Self::Fs => Some(PRIORITY_FS),
             Self::Audio => None,
+            Self::Upgrade => Some(PRIORITY_UPGRADE),
         }
     }
 
@@ -104,6 +109,7 @@ impl StreamType {
             Self::Screen => MAX_SCREEN_FRAME,
             Self::Clipboard => MAX_CLIPBOARD_FRAME,
             Self::Video => MAX_VIDEO_FRAME,
+            Self::Upgrade => MAX_UPGRADE_FRAME,
         }
     }
 
@@ -121,6 +127,7 @@ impl StreamType {
             Self::Input => Some(Capability::ScreenControl),
             Self::Clipboard => Some(Capability::Clipboard),
             Self::Audio => Some(Capability::Audio),
+            Self::Upgrade => Some(Capability::HostUpgrade),
         }
     }
 
@@ -145,6 +152,7 @@ impl TryFrom<u8> for StreamType {
             7 => Ok(Self::Video),
             8 => Ok(Self::Input),
             9 => Ok(Self::Audio),
+            10 => Ok(Self::Upgrade),
             other => Err(ProtoError::UnknownStreamType(other)),
         }
     }
@@ -296,6 +304,9 @@ pub enum Capability {
     /// Host-to-client audio streaming (`audio`).
     #[serde(rename = "audio")]
     Audio,
+    /// Remote host self-upgrade (`host.upgrade`, admin only).
+    #[serde(rename = "host.upgrade")]
+    HostUpgrade,
 }
 
 impl Capability {
@@ -309,6 +320,7 @@ impl Capability {
         Self::ScreenControl,
         Self::Clipboard,
         Self::Audio,
+        Self::HostUpgrade,
     ];
 
     /// Returns the canonical wire and config string representation (for example `"fs.read"`).
@@ -323,6 +335,7 @@ impl Capability {
             Self::ScreenControl => "screen.control",
             Self::Clipboard => "clipboard",
             Self::Audio => "audio",
+            Self::HostUpgrade => "host.upgrade",
         }
     }
 }
@@ -340,6 +353,7 @@ impl FromStr for Capability {
             "screen.control" => Ok(Self::ScreenControl),
             "clipboard" => Ok(Self::Clipboard),
             "audio" => Ok(Self::Audio),
+            "host.upgrade" => Ok(Self::HostUpgrade),
             other => Err(ProtoError::UnknownCapability(other.to_owned())),
         }
     }

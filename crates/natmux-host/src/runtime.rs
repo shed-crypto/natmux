@@ -1,6 +1,7 @@
 //! Host runtime, QUIC connection/stream dispatcher, capability checks, and per-peer limits.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -32,6 +33,7 @@ use crate::ipc::{HostIpcContext, HostIpcEndpoint, HostIpcServer};
 use crate::pty::{PtySessionRegistry, PtySubsystem, send_pty_rejected};
 use crate::screen::{ScreenSubsystem, enable_per_monitor_dpi_aware_v2, send_screen_rejected};
 use crate::tray::HostTrayHandle;
+use crate::upgrade::{UpgradeManager, cleanup_upgrade_artifacts, welcome_features};
 
 const STREAM_OPEN_TIMEOUT: Duration = Duration::from_secs(HELLO_TIMEOUT_SECS);
 
@@ -68,6 +70,7 @@ pub struct HostRuntime {
     fs: FsSubsystem,
     screen: ScreenSubsystem,
     clipboard: ClipboardSubsystem,
+    upgrade: UpgradeManager,
     audit: AuditLogger,
     confirm: Arc<ConfirmationGate>,
     enable_tray: bool,
@@ -120,7 +123,8 @@ impl HostRuntime {
             peers_store,
             Some(state.paths.peers()),
         )
-        .with_oem_codepage(host_oem_codepage());
+        .with_oem_codepage(host_oem_codepage())
+        .with_features(welcome_features());
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -134,6 +138,13 @@ impl HostRuntime {
         let fs = FsSubsystem::new(state.config.fs.clone()).with_audit(audit.clone());
         let screen = ScreenSubsystem::new(state.config.screen.clone()).with_audit(audit.clone());
         let clipboard = ClipboardSubsystem::new();
+        let target_binary = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("natmux"));
+        cleanup_upgrade_artifacts(&target_binary);
+        let upgrade = UpgradeManager::new(
+            target_binary,
+            state.paths.dir().to_path_buf(),
+            Arc::new(audit.clone()),
+        );
 
         let confirm = ConfirmationGate::new();
 
@@ -150,6 +161,7 @@ impl HostRuntime {
                 audit: Some(audit.clone()),
                 confirm: Arc::clone(&confirm),
                 shutdown_tx: shutdown_tx.clone(),
+                upgrade: Some(upgrade.clone()),
             },
         )?;
 
@@ -166,6 +178,7 @@ impl HostRuntime {
             fs,
             screen,
             clipboard,
+            upgrade,
             audit,
             confirm,
             enable_tray: false,
@@ -319,6 +332,8 @@ impl HostRuntime {
                         fs: self.fs.clone(),
                         screen: self.screen.clone(),
                         clipboard: self.clipboard.clone(),
+                        upgrade: self.upgrade.clone(),
+                        shared_config: Arc::clone(&self.shared_config),
                         audit: self.audit.clone(),
                         confirm: Arc::clone(&self.confirm),
                         limits: Arc::clone(&self.limits),
@@ -411,6 +426,8 @@ struct DispatcherContext {
     fs: FsSubsystem,
     screen: ScreenSubsystem,
     clipboard: ClipboardSubsystem,
+    upgrade: UpgradeManager,
+    shared_config: Arc<RwLock<HostConfig>>,
     audit: AuditLogger,
     confirm: Arc<ConfirmationGate>,
     limits: Arc<PeerLimitTracker>,
@@ -579,6 +596,37 @@ async fn serve_authenticated_peer(peer: AuthenticatedPeer, ctx: DispatcherContex
                             )
                             .await;
                             debug!(peer = %peer_name, "Screen stream task finished");
+                        }));
+                    }
+                    StreamType::Upgrade => {
+                        let ctx = ctx.clone();
+                        let cancel_rx = conn_cancel_rx.clone();
+                        let peer_name = peer_name.clone();
+                        stream_tasks.push(tokio::spawn(async move {
+                            let mut ctrl_send = framed_send;
+                            if let Err((code, msg)) = lookup_peer_capability(
+                                &ctx.acl,
+                                &peer_key,
+                                Capability::HostUpgrade,
+                            )
+                            .await
+                            {
+                                if let Ok(bytes) = natmux_proto::wire::UpgradeFrame::Rejected(
+                                    natmux_proto::wire::OpenRejected {
+                                        code: code.as_u32(),
+                                        message: msg,
+                                    },
+                                )
+                                .encode_to_bytes()
+                                {
+                                    let _ = ctrl_send.send_encoded(&bytes).await;
+                                }
+                                return;
+                            }
+                            let cfg = ctx.shared_config.read().await.clone();
+                            ctx.upgrade
+                                .handle_stream(ctrl_send, framed_recv, &cfg, &peer_name, cancel_rx)
+                                .await;
                         }));
                     }
                     StreamType::Clipboard => {

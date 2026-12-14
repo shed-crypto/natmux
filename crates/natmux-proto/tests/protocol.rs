@@ -49,7 +49,7 @@ use natmux_proto::{
 #[test]
 fn constants_match_protocol_spec() {
     assert_eq!(ALPN, b"natmux/1");
-    assert_eq!(PROTO_MINOR, 3);
+    assert_eq!(PROTO_MINOR, 4);
     assert_eq!(ACCOUNT_TOKEN_PREFIX, "natmux-acc1");
     assert_eq!(DEFAULT_LISTEN_PORT, 47800);
     assert_eq!(KEEPALIVE_SECS, 5);
@@ -265,7 +265,7 @@ fn unknown_protobuf_fields_and_future_variants_are_tolerated() {
     );
 
     // Unknown stream type bytes and frame tags return typed errors.
-    for invalid in [0u8, 10, 255] {
+    for invalid in [0u8, 11, 255] {
         assert_eq!(
             StreamType::try_from(invalid).unwrap_err(),
             ProtoError::UnknownStreamType(invalid)
@@ -1226,6 +1226,102 @@ fn screen_video_input_clipboard_and_v03_local_ipc_roundtrips() {
         frame.encode(&mut ipc_buf).unwrap();
     }
     for expected in &v03_ipc_frames {
+        assert_eq!(
+            &LocalIpcFrame::decode(&mut ipc_buf).unwrap().unwrap(),
+            expected
+        );
+    }
+    assert!(LocalIpcFrame::decode(&mut ipc_buf).unwrap().is_none());
+}
+
+#[test]
+fn upgrade_and_v04_local_ipc_roundtrips() {
+    use natmux_proto::wire::{
+        HostUpgradeStatusRequest, HostUpgradeStatusResponse, OpenAccepted, OpenRejected,
+        UpgradeChunk, UpgradeConfirm, UpgradeFrame, UpgradeHostRequest, UpgradeHostResponse,
+        UpgradeOpen, UpgradeStage, UpgradeStatus,
+    };
+
+    let frames = vec![
+        UpgradeFrame::Open(UpgradeOpen {
+            target_version: "0.4.0".to_owned(),
+            target_os: "windows".to_owned(),
+            target_arch: "x86_64".to_owned(),
+            total_bytes: 22_000_000,
+            blake3: vec![0xAA; 32],
+            rollback_timeout_secs: 35,
+            require_client_confirm: true,
+        }),
+        UpgradeFrame::Accepted(OpenAccepted {
+            stream_id: 9,
+            detail: "ready".to_owned(),
+        }),
+        UpgradeFrame::Rejected(OpenRejected {
+            code: ErrorCode::InvalidArgument.as_u32(),
+            message: "os mismatch".to_owned(),
+        }),
+        UpgradeFrame::Chunk(UpgradeChunk {
+            offset: 262_144,
+            data: vec![1, 2, 3, 4],
+        }),
+        UpgradeFrame::Commit,
+        UpgradeFrame::Status(UpgradeStatus {
+            stage: UpgradeStage::Verified as i32,
+            received_bytes: 22_000_000,
+            detail: "preflight ok".to_owned(),
+        }),
+        UpgradeFrame::Confirm(UpgradeConfirm {
+            expected_version: "0.4.0".to_owned(),
+            blake3: vec![0xAA; 32],
+        }),
+        UpgradeFrame::Close,
+    ];
+    let mut buf = BytesMut::new();
+    for frame in &frames {
+        frame.encode(&mut buf).unwrap();
+    }
+    for expected in &frames {
+        assert_eq!(
+            UpgradeFrame::decode_bytes(&mut buf).unwrap().unwrap(),
+            *expected
+        );
+    }
+    assert!(UpgradeFrame::decode_bytes(&mut buf).unwrap().is_none());
+
+    let ipc_frames = vec![
+        LocalIpcFrame::Request(LocalRequest::new(local_request::Kind::UpgradeHost(
+            UpgradeHostRequest {
+                target_host: "remote-personal".to_owned(),
+                binary_path: Some("D:/My/natmux/natmux.exe".to_owned()),
+                require_client_confirm: true,
+                rollback_timeout_secs: 35,
+            },
+        ))),
+        LocalIpcFrame::Response(LocalResponse::new(local_response::Kind::UpgradeHost(
+            UpgradeHostResponse {
+                previous_version: "0.3.0".to_owned(),
+                new_version: "0.4.0".to_owned(),
+                rolled_back: false,
+                detail: "upgraded cleanly".to_owned(),
+            },
+        ))),
+        LocalIpcFrame::Request(LocalRequest::new(local_request::Kind::HostUpgradeStatus(
+            HostUpgradeStatusRequest {},
+        ))),
+        LocalIpcFrame::Response(LocalResponse::new(local_response::Kind::HostUpgradeStatus(
+            HostUpgradeStatusResponse {
+                version: "0.4.0".to_owned(),
+                client_confirmed: true,
+                os: "windows".to_owned(),
+                arch: "x86_64".to_owned(),
+            },
+        ))),
+    ];
+    let mut ipc_buf = BytesMut::new();
+    for frame in &ipc_frames {
+        frame.encode(&mut ipc_buf).unwrap();
+    }
+    for expected in &ipc_frames {
         assert_eq!(
             &LocalIpcFrame::decode(&mut ipc_buf).unwrap().unwrap(),
             expected

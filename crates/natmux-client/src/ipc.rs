@@ -169,11 +169,16 @@ async fn execute_management_rpc(
                 bridge,
             )))
         }
+        local_request::Kind::UpgradeHost(req) => {
+            let resp = core.upgrade_host(&req).await?;
+            Ok(LocalResponse::new(local_response::Kind::UpgradeHost(resp)))
+        }
         local_request::Kind::HostPendingConfirmations(_)
         | local_request::Kind::HostRespondConfirmation(_)
-        | local_request::Kind::HostPtyEvents(_) => Ok(LocalResponse::error(
+        | local_request::Kind::HostPtyEvents(_)
+        | local_request::Kind::HostUpgradeStatus(_) => Ok(LocalResponse::error(
             ErrorCode::Unsupported,
-            "host confirmation and PTY event RPCs are served by the host IPC endpoint",
+            "host confirmation, PTY event, and upgrade status RPCs are served by the host IPC endpoint",
         )),
         local_request::Kind::OpenStream(_) | local_request::Kind::Shutdown(_) => {
             unreachable!("handled before execute_management_rpc")
@@ -391,6 +396,7 @@ const fn is_bidirectional_proxy_stream(stream_type: StreamType) -> bool {
             | StreamType::Fs
             | StreamType::Screen
             | StreamType::Clipboard
+            | StreamType::Upgrade
     )
 }
 

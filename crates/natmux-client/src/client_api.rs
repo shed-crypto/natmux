@@ -13,7 +13,7 @@ use natmux_proto::wire::local_ipc::{
     ListPeersResponse, LocalIpcFrame, LocalRequest, LocalResponse, OpenStreamRequest,
     PairByPasswordRequest, PairRequest, PairResponse, RemoteSessionsListRequest, RenameRequest,
     SetAddrRequest, ShutdownRequest, StatusRequest, StreamOpenedResponse, SubscribeVideoRequest,
-    VideoBridgeResponse, local_request, local_response,
+    UpgradeHostRequest, UpgradeHostResponse, VideoBridgeResponse, local_request, local_response,
 };
 use natmux_proto::wire::pty::PtySessionsList;
 use natmux_proto::wire::screen::{
@@ -232,6 +232,26 @@ impl DaemonClient {
         match self.rpc(req).await? {
             local_response::Kind::VideoBridge(resp) => Ok(resp),
             other => Err(unexpected_kind("VideoBridge", &other)),
+        }
+    }
+
+    /// Performs a staged remote self-upgrade of `target_host` with automatic rollback.
+    pub async fn upgrade_host(
+        &self,
+        target_host: &str,
+        binary_path: Option<String>,
+        require_client_confirm: bool,
+        rollback_timeout_secs: u32,
+    ) -> Result<UpgradeHostResponse, ClientError> {
+        let req = LocalRequest::new(local_request::Kind::UpgradeHost(UpgradeHostRequest {
+            target_host: target_host.to_owned(),
+            binary_path,
+            require_client_confirm,
+            rollback_timeout_secs,
+        }));
+        match self.rpc(req).await? {
+            local_response::Kind::UpgradeHost(resp) => Ok(resp),
+            other => Err(unexpected_kind("UpgradeHost", &other)),
         }
     }
 
@@ -620,6 +640,8 @@ fn unexpected_kind(expected: &str, actual: &local_response::Kind) -> ClientError
         local_response::Kind::VideoBridge(_) => "VideoBridge",
         local_response::Kind::PendingConfirmations(_) => "PendingConfirmations",
         local_response::Kind::HostPtyEvents(_) => "HostPtyEvents",
+        local_response::Kind::UpgradeHost(_) => "UpgradeHost",
+        local_response::Kind::HostUpgradeStatus(_) => "HostUpgradeStatus",
     };
     ClientError::UnexpectedIpcResponse(format!(
         "expected `{expected}` response, got `{actual_name}`"

@@ -8,6 +8,7 @@ pub mod input;
 pub mod local_ipc;
 pub mod pty;
 pub mod screen;
+pub mod upgrade;
 pub mod video;
 
 use bytes::{BufMut, Bytes, BytesMut};
@@ -40,11 +41,12 @@ pub use local_ipc::{
     HostPendingConfirmationsRequest, HostPendingConfirmationsResponse, HostPtyEventInfo,
     HostPtyEventKind, HostPtyEventsRequest, HostPtyEventsResponse, HostRespondConfirmationRequest,
     HostRevokeRequest, HostSetPasswordRequest, HostSetRoleRequest, HostStopRequest,
-    ListPeersRequest, ListPeersResponse, LocalError, LocalIpcFrame, LocalOk, LocalRequest,
-    LocalResponse, OpenStreamRequest, PairByPasswordRequest, PairRequest, PairResponse,
-    PeerConnectionStatus, PendingConfirmationInfo, RemoteSessionsListRequest, RenameRequest,
-    SavedPeerInfo, SetAddrRequest, ShutdownRequest, StatusRequest, StreamOpenedResponse,
-    SubscribeVideoRequest, VideoBridgeResponse, local_request, local_response,
+    HostUpgradeStatusRequest, HostUpgradeStatusResponse, ListPeersRequest, ListPeersResponse,
+    LocalError, LocalIpcFrame, LocalOk, LocalRequest, LocalResponse, OpenStreamRequest,
+    PairByPasswordRequest, PairRequest, PairResponse, PeerConnectionStatus,
+    PendingConfirmationInfo, RemoteSessionsListRequest, RenameRequest, SavedPeerInfo,
+    SetAddrRequest, ShutdownRequest, StatusRequest, StreamOpenedResponse, SubscribeVideoRequest,
+    UpgradeHostRequest, UpgradeHostResponse, VideoBridgeResponse, local_request, local_response,
 };
 pub use pty::{
     PtyExit, PtyFrame, PtyOpen, PtyResize, PtySessionInfo, PtySessionsList, PtySnapshot,
@@ -54,6 +56,9 @@ pub use screen::{
     ScreenListSourcesRequest, ScreenMode, ScreenOpen, ScreenSnapshot, ScreenSnapshotRequest,
     ScreenSourceKind, ScreenSourceRef, ScreenSourcesList, ScreenStartRequest, ScreenStop,
     ScreenViewportUpdate, WindowInfo, screen_open,
+};
+pub use upgrade::{
+    UpgradeChunk, UpgradeConfirm, UpgradeFrame, UpgradeOpen, UpgradeStage, UpgradeStatus,
 };
 pub use video::{VideoFrame, VideoFrameChunk, VideoStreamHeader};
 

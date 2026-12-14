@@ -18,6 +18,8 @@ export function App() {
   const [pwEndpointId, setPwEndpointId] = useState("");
   const [pwValue, setPwValue] = useState("");
   const [accountKeyInput, setAccountKeyInput] = useState("");
+  const [upgrading, setUpgrading] = useState(false);
+  const [upgradeInfo, setUpgradeInfo] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const refreshPeers = async () => {
@@ -192,16 +194,39 @@ export function App() {
           </div>
           <div className="row">
             {selectedHost && peerStatus && (
-              <span className={`badge ${peerStatus.connected ? "ok" : "warn"}`}>
-                {selectedHost}: {peerStatus.path_kind}
-                {peerStatus.rtt_ms !== null ? ` · ${peerStatus.rtt_ms.toFixed(1)} ms` : ""}
-              </span>
+              <>
+                <span className={`badge ${peerStatus.connected ? "ok" : "warn"}`}>
+                  {selectedHost}: {peerStatus.path_kind}
+                  {peerStatus.rtt_ms !== null ? ` · ${peerStatus.rtt_ms.toFixed(1)} ms` : ""}
+                </span>
+                <button
+                  className="btn"
+                  disabled={upgrading}
+                  onClick={async () => {
+                    setError(null);
+                    setUpgradeInfo(null);
+                    setUpgrading(true);
+                    try {
+                      const res = await api.upgradeHost(selectedHost);
+                      setUpgradeInfo(res.detail);
+                      await refreshPeers();
+                    } catch (e) {
+                      setError(String(e));
+                    } finally {
+                      setUpgrading(false);
+                    }
+                  }}
+                >
+                  {upgrading ? "Оновлення..." : "Оновити хост"}
+                </button>
+              </>
             )}
           </div>
         </header>
 
         <div className="content">
           {error && <div className="error-banner">{error}</div>}
+          {upgradeInfo && <div className="badge ok">{upgradeInfo}</div>}
 
           {activeTab === "host" ? (
             <HostPanel />

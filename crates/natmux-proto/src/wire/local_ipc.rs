@@ -308,7 +308,7 @@ pub struct LocalRequest {
     /// Concrete RPC payload.
     #[prost(
         oneof = "local_request::Kind",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29"
     )]
     pub kind: Option<local_request::Kind>,
 }
@@ -401,6 +401,12 @@ pub mod local_request {
         /// Poll host PTY lifecycle events for `mirror_pty_to_gui`.
         #[prost(message, tag = "27")]
         HostPtyEvents(HostPtyEventsRequest),
+        /// Trigger a staged remote upgrade of a paired host through the client daemon.
+        #[prost(message, tag = "28")]
+        UpgradeHost(UpgradeHostRequest),
+        /// Query local host version and pending upgrade confirmation state over host IPC.
+        #[prost(message, tag = "29")]
+        HostUpgradeStatus(HostUpgradeStatusRequest),
     }
 }
 
@@ -705,13 +711,68 @@ pub struct HostPtyEventsResponse {
     pub events: Vec<HostPtyEventInfo>,
 }
 
+/// Request sent to the client daemon to upgrade a remote paired host.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct UpgradeHostRequest {
+    /// Saved host alias or endpoint ID.
+    #[prost(string, tag = "1")]
+    pub target_host: String,
+    /// Optional local path to the binary to upload (defaults to current `natmux` executable).
+    #[prost(string, optional, tag = "2")]
+    pub binary_path: Option<String>,
+    /// Whether the detached updater should require `UpgradeConfirm` over QUIC after restart.
+    #[prost(bool, tag = "3")]
+    pub require_client_confirm: bool,
+    /// Network confirmation timeout in seconds before automatic rollback (`0` = default 35s).
+    #[prost(uint32, tag = "4")]
+    pub rollback_timeout_secs: u32,
+}
+
+/// Result of a remote host upgrade returned by the client daemon.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct UpgradeHostResponse {
+    /// Host version reported before the upgrade (if known).
+    #[prost(string, tag = "1")]
+    pub previous_version: String,
+    /// Host version active after reconnection.
+    #[prost(string, tag = "2")]
+    pub new_version: String,
+    /// `true` if the host rolled back to the previous binary.
+    #[prost(bool, tag = "3")]
+    pub rolled_back: bool,
+    /// Human-readable status summary.
+    #[prost(string, tag = "4")]
+    pub detail: String,
+}
+
+/// Local host IPC query used by `natmux host apply-upgrade` to verify health and client confirmation.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct HostUpgradeStatusRequest {}
+
+/// Local host IPC response to [`HostUpgradeStatusRequest`].
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct HostUpgradeStatusResponse {
+    /// Running host crate version (`CARGO_PKG_VERSION`).
+    #[prost(string, tag = "1")]
+    pub version: String,
+    /// `true` once a remote client has sent `UpgradeConfirm` over QUIC for this boot.
+    #[prost(bool, tag = "2")]
+    pub client_confirmed: bool,
+    /// Host OS identifier (`"windows"`, `"linux"`, `"macos"`).
+    #[prost(string, tag = "3")]
+    pub os: String,
+    /// Host CPU architecture (`"x86_64"`, `"aarch64"`).
+    #[prost(string, tag = "4")]
+    pub arch: String,
+}
+
 /// Top-level local IPC response envelope shared by client daemon and host control channels.
 #[derive(Clone, PartialEq, Eq, prost::Message)]
 pub struct LocalResponse {
     /// Concrete response payload.
     #[prost(
         oneof = "local_response::Kind",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15"
     )]
     pub kind: Option<local_response::Kind>,
 }
@@ -762,6 +823,12 @@ pub mod local_response {
         /// Host PTY lifecycle events for `mirror_pty_to_gui`.
         #[prost(message, tag = "13")]
         HostPtyEvents(HostPtyEventsResponse),
+        /// Remote host upgrade result from the client daemon.
+        #[prost(message, tag = "14")]
+        UpgradeHost(UpgradeHostResponse),
+        /// Local host version and upgrade confirmation status.
+        #[prost(message, tag = "15")]
+        HostUpgradeStatus(HostUpgradeStatusResponse),
     }
 }
 
