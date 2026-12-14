@@ -3,7 +3,9 @@
 use natmux_proto::wire::local_ipc::{DaemonStatusResponse, ListPeersResponse};
 use serde::Serialize;
 
-use crate::cli::{ForgetArgs, PairArgs, PeersArgs, PeersCommand, RenameArgs, StatusArgs};
+use crate::cli::{
+    ForgetArgs, PairArgs, PeersArgs, PeersCommand, RenameArgs, StatusArgs, UpgradeArgs,
+};
 use crate::commands::host::read_password_prompt;
 use crate::context::Context;
 use crate::error::CliError;
@@ -293,4 +295,32 @@ pub async fn status(ctx: &Context, args: StatusArgs) -> Result<i32, CliError> {
     let report = StatusReport::from_response(client.status(&args.host).await?)?;
     emit(ctx.format, &report, report.render())?;
     Ok(0)
+}
+
+/// Remotely upgrades a paired admin host binary with automatic rollback on failure.
+pub async fn upgrade(ctx: &Context, args: UpgradeArgs) -> Result<i32, CliError> {
+    let client = ctx.daemon().await?;
+    let resp = client
+        .upgrade_host(
+            &args.host,
+            args.binary_path,
+            !args.no_confirm,
+            args.timeout_secs,
+        )
+        .await?;
+    #[derive(Serialize)]
+    struct UpgradeOut {
+        previous_version: String,
+        new_version: String,
+        rolled_back: bool,
+        detail: String,
+    }
+    let out = UpgradeOut {
+        previous_version: resp.previous_version,
+        new_version: resp.new_version,
+        rolled_back: resp.rolled_back,
+        detail: resp.detail.clone(),
+    };
+    emit(ctx.format, &out, resp.detail)?;
+    Ok(if resp.rolled_back { 1 } else { 0 })
 }

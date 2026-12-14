@@ -63,6 +63,7 @@ fn main() {
             commands::pair_password,
             commands::forget_peer,
             commands::rename_peer,
+            commands::upgrade_host,
             commands::account_status,
             commands::account_init,
             commands::account_login,
