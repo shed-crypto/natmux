@@ -29,6 +29,7 @@ function SessionWindow({ initialHost }: { initialHost: string }) {
   const [upgrading, setUpgrading] = useState(false);
   const [upgradeElapsed, setUpgradeElapsed] = useState(0);
   const [upgradeInfo, setUpgradeInfo] = useState<string | null>(null);
+  const [reconnectSeq, setReconnectSeq] = useState(0);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -180,6 +181,10 @@ function SessionWindow({ initialHost }: { initialHost: string }) {
                       try {
                         const res = await api.upgradeHost(activeHost);
                         setUpgradeInfo(res.detail);
+                        setReconnectSeq((n) => n + 1);
+                        try {
+                          setPeerStatus(await api.peerStatus(activeHost));
+                        } catch {}
                       } catch (e) {
                         setError(String(e));
                       } finally {
@@ -234,7 +239,14 @@ function SessionWindow({ initialHost }: { initialHost: string }) {
             </div>
           ) : (
             <>
-              {activeSubTab === "screen" && <ScreenViewer key={activeHost} targetHost={activeHost} />}
+              {activeSubTab === "screen" && (
+                <ScreenViewer
+                  key={activeHost}
+                  targetHost={activeHost}
+                  upgrading={upgrading}
+                  reconnectSeq={reconnectSeq}
+                />
+              )}
               {openHosts.map((h) => {
                 const visible = h === activeHost;
                 const sub = hostSubTabs[h] ?? "screen";

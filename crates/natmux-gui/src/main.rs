@@ -11,6 +11,9 @@ use tauri::{Emitter, Manager};
 pub(crate) fn configure_webview_window(window: &tauri::WebviewWindow) {
     #[cfg(windows)]
     {
+        if let Ok(hwnd) = window.hwnd() {
+            win32::add_window_hwnd(hwnd.0 as isize);
+        }
         let _ = window.with_webview(|webview| unsafe {
             use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3;
             use windows_core::Interface;
