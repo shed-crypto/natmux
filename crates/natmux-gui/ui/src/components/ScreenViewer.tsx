@@ -258,7 +258,7 @@ export function ScreenViewer({ targetHost }: Props) {
     let active = true;
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const gl = canvas.getContext("webgl2", { alpha: false, desynchronized: true });
+    const gl = canvas.getContext("webgl2", { alpha: false, preserveDrawingBuffer: true });
     if (!gl) {
       setError("WebGL2 unavailable in WebView2");
       return;
