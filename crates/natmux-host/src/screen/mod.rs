@@ -225,7 +225,7 @@ impl ScreenSubsystem {
         // switching monitors/reconnecting while its previous session is still unwinding,
         // signal it to stop and wait briefly before rejecting with Busy.
         let mut already_active = true;
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(600);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(2000);
         loop {
             let same_peer_stop = {
                 let mut guard = self
@@ -1003,7 +1003,7 @@ mod win_session {
                     && bitrate_ctrl.bitrate_bps() < 1_500_000);
             let use_crisp = encoder.is_none()
                 || (auto_ctrl.active() == ActiveCodec::Crisp
-                    && !(last_mode_sent == ScreenMode::Auto && low_bandwidth));
+                    && !(last_mode_sent == ScreenMode::Auto && (low_bandwidth || is_relay)));
             if use_crisp {
                 let got_bgra = match &mut capturer {
                     CaptureSource::Desktop(c) => match c.capture_bgra(30, &mut bgra_buf) {
