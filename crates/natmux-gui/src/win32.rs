@@ -51,6 +51,7 @@ mod imp {
     static ESCAPE_MODE: AtomicU8 = AtomicU8::new(ESCAPE_RIGHT_CTRL);
     static OUR_PID: AtomicU32 = AtomicU32::new(0);
     static WEBVIEW_PIDS: OnceLock<Mutex<Vec<u32>>> = OnceLock::new();
+    static OUR_HWNDS: OnceLock<Mutex<Vec<isize>>> = OnceLock::new();
     static EVENT_TX: OnceLock<mpsc::UnboundedSender<HookEvent>> = OnceLock::new();
 
     struct ClipboardGuard;
@@ -171,6 +172,19 @@ mod imp {
             && !guard.contains(&pid)
         {
             guard.push(pid);
+        }
+    }
+
+    /// Records a Tauri top-level window `HWND` so foreground checks always recognize it.
+    pub fn add_window_hwnd(hwnd: isize) {
+        if hwnd == 0 {
+            return;
+        }
+        let list = OUR_HWNDS.get_or_init(|| Mutex::new(Vec::new()));
+        if let Ok(mut guard) = list.lock()
+            && !guard.contains(&hwnd)
+        {
+            guard.push(hwnd);
         }
     }
 
@@ -345,27 +359,34 @@ mod imp {
         false
     }
 
+    fn hwnd_is_ours(hwnd: HWND) -> bool {
+        if hwnd.is_null() {
+            return false;
+        }
+        if let Some(list) = OUR_HWNDS.get()
+            && let Ok(guard) = list.lock()
+            && guard.contains(&(hwnd as isize))
+        {
+            return true;
+        }
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+        }
+        pid_is_ours(pid)
+    }
+
     fn is_our_window_foreground() -> bool {
         let fg: HWND = unsafe { GetForegroundWindow() };
         if fg.is_null() {
             return false;
         }
-        let mut pid = 0u32;
-        unsafe {
-            GetWindowThreadProcessId(fg, &mut pid);
-        }
-        if pid_is_ours(pid) {
+        if hwnd_is_ours(fg) {
             return true;
         }
         let root: HWND = unsafe { GetAncestor(fg, GA_ROOTOWNER) };
-        if !root.is_null() && root != fg {
-            let mut root_pid = 0u32;
-            unsafe {
-                GetWindowThreadProcessId(root, &mut root_pid);
-            }
-            if pid_is_ours(root_pid) {
-                return true;
-            }
+        if !root.is_null() && root != fg && hwnd_is_ours(root) {
+            return true;
         }
         false
     }
@@ -482,7 +503,7 @@ mod imp {
 pub use imp::{
     HookEvent, clipboard_sequence_number, init_keyboard_hook, keyboard_hook_status,
     read_clipboard_text, set_keyboard_capture, set_relative_mouse, set_webview_pid,
-    take_relative_mouse_delta, write_clipboard_text,
+    add_window_hwnd, take_relative_mouse_delta, write_clipboard_text,
 };
 
 #[cfg(not(windows))]
@@ -510,6 +531,7 @@ mod imp {
         (0, 0)
     }
     pub fn set_webview_pid(_pid: u32) {}
+    pub fn add_window_hwnd(_hwnd: isize) {}
     pub fn keyboard_hook_status() -> Result<(), String> {
         Ok(())
     }
@@ -519,5 +541,5 @@ mod imp {
 pub use imp::{
     HookEvent, clipboard_sequence_number, init_keyboard_hook, keyboard_hook_status,
     read_clipboard_text, set_keyboard_capture, set_relative_mouse, set_webview_pid,
-    take_relative_mouse_delta, write_clipboard_text,
+    add_window_hwnd, take_relative_mouse_delta, write_clipboard_text,
 };
