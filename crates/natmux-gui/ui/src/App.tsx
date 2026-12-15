@@ -27,8 +27,18 @@ function SessionWindow({ initialHost }: { initialHost: string }) {
   const [peers, setPeers] = useState<PeersList>({ saved: [], discovered: [] });
   const [peerStatus, setPeerStatus] = useState<PeerStatus | null>(null);
   const [upgrading, setUpgrading] = useState(false);
+  const [upgradeElapsed, setUpgradeElapsed] = useState(0);
   const [upgradeInfo, setUpgradeInfo] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!upgrading) {
+      setUpgradeElapsed(0);
+      return;
+    }
+    const t = window.setInterval(() => setUpgradeElapsed((s) => s + 1), 1000);
+    return () => window.clearInterval(t);
+  }, [upgrading]);
 
   const openHostTab = (name: string) => {
     setOpenHosts((prev) => (prev.includes(name) ? prev : [...prev, name]));
@@ -168,7 +178,7 @@ function SessionWindow({ initialHost }: { initialHost: string }) {
                     }}
                   >
                     <IconArrowUp size={13} />
-                    {upgrading ? "Оновлення..." : "Оновити"}
+                    {upgrading ? `Оновлення (${upgradeElapsed}с)...` : "Оновити"}
                   </button>
                 </>
               )}
@@ -177,8 +187,29 @@ function SessionWindow({ initialHost }: { initialHost: string }) {
         )}
 
         <div className="content">
-          {error && <div className="error-banner">{error}</div>}
-          {upgradeInfo && <div className="badge ok">{upgradeInfo}</div>}
+          {error && (
+            <div className="error-banner">
+              <span>{error}</span>
+              <button className="banner-close" onClick={() => setError(null)}>
+                ×
+              </button>
+            </div>
+          )}
+          {upgrading && (
+            <div className="badge warn" style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+              <span>
+                Передача та заміна бінарника на {activeHost} ({upgradeElapsed}с) — сесія не розривається...
+              </span>
+            </div>
+          )}
+          {upgradeInfo && (
+            <div className="badge ok" style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+              <span>{upgradeInfo}</span>
+              <button className="banner-close" onClick={() => setUpgradeInfo(null)}>
+                ×
+              </button>
+            </div>
+          )}
           {!activeHost ? (
             <div className="card">
               Усі вкладки сесій закриті. Натисніть «+» або оберіть ПК у головному вікні.

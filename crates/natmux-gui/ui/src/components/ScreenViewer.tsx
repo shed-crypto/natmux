@@ -123,6 +123,7 @@ export function ScreenViewer({ targetHost }: Props) {
   const sharp1to1Ref = useRef(sharp1to1);
   sharp1to1Ref.current = sharp1to1;
   const lastFittedRef = useRef<string>("");
+  const switchingRef = useRef(false);
   const keyChainRef = useRef<Promise<void>>(Promise.resolve());
 
   const enqueueKey = (hid: number, pressed: boolean) => {
@@ -403,11 +404,14 @@ export function ScreenViewer({ targetHost }: Props) {
   }, [session, targetHost]);
 
   const startSessionFor = async (sourceStr: string) => {
+    if (switchingRef.current) return;
+    switchingRef.current = true;
     try {
       setError(null);
       if (session) {
         await api.stopScreenSession().catch(() => {});
         setSession(null);
+        await new Promise((r) => window.setTimeout(r, 150));
       }
       setSelectedSource(sourceStr);
       const colonIdx = sourceStr.indexOf(":");
@@ -422,6 +426,8 @@ export function ScreenViewer({ targetHost }: Props) {
       canvasRef.current?.focus();
     } catch (e) {
       setError(String(e));
+    } finally {
+      switchingRef.current = false;
     }
   };
 
@@ -780,13 +786,19 @@ export function ScreenViewer({ targetHost }: Props) {
         </span>
       </div>
 
-      {error && <div className="error-banner">{error}</div>}
-
       <div
         ref={stageRef}
         className="screen-stage"
         onMouseMove={handleStageMouseMove}
       >
+        {error && (
+          <div className="error-banner floating">
+            <span>{error}</span>
+            <button className="banner-close" title="Закрити" onClick={() => setError(null)}>
+              ×
+            </button>
+          </div>
+        )}
         {(isFullscreen || captureKeys) && topBarMode === "hover_delay" && !showOverlayTopBar && (
           <div className="overlay-notch" style={{ left: `${topBarX}%` }} />
         )}
