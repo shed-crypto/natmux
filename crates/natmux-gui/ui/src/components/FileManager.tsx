@@ -28,7 +28,7 @@ export function FileManager({ targetHost }: Props) {
     }
   };
 
-  const loadRemote = async (path: string) => {
+  const loadRemote = async (path: string, allowFallback = false) => {
     try {
       setError(null);
       const list = await api.listRemoteDir(targetHost, path);
@@ -36,13 +36,24 @@ export function FileManager({ targetHost }: Props) {
       setRemoteEntries(list);
       setSelectedRemote(null);
     } catch (e) {
+      if (allowFallback && path === "home") {
+        for (const candidate of ["default", "c", "f", ""]) {
+          try {
+            const list = await api.listRemoteDir(targetHost, candidate);
+            setRemotePath(candidate);
+            setRemoteEntries(list);
+            setSelectedRemote(null);
+            return;
+          } catch {}
+        }
+      }
       setError(String(e));
     }
   };
 
   useEffect(() => {
     void loadLocal();
-    void loadRemote(remotePath);
+    void loadRemote(remotePath, true);
   }, [targetHost]);
 
   const joinPath = (base: string, name: string, sep: string) =>
