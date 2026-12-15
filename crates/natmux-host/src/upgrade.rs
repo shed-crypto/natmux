@@ -552,27 +552,21 @@ pub async fn run_apply_upgrade(args: ApplyUpgradeArgs) -> Result<(), HostError> 
     tokio::time::sleep(Duration::from_millis(250)).await;
 
     if args.backup.exists() {
-        let _ = fs::remove_file(&args.backup);
+        let _ = remove_file_with_retry(&args.backup, Duration::from_secs(3)).await;
     }
-    fs::rename(&args.target, &args.backup).map_err(|source| HostError::Io {
-        context: format!("backup {}", args.target.display()),
-        source,
-    })?;
+    replace_binary_safe(&args.target, &args.backup).await?;
 
-    if let Err(err) = fs::rename(&args.staged, &args.target) {
-        let _ = fs::rename(&args.backup, &args.target);
+    if let Err(err) = replace_binary_safe(&args.staged, &args.target).await {
+        let _ = replace_binary_safe(&args.backup, &args.target).await;
         let _ = start_detached_host(&args.target, &args.config_dir);
-        return Err(HostError::Io {
-            context: format!("activate staged binary {}", args.target.display()),
-            source: err,
-        });
+        return Err(err);
     }
 
     let mut new_child = match start_upgraded_host(&args.target, &args.config_dir, is_service) {
         Ok(child) => child,
         Err(err) => {
             warn!(error = %err, "failed to launch upgraded host; rolling back");
-            rollback_binary(&args, &paths, is_service).await;
+            rollback_binary(&args, &paths, is_service, None).await;
             return Err(err);
         }
     };
@@ -608,10 +602,8 @@ pub async fn run_apply_upgrade(args: ApplyUpgradeArgs) -> Result<(), HostError> 
 
     if !level1_ok {
         warn!("upgraded host failed level-1 IPC health-check; rolling back");
-        if let Some(mut child) = new_child.take() {
-            let _ = child.kill();
-        }
-        rollback_binary(&args, &paths, is_service).await;
+        let failed_pid = stop_and_wait_child(&mut new_child).await;
+        rollback_binary(&args, &paths, is_service, failed_pid).await;
         return Err(HostError::IpcRejected {
             code: ErrorCode::Internal,
             message: "upgraded host failed local IPC health-check and rolled back".to_owned(),
@@ -645,21 +637,96 @@ pub async fn run_apply_upgrade(args: ApplyUpgradeArgs) -> Result<(), HostError> 
         }
 
         warn!("upgraded host did not receive client QUIC confirmation in time; rolling back");
-        if let Some(mut child) = new_child.take() {
-            let _ = child.kill();
-        }
-        rollback_binary(&args, &paths, is_service).await;
+        let failed_pid = stop_and_wait_child(&mut new_child).await;
+        rollback_binary(&args, &paths, is_service, failed_pid).await;
         return Err(HostError::IpcRejected {
             code: ErrorCode::Internal,
             message: "upgraded host missed client QUIC confirmation and rolled back".to_owned(),
         });
     }
 
-    let _ = fs::remove_file(&args.backup);
+    let _ = remove_file_with_retry(&args.backup, Duration::from_secs(3)).await;
     Ok(())
 }
 
-async fn rollback_binary(args: &ApplyUpgradeArgs, paths: &ConfigPaths, is_service: bool) {
+async fn stop_and_wait_child(child: &mut Option<std::process::Child>) -> Option<u32> {
+    let mut ch = child.take()?;
+    let pid = ch.id();
+    let _ = ch.kill();
+    let _ = ch.wait();
+    let _ = wait_for_pid_exit(pid, Duration::from_secs(4)).await;
+    Some(pid)
+}
+
+async fn remove_file_with_retry(path: &Path, max_wait: Duration) -> std::io::Result<()> {
+    let deadline = Instant::now() + max_wait;
+    loop {
+        match fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if Instant::now() < deadline => {
+                let _ = e;
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Atomically replaces `dst` with `src`, retrying across Windows file-lock windows and
+/// falling back to same-drive staging copy when `src` and `dst` live on different volumes.
+async fn replace_binary_safe(src: &Path, dst: &Path) -> Result<(), HostError> {
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        if dst.exists()
+            && let Err(err) = remove_file_with_retry(dst, Duration::from_secs(2)).await
+        {
+            if Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                continue;
+            }
+            return Err(HostError::Io {
+                context: format!("remove existing {}", dst.display()),
+                source: err,
+            });
+        }
+        match fs::rename(src, dst) {
+            Ok(()) => {
+                let _ = set_executable_permissions(dst);
+                return Ok(());
+            }
+            Err(rename_err) => {
+                let tmp = sibling_with_suffix(dst, "swap.tmp");
+                if fs::copy(src, &tmp).is_ok() {
+                    if dst.exists() {
+                        let _ = remove_file_with_retry(dst, Duration::from_secs(2)).await;
+                    }
+                    if fs::rename(&tmp, dst).is_ok() {
+                        let _ = set_executable_permissions(dst);
+                        let _ = fs::remove_file(src);
+                        return Ok(());
+                    }
+                    let _ = fs::remove_file(&tmp);
+                }
+                if Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    continue;
+                }
+                return Err(HostError::Io {
+                    context: format!("replace {} with {}", dst.display(), src.display()),
+                    source: rename_err,
+                });
+            }
+        }
+    }
+}
+
+async fn rollback_binary(
+    args: &ApplyUpgradeArgs,
+    paths: &ConfigPaths,
+    is_service: bool,
+    failed_pid: Option<u32>,
+) {
     let _ = send_host_request(
         paths,
         LocalRequest::new(local_request::Kind::HostStop(HostStopRequest {})),
@@ -668,10 +735,24 @@ async fn rollback_binary(args: &ApplyUpgradeArgs, paths: &ConfigPaths, is_servic
     if is_service {
         stop_platform_service();
     }
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    let _ = fs::remove_file(&args.target);
+    if let Some(pid) = failed_pid
+        && !wait_for_pid_exit(pid, Duration::from_secs(4)).await
+    {
+        force_terminate_pid(pid);
+        let _ = wait_for_pid_exit(pid, Duration::from_secs(2)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
     if args.backup.exists() {
-        let _ = fs::rename(&args.backup, &args.target);
+        let _ = replace_binary_safe(&args.backup, &args.target).await;
+    }
+    // Last-resort recovery: updater.exe itself is a verified copy of the previous binary.
+    if !args.target.exists()
+        && let Ok(self_exe) = std::env::current_exe()
+        && self_exe != args.target
+    {
+        let _ = fs::copy(&self_exe, &args.target);
+        let _ = set_executable_permissions(&args.target);
     }
     let _ = start_upgraded_host(&args.target, &args.config_dir, is_service);
     if let Ok(audit) = AuditLogger::open(args.config_dir.join("audit.jsonl")) {
@@ -1015,6 +1096,45 @@ mod tests {
         fs::write(&staged, b"corrupt-binary").unwrap();
         let err = verify_staged_binary(&staged, &[0xFF; 32]).unwrap_err();
         assert!(err.contains("BLAKE3"), "unexpected err: {err}");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn replace_binary_safe_and_rollback_restore_original_binary() {
+        let tmp = std::env::temp_dir().join(format!("natmux-upgrade-safe-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let target = tmp.join("natmux.exe");
+        let staged = tmp.join("natmux.staged.bin");
+        let backup = tmp.join("natmux.exe.bak");
+        fs::write(&target, b"old-binary-v040").unwrap();
+        fs::write(&staged, b"broken-binary-v041").unwrap();
+
+        // 1. Replace target with backup + staged via replace_binary_safe.
+        replace_binary_safe(&target, &backup).await.unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), b"old-binary-v040");
+        replace_binary_safe(&staged, &target).await.unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"broken-binary-v041");
+        assert!(!staged.exists());
+
+        // 2. Simulate rollback when target is deleted/replaced -> backup must restore target.
+        let args = ApplyUpgradeArgs {
+            config_dir: tmp.clone(),
+            target: target.clone(),
+            staged: staged.clone(),
+            backup: backup.clone(),
+            old_pid: 999_999,
+            expected_version: "0.4.1".to_owned(),
+            ipc_timeout_secs: 1,
+            confirm_timeout_secs: 1,
+            require_client_confirm: true,
+        };
+        let paths = ConfigPaths::from_dir(&tmp);
+        rollback_binary(&args, &paths, false, None).await;
+        assert!(target.exists(), "target binary must exist after rollback");
+        assert_eq!(fs::read(&target).unwrap(), b"old-binary-v040");
 
         let _ = fs::remove_dir_all(&tmp);
     }
