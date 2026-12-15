@@ -33,7 +33,7 @@ use crate::ipc::handle_ipc_connection;
 use crate::ipc_transport::{IpcEndpoint, IpcListener, ipc_endpoint_for_paths};
 use crate::pool::{ConnectionPool, PooledHostConn};
 
-const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Configuration options for starting [`ClientDaemon`].
 #[derive(Debug, Clone)]
