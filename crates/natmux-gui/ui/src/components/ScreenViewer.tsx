@@ -421,7 +421,18 @@ export function ScreenViewer({ targetHost }: Props) {
       const dpr = window.devicePixelRatio || 1;
       const vw = sharp1to1 ? 3840 : Math.max(640, Math.round((rect?.width ?? 1280) * dpr));
       const vh = sharp1to1 ? 2160 : Math.max(360, Math.round((rect?.height ?? 720) * dpr));
-      const s = await api.startScreenSession(targetHost, kind, id, vw, vh, screenMode);
+      let s: ScreenSession;
+      try {
+        s = await api.startScreenSession(targetHost, kind, id, vw, vh, screenMode);
+      } catch (firstErr) {
+        if (String(firstErr).includes("Busy")) {
+          await api.stopScreenSession().catch(() => {});
+          await new Promise((r) => window.setTimeout(r, 450));
+          s = await api.startScreenSession(targetHost, kind, id, vw, vh, screenMode);
+        } else {
+          throw firstErr;
+        }
+      }
       setSession(s);
       canvasRef.current?.focus();
     } catch (e) {
