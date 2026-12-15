@@ -1,5 +1,13 @@
 import { useEffect, useState } from "react";
 import { api, type FsEntry } from "../api/tauri";
+import { IconFolder, IconPlus, IconRefresh, IconTrash } from "./Icons";
+
+function formatSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
 
 interface Props {
   targetHost: string;
@@ -99,28 +107,67 @@ export function FileManager({ targetHost }: Props) {
 
   return (
     <>
-      {error && <div className="error-banner">{error}</div>}
-      {status && <div className="badge ok">{status}</div>}
+      {error && (
+        <div className="error-banner">
+          <span>{error}</span>
+          <button className="banner-close" onClick={() => setError(null)}>
+            ×
+          </button>
+        </div>
+      )}
+      {status && (
+        <div className="badge ok" style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+          <span>{status}</span>
+          <button className="banner-close" onClick={() => setStatus(null)}>
+            ×
+          </button>
+        </div>
+      )}
 
-      <div className="split-panes">
+      <div className="dual-pane">
         <div className="pane">
+          <div className="row" style={{ justifyContent: "space-between" }}>
+            <strong style={{ fontSize: 12 }}>Локальний ПК</strong>
+            <button
+              className="btn primary"
+              disabled={!selectedLocal}
+              title="Надіслати вибраний файл на віддалений ПК"
+              onClick={() => void handleUpload()}
+            >
+              Надіслати →
+            </button>
+          </div>
           <div className="row">
-            <strong style={{ fontSize: 13 }}>Локальна ФС</strong>
+            <button
+              className="btn icon"
+              title="Домашня папка"
+              onClick={() => void loadLocal()}
+            >
+              <IconFolder size={13} />
+            </button>
+            <button
+              className="btn icon"
+              title="Вгору"
+              onClick={() => void loadLocal(parentPath(localPath, "\\"))}
+            >
+              ↑
+            </button>
             <input
               className="input"
-              style={{ flex: 1 }}
+              style={{ flex: 1, minWidth: 0 }}
               value={localPath}
               onChange={(e) => setLocalPath(e.target.value)}
               onKeyDown={(e) => e.key === "Enter" && void loadLocal(localPath)}
             />
-            <button className="btn" onClick={() => void loadLocal(parentPath(localPath, "\\"))}>
-              ↑
-            </button>
-            <button className="btn primary" disabled={!selectedLocal} onClick={() => void handleUpload()}>
-              → На хост
+            <button
+              className="btn icon"
+              title="Оновити"
+              onClick={() => void loadLocal(localPath)}
+            >
+              <IconRefresh size={13} />
             </button>
           </div>
-          <div className="file-table">
+          <div className="file-list">
             {localEntries.map((e) => (
               <div
                 key={e.name}
@@ -130,8 +177,13 @@ export function FileManager({ targetHost }: Props) {
                   if (e.is_dir) void loadLocal(joinPath(localPath, e.name, "\\"));
                 }}
               >
-                <span>{e.is_dir ? "📁 " : "📄 "}{e.name}</span>
-                <span style={{ color: "var(--muted)" }}>{e.is_dir ? "<DIR>" : e.size}</span>
+                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {e.is_dir ? "📁 " : "📄 "}
+                  {e.name}
+                </span>
+                <span style={{ color: "var(--muted)", flexShrink: 0, marginLeft: 8 }}>
+                  {e.is_dir ? "Папка" : formatSize(e.size)}
+                </span>
               </div>
             ))}
           </div>
@@ -146,34 +198,84 @@ export function FileManager({ targetHost }: Props) {
             if (f?.path) void handleUpload(f.path);
           }}
         >
+          <div className="row" style={{ justifyContent: "space-between" }}>
+            <strong style={{ fontSize: 12 }}>Віддалений ПК ({targetHost})</strong>
+            <div className="row" style={{ gap: 4 }}>
+              <button
+                className="btn primary"
+                disabled={!selectedRemote}
+                title="Отримати вибраний файл на локальний ПК"
+                onClick={() => void handleDownload()}
+              >
+                ← Отримувати
+              </button>
+              <button
+                className="btn icon"
+                title="Створити папку"
+                onClick={async () => {
+                  const name = window.prompt("Назва нової папки:");
+                  if (!name?.trim()) return;
+                  try {
+                    setError(null);
+                    await api.remoteMkdir(targetHost, joinPath(remotePath, name.trim(), "/"));
+                    await loadRemote(remotePath);
+                  } catch (err) {
+                    setError(String(err));
+                  }
+                }}
+              >
+                <IconPlus size={13} />
+              </button>
+              <button
+                className="btn danger icon"
+                disabled={!selectedRemote}
+                title="Видалити вибране"
+                onClick={async () => {
+                  if (!selectedRemote) return;
+                  try {
+                    setError(null);
+                    await api.remoteRemove(targetHost, joinPath(remotePath, selectedRemote, "/"), true);
+                    await loadRemote(remotePath);
+                  } catch (err) {
+                    setError(String(err));
+                  }
+                }}
+              >
+                <IconTrash size={13} />
+              </button>
+            </div>
+          </div>
           <div className="row">
-            <strong style={{ fontSize: 13 }}>Хост ({targetHost})</strong>
+            <button
+              className="btn icon"
+              title="Домашня папка (~)"
+              onClick={() => void loadRemote("~")}
+            >
+              <IconFolder size={13} />
+            </button>
+            <button
+              className="btn icon"
+              title="Вгору"
+              onClick={() => void loadRemote(parentPath(remotePath, "/"))}
+            >
+              ↑
+            </button>
             <input
               className="input"
-              style={{ flex: 1 }}
+              style={{ flex: 1, minWidth: 0 }}
               value={remotePath}
               onChange={(e) => setRemotePath(e.target.value)}
               onKeyDown={(e) => e.key === "Enter" && void loadRemote(remotePath)}
             />
-            <button className="btn" onClick={() => void loadRemote(parentPath(remotePath, "/"))}>
-              ↑
-            </button>
-            <button className="btn primary" disabled={!selectedRemote} onClick={() => void handleDownload()}>
-              ← На ПК
-            </button>
             <button
-              className="btn danger"
-              disabled={!selectedRemote}
-              onClick={async () => {
-                if (!selectedRemote) return;
-                await api.remoteRemove(targetHost, joinPath(remotePath, selectedRemote, "/"), true);
-                await loadRemote(remotePath);
-              }}
+              className="btn icon"
+              title="Оновити"
+              onClick={() => void loadRemote(remotePath)}
             >
-              Видалити
+              <IconRefresh size={13} />
             </button>
           </div>
-          <div className="file-table">
+          <div className="file-list">
             {remoteEntries.map((e) => (
               <div
                 key={e.name}
@@ -183,8 +285,13 @@ export function FileManager({ targetHost }: Props) {
                   if (e.is_dir) void loadRemote(joinPath(remotePath, e.name, "/"));
                 }}
               >
-                <span>{e.is_dir ? "📁 " : "📄 "}{e.name}</span>
-                <span style={{ color: "var(--muted)" }}>{e.is_dir ? "<DIR>" : e.size}</span>
+                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {e.is_dir ? "📁 " : "📄 "}
+                  {e.name}
+                </span>
+                <span style={{ color: "var(--muted)", flexShrink: 0, marginLeft: 8 }}>
+                  {e.is_dir ? "Папка" : formatSize(e.size)}
+                </span>
               </div>
             ))}
           </div>
