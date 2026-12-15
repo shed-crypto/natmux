@@ -10,7 +10,7 @@ export function FileManager({ targetHost }: Props) {
   const [localEntries, setLocalEntries] = useState<FsEntry[]>([]);
   const [selectedLocal, setSelectedLocal] = useState<string | null>(null);
 
-  const [remotePath, setRemotePath] = useState("home");
+  const [remotePath, setRemotePath] = useState("~");
   const [remoteEntries, setRemoteEntries] = useState<FsEntry[]>([]);
   const [selectedRemote, setSelectedRemote] = useState<string | null>(null);
 
@@ -36,8 +36,8 @@ export function FileManager({ targetHost }: Props) {
       setRemoteEntries(list);
       setSelectedRemote(null);
     } catch (e) {
-      if (allowFallback && path === "home") {
-        for (const candidate of ["default", "c", "f", ""]) {
+      if (allowFallback && path === "~") {
+        for (const candidate of ["home", "default", "C:/", "c", "f"]) {
           try {
             const list = await api.listRemoteDir(targetHost, candidate);
             setRemotePath(candidate);
