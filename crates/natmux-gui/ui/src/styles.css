@@ -476,6 +476,11 @@ body,
   background: #242424;
 }
 
+.file-row.selected {
+  background: #094771;
+  color: #fff;
+}
+
 .error-banner {
   background: #2d1614;
   border: 1px solid var(--danger);
