@@ -92,6 +92,7 @@ export function ScreenViewer({ targetHost }: Props) {
   const [selectedSource, setSelectedSource] = useState("monitor:monitor:0");
   const [session, setSession] = useState<ScreenSession | null>(null);
   const [fps, setFps] = useState(0);
+  const [bitrateKbps, setBitrateKbps] = useState(0);
   const [resLabel, setResLabel] = useState("-");
   const [error, setError] = useState<string | null>(null);
   const [clipboardSync, setClipboardSync] = useState(true);
@@ -277,9 +278,12 @@ export function ScreenViewer({ targetHost }: Props) {
     allocTex(configuredW, configuredH);
 
     let framesThisSec = 0;
+    let bytesThisSec = 0;
     const fpsTimer = window.setInterval(() => {
       setFps(framesThisSec);
+      setBitrateKbps(Math.round((bytesThisSec * 8) / 1000));
       framesThisSec = 0;
+      bytesThisSec = 0;
     }, 1000);
 
     let needKeyframe = true;
@@ -323,6 +327,7 @@ export function ScreenViewer({ targetHost }: Props) {
     ws.binaryType = "arraybuffer";
     ws.onmessage = (ev) => {
       if (!active || !(ev.data instanceof ArrayBuffer) || ev.data.byteLength <= 17) return;
+      bytesThisSec += ev.data.byteLength;
       const view = new DataView(ev.data);
       const ptsUs = Number(view.getBigUint64(0, true));
       const w = view.getUint32(8, true);
@@ -793,7 +798,9 @@ export function ScreenViewer({ targetHost }: Props) {
           <IconMaximize size={13} />
         </button>
         <span className="status-text">
-          {session ? `${resLabel} · ${fps} FPS` : "очікування"}
+          {session
+            ? `${resLabel} · ${fps} FPS · ${bitrateKbps >= 1000 ? `${(bitrateKbps / 1000).toFixed(1)} Mbps` : `${bitrateKbps} kbps`}`
+            : "очікування"}
         </span>
       </div>
 
