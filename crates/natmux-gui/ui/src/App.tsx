@@ -9,18 +9,51 @@ import {
   IconFolder,
   IconLogOut,
   IconMonitor,
+  IconMoon,
   IconPlay,
   IconPlus,
   IconServer,
+  IconSun,
   IconTerminal,
   IconTrash,
   IconUser,
 } from "./components/Icons";
 
+type ThemeMode = "dark" | "light";
+
+function useTheme(): [ThemeMode, () => void] {
+  const [theme, setTheme] = useState<ThemeMode>(() =>
+    localStorage.getItem("natmux-theme") === "light" ? "light" : "dark",
+  );
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    localStorage.setItem("natmux-theme", theme);
+  }, [theme]);
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === "natmux-theme") {
+        setTheme(e.newValue === "light" ? "light" : "dark");
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, []);
+  const toggle = () => setTheme((t) => (t === "dark" ? "light" : "dark"));
+  return [theme, toggle];
+}
+
 type HostSubTab = "screen" | "terminals" | "files";
 type MainSection = "computers" | "local_host" | "account";
 
-function SessionWindow({ initialHost }: { initialHost: string }) {
+function SessionWindow({
+  initialHost,
+  theme,
+  toggleTheme,
+}: {
+  initialHost: string;
+  theme: ThemeMode;
+  toggleTheme: () => void;
+}) {
   const [openHosts, setOpenHosts] = useState<string[]>(initialHost ? [initialHost] : []);
   const [activeHost, setActiveHost] = useState<string | null>(initialHost || null);
   const [hostSubTabs, setHostSubTabs] = useState<Record<string, HostSubTab>>({});
@@ -133,6 +166,14 @@ function SessionWindow({ initialHost }: { initialHost: string }) {
             onClick={() => void api.focusMainWindow()}
           >
             <IconPlus size={13} />
+          </button>
+          <button
+            className="host-tab"
+            style={{ marginLeft: "auto" }}
+            title={theme === "dark" ? "Світла тема" : "Темна тема"}
+            onClick={toggleTheme}
+          >
+            {theme === "dark" ? <IconSun size={13} /> : <IconMoon size={13} />}
           </button>
         </div>
 
@@ -272,7 +313,7 @@ function SessionWindow({ initialHost }: { initialHost: string }) {
   );
 }
 
-function MainLauncherWindow() {
+function MainLauncherWindow({ theme, toggleTheme }: { theme: ThemeMode; toggleTheme: () => void }) {
   const [peers, setPeers] = useState<PeersList>({ saved: [], discovered: [] });
   const [selectedHost, setSelectedHost] = useState<string | null>(null);
   const [peerStatus, setPeerStatus] = useState<PeerStatus | null>(null);
@@ -346,27 +387,37 @@ function MainLauncherWindow() {
       <aside className="sidebar">
         <div className="sidebar-header">
           <span>natmux</span>
-          <button
-            className={`btn ${localHostRunning ? "ok" : ""}`}
-            style={{ padding: "2px 8px", fontSize: 11 }}
-            disabled={localHostBusy}
-            title="1-кліковий запуск/зупинка локального хоста"
-            onClick={async () => {
-              setLocalHostBusy(true);
-              try {
-                if (localHostRunning) await api.hostStop();
-                else await api.hostStart();
-                await refreshLocalHost();
-              } catch (e) {
-                setError(String(e));
-              } finally {
-                setLocalHostBusy(false);
-              }
-            }}
-          >
-            <span className={`dot ${localHostRunning ? "online" : ""}`} />
-            {localHostBusy ? "..." : localHostRunning ? "Хост ON" : "Хост OFF"}
-          </button>
+          <div className="row" style={{ gap: 4 }}>
+            <button
+              className="btn icon"
+              style={{ padding: "2px 5px" }}
+              title={theme === "dark" ? "Світла тема" : "Темна тема"}
+              onClick={toggleTheme}
+            >
+              {theme === "dark" ? <IconSun size={12} /> : <IconMoon size={12} />}
+            </button>
+            <button
+              className={`btn ${localHostRunning ? "ok" : ""}`}
+              style={{ padding: "2px 8px", fontSize: 11 }}
+              disabled={localHostBusy}
+              title="1-кліковий запуск/зупинка локального хоста"
+              onClick={async () => {
+                setLocalHostBusy(true);
+                try {
+                  if (localHostRunning) await api.hostStop();
+                  else await api.hostStart();
+                  await refreshLocalHost();
+                } catch (e) {
+                  setError(String(e));
+                } finally {
+                  setLocalHostBusy(false);
+                }
+              }}
+            >
+              <span className={`dot ${localHostRunning ? "online" : ""}`} />
+              {localHostBusy ? "..." : localHostRunning ? "Хост ON" : "Хост OFF"}
+            </button>
+          </div>
         </div>
 
         <div className="nav-tabs" style={{ flexDirection: "column", gap: 2 }}>
@@ -636,11 +687,12 @@ function MainLauncherWindow() {
 }
 
 export function App() {
+  const [theme, toggleTheme] = useTheme();
   const params = new URLSearchParams(window.location.search);
   const winKind = params.get("window");
   const initialHost = params.get("host") ?? "";
   if (winKind === "session") {
-    return <SessionWindow initialHost={initialHost} />;
+    return <SessionWindow initialHost={initialHost} theme={theme} toggleTheme={toggleTheme} />;
   }
-  return <MainLauncherWindow />;
+  return <MainLauncherWindow theme={theme} toggleTheme={toggleTheme} />;
 }
