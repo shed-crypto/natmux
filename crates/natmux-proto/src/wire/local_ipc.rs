@@ -501,6 +501,15 @@ pub struct PeerConnectionStatus {
     /// Remote host binary version advertised in `HelloOk.features` (`version:<ver>`).
     #[prost(string, optional, tag = "8")]
     pub host_version: Option<String>,
+    /// Bytes sent so far for an active remote host upgrade, if any.
+    #[prost(uint64, optional, tag = "9")]
+    pub upgrade_sent_bytes: Option<u64>,
+    /// Total binary bytes for an active remote host upgrade, if any.
+    #[prost(uint64, optional, tag = "10")]
+    pub upgrade_total_bytes: Option<u64>,
+    /// Current upgrade stage (`"sending"`, `"restarting"`, etc.), if any.
+    #[prost(string, optional, tag = "11")]
+    pub upgrade_stage: Option<String>,
 }
 
 /// Daemon status response returned by [`StatusRequest`].
