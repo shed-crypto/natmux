@@ -16,6 +16,8 @@ import {
 
 interface Props {
   targetHost: string;
+  upgrading?: boolean;
+  reconnectSeq?: number;
 }
 
 function initWebGL2(gl: WebGL2RenderingContext, nearest: boolean) {
@@ -85,7 +87,7 @@ function rgbaBase64ToDataUrl(b64: string, width: number, height: number): string
 
 type CursorImg = { url: string; hx: number; hy: number; w: number; h: number };
 
-export function ScreenViewer({ targetHost }: Props) {
+export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }: Props) {
   const stageRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [sources, setSources] = useState<ScreenSources>({ monitors: [], windows: [] });
@@ -125,6 +127,9 @@ export function ScreenViewer({ targetHost }: Props) {
   sharp1to1Ref.current = sharp1to1;
   const lastFittedRef = useRef<string>("");
   const switchingRef = useRef(false);
+  const upgradingRef = useRef(upgrading);
+  upgradingRef.current = upgrading;
+  const wasActiveBeforeUpgradeRef = useRef(false);
   const keyChainRef = useRef<Promise<void>>(Promise.resolve());
 
   const enqueueKey = (hid: number, pressed: boolean) => {
@@ -191,7 +196,11 @@ export function ScreenViewer({ targetHost }: Props) {
         if (cached) setCursorImg(cached);
       } else if (ev.kind === "stopped") {
         setSession(null);
-        setError(`Screen session stopped: ${ev.reason}`);
+        if (upgradingRef.current) {
+          wasActiveBeforeUpgradeRef.current = true;
+        } else {
+          setError(`Screen session stopped: ${ev.reason}`);
+        }
       }
     });
     return () => {
@@ -215,6 +224,21 @@ export function ScreenViewer({ targetHost }: Props) {
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
+
+  useEffect(() => {
+    if (upgrading && session) {
+      wasActiveBeforeUpgradeRef.current = true;
+    }
+  }, [upgrading, session]);
+
+  useEffect(() => {
+    if (reconnectSeq <= 0 || !wasActiveBeforeUpgradeRef.current) return;
+    wasActiveBeforeUpgradeRef.current = false;
+    const t = window.setTimeout(() => {
+      void startSessionFor(selectedSource);
+    }, 350);
+    return () => window.clearTimeout(t);
+  }, [reconnectSeq]);
 
   useEffect(() => {
     if (frameSize.w <= 0 || frameSize.h <= 0 || isFullscreen) return;
