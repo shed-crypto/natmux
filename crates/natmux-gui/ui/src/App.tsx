@@ -83,11 +83,21 @@ function SessionWindow({ initialHost }: { initialHost: string }) {
       }
     };
     void poll();
-    const t = window.setInterval(() => void poll(), 3000);
+    const t = window.setInterval(() => void poll(), upgrading ? 1000 : 3000);
     return () => window.clearInterval(t);
-  }, [activeHost]);
+  }, [activeHost, upgrading]);
 
   const activeSubTab: HostSubTab = activeHost ? (hostSubTabs[activeHost] ?? "screen") : "screen";
+  const upSent = peerStatus?.upgrade_sent_bytes ?? null;
+  const upTotal = peerStatus?.upgrade_total_bytes ?? null;
+  const upPct =
+    upTotal !== null && upTotal > 0 && upSent !== null
+      ? Math.min(100, Math.round((upSent / upTotal) * 100))
+      : null;
+  const upSpeedKbps =
+    upSent !== null && upSent > 0 && upgradeElapsed > 0
+      ? Math.round(upSent / 1024 / upgradeElapsed)
+      : null;
 
   return (
     <div className="app-shell">
@@ -178,7 +188,11 @@ function SessionWindow({ initialHost }: { initialHost: string }) {
                     }}
                   >
                     <IconArrowUp size={13} />
-                    {upgrading ? `Оновлення (${upgradeElapsed}с)...` : "Оновити"}
+                    {upgrading
+                      ? upPct !== null
+                        ? `Оновлення ${upPct}%`
+                        : `Оновлення (${upgradeElapsed}с)...`
+                      : "Оновити"}
                   </button>
                 </>
               )}
@@ -198,7 +212,11 @@ function SessionWindow({ initialHost }: { initialHost: string }) {
           {upgrading && (
             <div className="badge warn" style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
               <span>
-                Передача та заміна бінарника на {activeHost} ({upgradeElapsed}с) — сесія не розривається...
+                {peerStatus?.upgrade_stage === "restarting"
+                  ? `Перезапуск та перевірка нової версії на ${activeHost} (${upgradeElapsed}с)...`
+                  : upPct !== null && upSent !== null && upTotal !== null
+                    ? `Передача на ${activeHost}: ${upPct}% (${(upSent / 1048576).toFixed(1)} / ${(upTotal / 1048576).toFixed(1)} МБ${upSpeedKbps ? ` · ${upSpeedKbps} КБ/с` : ""}) — сесія активна...`
+                    : `Передача та заміна бінарника на ${activeHost} (${upgradeElapsed}с) — сесія не розривається...`}
               </span>
             </div>
           )}

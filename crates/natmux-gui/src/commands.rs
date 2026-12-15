@@ -61,6 +61,9 @@ pub struct PeerStatusDto {
     pub rtt_ms: Option<f64>,
     pub host_name: Option<String>,
     pub host_version: Option<String>,
+    pub upgrade_sent_bytes: Option<u64>,
+    pub upgrade_total_bytes: Option<u64>,
+    pub upgrade_stage: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -258,6 +261,9 @@ pub async fn peer_status(
             rtt_ms: None,
             host_name: None,
             host_version: None,
+            upgrade_sent_bytes: None,
+            upgrade_total_bytes: None,
+            upgrade_stage: None,
         });
     };
     Ok(PeerStatusDto {
@@ -267,6 +273,9 @@ pub async fn peer_status(
         rtt_ms: peer.rtt_ms.map(|v| v as f64),
         host_name: Some(peer.name),
         host_version: peer.host_version,
+        upgrade_sent_bytes: peer.upgrade_sent_bytes,
+        upgrade_total_bytes: peer.upgrade_total_bytes,
+        upgrade_stage: peer.upgrade_stage,
     })
 }
 

@@ -170,6 +170,7 @@ impl ClientDaemon {
             idle_notify: Notify::new(),
             shutdown_tx: shutdown_tx.clone(),
             shutdown_rx,
+            upgrade_progress: std::sync::Mutex::new(None),
         });
 
         let task = tokio::spawn(run_daemon_loop(core, listener));
@@ -195,6 +196,15 @@ pub(crate) struct DaemonCore {
     idle_notify: Notify,
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
+    upgrade_progress: std::sync::Mutex<Option<UpgradeProgressState>>,
+}
+
+#[derive(Debug, Clone)]
+struct UpgradeProgressState {
+    peer_name: String,
+    sent_bytes: u64,
+    total_bytes: u64,
+    stage: String,
 }
 
 /// RAII guard preventing daemon idle shutdown while an RPC or stream proxy is active.
@@ -263,13 +273,30 @@ impl DaemonCore {
             .iter()
             .find_map(|f| f.strip_prefix("version:"))
             .map(str::to_owned);
+        let resolved_name = alias.unwrap_or_else(|| host.to_owned());
+        let (upgrade_sent_bytes, upgrade_total_bytes, upgrade_stage) = self
+            .upgrade_progress
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.as_ref()
+                    .filter(|p| p.peer_name == resolved_name || p.peer_name == host)
+                    .map(|p| {
+                        (
+                            Some(p.sent_bytes),
+                            Some(p.total_bytes),
+                            Some(p.stage.clone()),
+                        )
+                    })
+            })
+            .unwrap_or((None, None, None));
 
         Ok(DaemonStatusResponse {
             daemon_running: true,
             client_endpoint_id,
             uptime_secs,
             peer: Some(PeerConnectionStatus {
-                name: alias.unwrap_or_else(|| host.to_owned()),
+                name: resolved_name,
                 endpoint_id: saved.endpoint_id.to_string(),
                 connected: pooled.is_alive(),
                 path_kind: summary.path_kind.to_owned(),
@@ -283,6 +310,9 @@ impl DaemonCore {
                     .map(|addr| addr.to_string())
                     .collect(),
                 host_version,
+                upgrade_sent_bytes,
+                upgrade_total_bytes,
+                upgrade_stage,
             }),
         })
     }
@@ -627,6 +657,24 @@ impl DaemonCore {
             .await?;
         let (mut bi_send, mut bi_recv) = bi.into_split();
 
+        struct UpgradeProgressGuard<'a>(&'a std::sync::Mutex<Option<UpgradeProgressState>>);
+        impl Drop for UpgradeProgressGuard<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut g) = self.0.lock() {
+                    *g = None;
+                }
+            }
+        }
+        if let Ok(mut g) = self.upgrade_progress.lock() {
+            *g = Some(UpgradeProgressState {
+                peer_name: peer_name.clone(),
+                sent_bytes: 0,
+                total_bytes,
+                stage: "sending".to_owned(),
+            });
+        }
+        let _progress_guard = UpgradeProgressGuard(&self.upgrade_progress);
+
         let mut offset = 0u64;
         for chunk in bytes.chunks(UPGRADE_CHUNK_BYTES) {
             let frame_bytes = UpgradeFrame::Chunk(UpgradeChunk {
@@ -636,6 +684,16 @@ impl DaemonCore {
             .encode_to_bytes()?;
             bi_send.send_encoded(&frame_bytes).await?;
             offset = offset.saturating_add(chunk.len() as u64);
+            if let Ok(mut g) = self.upgrade_progress.lock()
+                && let Some(p) = g.as_mut()
+            {
+                p.sent_bytes = offset;
+            }
+        }
+        if let Ok(mut g) = self.upgrade_progress.lock()
+            && let Some(p) = g.as_mut()
+        {
+            p.stage = "restarting".to_owned();
         }
         let commit_bytes = UpgradeFrame::Commit.encode_to_bytes()?;
         bi_send.send_encoded(&commit_bytes).await?;

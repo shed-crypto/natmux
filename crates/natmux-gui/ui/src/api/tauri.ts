@@ -26,6 +26,9 @@ export interface PeerStatus {
   rtt_ms: number | null;
   host_name: string | null;
   host_version: string | null;
+  upgrade_sent_bytes: number | null;
+  upgrade_total_bytes: number | null;
+  upgrade_stage: string | null;
 }
 
 export interface AccountStatus {
