@@ -267,6 +267,8 @@ export function ScreenViewer({ targetHost }: Props) {
 
     let configuredW = session.width;
     let configuredH = session.height;
+    let decoderW = session.width;
+    let decoderH = session.height;
     const allocTex = (w: number, h: number) => {
       canvas.width = w;
       canvas.height = h;
@@ -342,6 +344,8 @@ export function ScreenViewer({ targetHost }: Props) {
         if (w !== configuredW || h !== configuredH) {
           configuredW = w;
           configuredH = h;
+          decoderW = w;
+          decoderH = h;
           allocTex(w, h);
           configureDecoder(w, h);
         }
@@ -367,13 +371,17 @@ export function ScreenViewer({ targetHost }: Props) {
       }
 
       if (needKeyframe && !isKey) return;
-      needKeyframe = false;
-      if (w !== configuredW || h !== configuredH) {
-        configuredW = w;
-        configuredH = h;
-        allocTex(w, h);
+      if (w !== decoderW || h !== decoderH) {
+        decoderW = w;
+        decoderH = h;
         configureDecoder(w, h);
+        if (!isKey) {
+          needKeyframe = true;
+          void api.screenRequestKeyframe();
+          return;
+        }
       }
+      needKeyframe = false;
       const annexB = new Uint8Array(ev.data, 17);
       decoder.decode(
         new EncodedVideoChunk({
