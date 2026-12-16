@@ -963,6 +963,7 @@ pub async fn open_remote_pty(
         .map_err(err_str)?
         .ok_or_else(|| "PTY stream closed before accept".to_owned())?;
     let mut snapshot_base64 = None;
+    let mut initial_has_dsr = false;
     let session_id = match PtyFrame::from_raw(first_raw).map_err(err_str)? {
         PtyFrame::Accepted(acc) => acc.detail,
         PtyFrame::Snapshot(snap) => {
@@ -974,6 +975,7 @@ pub async fn open_remote_pty(
             }
         }
         PtyFrame::Data(bytes) => {
+            initial_has_dsr = bytes.windows(4).any(|w| w == b"\x1b[6n");
             snapshot_base64 = Some(STANDARD.encode(&bytes));
             if accepted.detail.is_empty() {
                 "pty".to_owned()
@@ -986,50 +988,88 @@ pub async fn open_remote_pty(
     };
 
     let tab_id = state.next_tab_id();
-    let (send, mut recv) = stream.into_split();
-    state.remote_ptys.lock().await.insert(tab_id.clone(), send);
+    let (mut send, mut recv) = stream.into_split();
+    let (tx, mut rx) = mpsc::channel::<PtyFrame>(64);
+    state.remote_ptys.lock().await.insert(tab_id.clone(), tx);
 
     let tab_ev = tab_id.clone();
     let app_ev = app.clone();
     tokio::spawn(async move {
-        while let Ok(Some(raw)) = recv.recv_raw().await {
-            let Ok(frame) = PtyFrame::from_raw(raw) else {
-                break;
-            };
-            match frame {
-                PtyFrame::Data(bytes) => {
-                    let _ = app_ev.emit(
-                        "pty-output",
-                        PtyOutputPayload {
-                            tab_id: tab_ev.clone(),
-                            data_base64: STANDARD.encode(&bytes),
-                            exited_code: None,
-                        },
-                    );
+        let mut dsr_replied = initial_has_dsr;
+        if initial_has_dsr
+            && let Ok(reply) = PtyFrame::Data(Bytes::from_static(b"\x1b[1;1R")).encode_to_bytes()
+        {
+            let _ = send.send_encoded(&reply).await;
+        }
+        loop {
+            tokio::select! {
+                biased;
+                maybe_out = rx.recv() => {
+                    let Some(frame) = maybe_out else {
+                        break;
+                    };
+                    let is_end = matches!(frame, PtyFrame::Detach | PtyFrame::Close);
+                    if let Ok(encoded) = frame.encode_to_bytes() {
+                        if send.send_encoded(&encoded).await.is_err() {
+                            break;
+                        }
+                    }
+                    if is_end {
+                        let _ = send.finish().await;
+                        break;
+                    }
                 }
-                PtyFrame::Snapshot(snap) => {
-                    let _ = app_ev.emit(
-                        "pty-output",
-                        PtyOutputPayload {
-                            tab_id: tab_ev.clone(),
-                            data_base64: STANDARD.encode(&snap.screen_ansi),
-                            exited_code: None,
-                        },
-                    );
+                recv_res = recv.recv_raw() => {
+                    match recv_res {
+                        Ok(Some(raw)) => {
+                            let Ok(frame) = PtyFrame::from_raw(raw) else {
+                                break;
+                            };
+                            match frame {
+                                PtyFrame::Data(bytes) => {
+                                    if !dsr_replied && bytes.windows(4).any(|w| w == b"\x1b[6n") {
+                                        if let Ok(reply) = PtyFrame::Data(Bytes::from_static(b"\x1b[1;1R")).encode_to_bytes() {
+                                            let _ = send.send_encoded(&reply).await;
+                                        }
+                                        dsr_replied = true;
+                                    }
+                                    let _ = app_ev.emit(
+                                        "pty-output",
+                                        PtyOutputPayload {
+                                            tab_id: tab_ev.clone(),
+                                            data_base64: STANDARD.encode(&bytes),
+                                            exited_code: None,
+                                        },
+                                    );
+                                }
+                                PtyFrame::Snapshot(snap) => {
+                                    let _ = app_ev.emit(
+                                        "pty-output",
+                                        PtyOutputPayload {
+                                            tab_id: tab_ev.clone(),
+                                            data_base64: STANDARD.encode(&snap.screen_ansi),
+                                            exited_code: None,
+                                        },
+                                    );
+                                }
+                                PtyFrame::Exit(exit) => {
+                                    let _ = app_ev.emit(
+                                        "pty-output",
+                                        PtyOutputPayload {
+                                            tab_id: tab_ev.clone(),
+                                            data_base64: String::new(),
+                                            exited_code: Some(exit.code),
+                                        },
+                                    );
+                                    break;
+                                }
+                                PtyFrame::Close => break,
+                                _ => {}
+                            }
+                        }
+                        Ok(None) | Err(_) => break,
+                    }
                 }
-                PtyFrame::Exit(exit) => {
-                    let _ = app_ev.emit(
-                        "pty-output",
-                        PtyOutputPayload {
-                            tab_id: tab_ev.clone(),
-                            data_base64: String::new(),
-                            exited_code: Some(exit.code),
-                        },
-                    );
-                    break;
-                }
-                PtyFrame::Close => break,
-                _ => {}
             }
         }
     });
@@ -1048,12 +1088,11 @@ pub async fn pty_write(
     data_base64: String,
 ) -> Result<(), String> {
     let bytes = STANDARD.decode(data_base64).map_err(err_str)?;
-    let frame = PtyFrame::Data(Bytes::from(bytes))
-        .encode_to_bytes()
-        .map_err(err_str)?;
-    let mut guard = state.remote_ptys.lock().await;
-    if let Some(send) = guard.get_mut(&tab_id) {
-        send.send_encoded(&frame).await.map_err(err_str)?;
+    let tx = state.remote_ptys.lock().await.get(&tab_id).cloned();
+    if let Some(tx) = tx {
+        tx.send(PtyFrame::Data(Bytes::from(bytes)))
+            .await
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -1065,32 +1104,27 @@ pub async fn pty_resize(
     cols: u32,
     rows: u32,
 ) -> Result<(), String> {
-    let frame = PtyFrame::Resize(PtyResize { cols, rows })
-        .encode_to_bytes()
-        .map_err(err_str)?;
-    let mut guard = state.remote_ptys.lock().await;
-    if let Some(send) = guard.get_mut(&tab_id) {
-        send.send_encoded(&frame).await.map_err(err_str)?;
+    let tx = state.remote_ptys.lock().await.get(&tab_id).cloned();
+    if let Some(tx) = tx {
+        tx.send(PtyFrame::Resize(PtyResize { cols, rows }))
+            .await
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
 
 #[tauri::command]
 pub async fn pty_detach(state: State<'_, GuiState>, tab_id: String) -> Result<(), String> {
-    if let Some(mut send) = state.remote_ptys.lock().await.remove(&tab_id) {
-        let frame = PtyFrame::Detach.encode_to_bytes().map_err(err_str)?;
-        let _ = send.send_encoded(&frame).await;
-        let _ = send.finish().await;
+    if let Some(tx) = state.remote_ptys.lock().await.remove(&tab_id) {
+        let _ = tx.send(PtyFrame::Detach).await;
     }
     Ok(())
 }
 
 #[tauri::command]
 pub async fn pty_close(state: State<'_, GuiState>, tab_id: String) -> Result<(), String> {
-    if let Some(mut send) = state.remote_ptys.lock().await.remove(&tab_id) {
-        let frame = PtyFrame::Close.encode_to_bytes().map_err(err_str)?;
-        let _ = send.send_encoded(&frame).await;
-        let _ = send.finish().await;
+    if let Some(tx) = state.remote_ptys.lock().await.remove(&tab_id) {
+        let _ = tx.send(PtyFrame::Close).await;
     }
     Ok(())
 }

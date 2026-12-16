@@ -34,8 +34,8 @@ pub struct GuiState {
     pub daemon_bin: PathBuf,
     /// Client daemon IPC connector.
     pub client: DaemonClient,
-    /// Active remote PTY streams keyed by GUI tab ID.
-    pub remote_ptys: Mutex<HashMap<String, ClientIpcSend>>,
+    /// Active remote PTY writers keyed by GUI tab ID.
+    pub remote_ptys: Mutex<HashMap<String, mpsc::Sender<PtyFrame>>>,
     /// Active local host-attached PTY writers (`mirror_pty_to_gui`) keyed by `session_id`.
     pub local_ptys: Mutex<HashMap<String, mpsc::Sender<PtyFrame>>>,
     /// Active remote screen control + input streams.
