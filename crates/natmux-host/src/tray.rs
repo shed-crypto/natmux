@@ -8,6 +8,8 @@ use crate::confirm::ConfirmationGate;
 
 /// Callback invoked when the tray user clicks "Disconnect screen".
 pub type DisconnectScreenFn = Arc<dyn Fn() + Send + Sync>;
+/// Callback invoked when the tray user clicks "Stop host".
+pub type StopHostFn = Arc<dyn Fn() + Send + Sync>;
 
 /// Handle to stop and join the host system tray thread cleanly.
 #[derive(Debug)]
@@ -25,15 +27,28 @@ impl HostTrayHandle {
         gate: Arc<ConfirmationGate>,
         active_screen_label: Arc<std::sync::Mutex<Option<String>>>,
         on_disconnect_screen: DisconnectScreenFn,
+        on_stop_host: StopHostFn,
         shutdown: watch::Receiver<bool>,
     ) -> Self {
         #[cfg(windows)]
         {
-            win::spawn_tray(gate, active_screen_label, on_disconnect_screen, shutdown)
+            win::spawn_tray(
+                gate,
+                active_screen_label,
+                on_disconnect_screen,
+                on_stop_host,
+                shutdown,
+            )
         }
         #[cfg(not(windows))]
         {
-            let _ = (gate, active_screen_label, on_disconnect_screen, shutdown);
+            let _ = (
+                gate,
+                active_screen_label,
+                on_disconnect_screen,
+                on_stop_host,
+                shutdown,
+            );
             Self {}
         }
     }
@@ -78,7 +93,7 @@ mod win {
         WM_DESTROY, WM_RBUTTONUP, WNDCLASSW,
     };
 
-    use super::{DisconnectScreenFn, HostTrayHandle};
+    use super::{DisconnectScreenFn, HostTrayHandle, StopHostFn};
     use crate::confirm::ConfirmationGate;
 
     const WM_TRAY_ICON: u32 = WM_APP + 1;
@@ -86,11 +101,13 @@ mod win {
     const WM_SHUTDOWN_TRAY: u32 = WM_APP + 3;
 
     const CMD_DISCONNECT_SCREEN: usize = 1001;
+    const CMD_STOP_HOST: usize = 1002;
 
     struct TrayContext {
         gate: Arc<ConfirmationGate>,
         active_screen_label: Arc<Mutex<Option<String>>>,
         on_disconnect_screen: DisconnectScreenFn,
+        on_stop_host: StopHostFn,
         prompted_ids: Mutex<HashSet<String>>,
     }
 
@@ -98,6 +115,7 @@ mod win {
         gate: Arc<ConfirmationGate>,
         active_screen_label: Arc<Mutex<Option<String>>>,
         on_disconnect_screen: DisconnectScreenFn,
+        on_stop_host: StopHostFn,
         mut shutdown: watch::Receiver<bool>,
     ) -> HostTrayHandle {
         let hwnd_slot = Arc::new(AtomicUsize::new(0));
@@ -116,6 +134,7 @@ mod win {
                     gate: gate_for_thread,
                     active_screen_label,
                     on_disconnect_screen,
+                    on_stop_host,
                     prompted_ids: Mutex::new(HashSet::new()),
                 });
                 let ctx_ptr = Box::into_raw(ctx);
@@ -272,8 +291,11 @@ mod win {
                 0
             }
             WM_COMMAND => {
-                if (wparam & 0xFFFF) == CMD_DISCONNECT_SCREEN {
+                let cmd_id = wparam & 0xFFFF;
+                if cmd_id == CMD_DISCONNECT_SCREEN {
                     (ctx.on_disconnect_screen)();
+                } else if cmd_id == CMD_STOP_HOST {
+                    (ctx.on_stop_host)();
                 }
                 0
             }
@@ -318,6 +340,10 @@ mod win {
         } else {
             let idle_text = to_wide("natmux host: idle");
             unsafe { AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, idle_text.as_ptr()) };
+        }
+        let stop_text = to_wide("Stop host (Exit)");
+        unsafe {
+            AppendMenuW(menu, MF_STRING, CMD_STOP_HOST, stop_text.as_ptr());
         }
 
         let mut pt = POINT { x: 0, y: 0 };

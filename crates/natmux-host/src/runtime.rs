@@ -290,10 +290,14 @@ impl HostRuntime {
 
         let _tray = if self.enable_tray {
             let screen_for_tray = self.screen.clone();
+            let shutdown_for_tray = self.shutdown_tx.clone();
             Some(HostTrayHandle::spawn(
                 Arc::clone(&self.confirm),
                 self.screen.active_label_handle(),
                 Arc::new(move || screen_for_tray.disconnect_active()),
+                Arc::new(move || {
+                    let _ = shutdown_for_tray.send(true);
+                }),
                 self.shutdown_rx.clone(),
             ))
         } else {
