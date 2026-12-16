@@ -838,7 +838,7 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
 
       <div
         ref={stageRef}
-        className="screen-stage"
+        className={`screen-stage ${session ? "streaming" : ""}`}
         onMouseMove={handleStageMouseMove}
       >
         {error && (
@@ -897,12 +897,19 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
             </button>
           </div>
         )}
+        {!session && (
+          <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 8, color: "var(--muted)", fontSize: 13 }}>
+            <IconMonitor size={32} style={{ opacity: 0.45 }} />
+            <span>Натисніть «Підключити» або оберіть монітор вище</span>
+          </div>
+        )}
         <canvas
           ref={canvasRef}
           className="screen-canvas"
           tabIndex={0}
           style={{
             ...canvasStyle,
+            display: session ? "block" : "none",
             cursor: session && cursorVis && cursorImg ? "none" : undefined,
           }}
           onMouseMove={handleMouseMove}
