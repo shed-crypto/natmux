@@ -408,13 +408,13 @@ impl HostRuntime {
 
         let _ = self.shutdown_tx.send(true);
         self.pty.registry().shutdown_all();
-        self.endpoint.close().await;
-
         if let Some(handle) = ipc_task {
-            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+            let _ = tokio::time::timeout(Duration::from_millis(500), handle).await;
         }
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.endpoint.close()).await;
+
         for handle in conn_tasks {
-            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+            let _ = tokio::time::timeout(Duration::from_millis(500), handle).await;
         }
 
         info!("natmux host runtime stopped");
