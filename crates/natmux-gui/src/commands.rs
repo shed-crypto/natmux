@@ -11,7 +11,8 @@ use natmux_client::{
     CopyOptions, cp_download, cp_upload, remote_ls, remote_mkdir, remote_remove, remote_rename,
 };
 use natmux_host::{
-    host_attach_pty, host_list_sessions, host_pair, host_peers_list, host_pending_confirmations,
+    host_attach_pty, host_is_running, host_list_sessions, host_pair, host_peers_list,
+    host_pending_confirmations,
     host_pty_events, host_respond_confirmation, host_revoke_peer, host_set_password,
 };
 use natmux_proto::Role;
@@ -1259,7 +1260,7 @@ pub async fn host_overview(
         .ok()
         .map(|s| s.secret_key.public().to_string());
 
-    let Ok(peers_resp) = host_peers_list(&state.paths).await else {
+    if !host_is_running(&state.paths).await {
         return Ok(HostOverviewDto {
             running: false,
             endpoint_id: local_endpoint_id,
@@ -1269,7 +1270,8 @@ pub async fn host_overview(
             pending_confirmations: Vec::new(),
             pty_events: Vec::new(),
         });
-    };
+    }
+    let peers_resp = host_peers_list(&state.paths).await.unwrap_or_default();
     let sessions = host_list_sessions(&state.paths)
         .await
         .map(|s| {
@@ -1347,7 +1349,7 @@ pub async fn host_overview(
 
 #[tauri::command]
 pub async fn host_start_cmd(state: State<'_, GuiState>) -> Result<(), String> {
-    if host_peers_list(&state.paths).await.is_ok() {
+    if host_is_running(&state.paths).await {
         return Ok(());
     }
     let spec = natmux_host::BackgroundSpawnSpec {
@@ -1363,7 +1365,7 @@ pub async fn host_start_cmd(state: State<'_, GuiState>) -> Result<(), String> {
     };
     natmux_host::spawn_background(&spec).map_err(err_str)?;
     for _ in 0..20 {
-        if host_peers_list(&state.paths).await.is_ok() {
+        if host_is_running(&state.paths).await {
             return Ok(());
         }
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
@@ -1383,7 +1385,7 @@ pub async fn host_stop_cmd(state: State<'_, GuiState>) -> Result<(), String> {
         }
     }
     for _ in 0..20 {
-        if host_peers_list(&state.paths).await.is_err() {
+        if !host_is_running(&state.paths).await {
             return Ok(());
         }
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
