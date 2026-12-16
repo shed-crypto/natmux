@@ -19,8 +19,9 @@ use natmux_proto::wire::local_ipc::{
     HostPairResponse, HostPeerInfo, HostPeersListRequest, HostPeersListResponse,
     HostPendingConfirmationsRequest, HostPendingConfirmationsResponse, HostPtyEventsRequest,
     HostPtyEventsResponse, HostRespondConfirmationRequest, HostRevokeRequest,
-    HostSetPasswordRequest, HostSetRoleRequest, HostStopRequest, LocalIpcFrame, LocalRequest,
-    LocalResponse, PendingConfirmationInfo, StreamOpenedResponse, local_request, local_response,
+    HostSetPasswordRequest, HostSetRoleRequest, HostStopRequest, HostUpgradeStatusRequest,
+    LocalIpcFrame, LocalRequest, LocalResponse, PendingConfirmationInfo, StreamOpenedResponse,
+    local_request, local_response,
 };
 use natmux_proto::wire::pty::{PtyFrame, PtySessionsList, PtySnapshot};
 use natmux_proto::{ErrorCode, FrameDecoder, Role};
@@ -558,6 +559,25 @@ pub async fn send_host_request(
         .await
         .map_err(|e| HostError::io("flush host IPC request", e))?;
     read_ipc_response(&mut stream).await
+}
+
+/// Returns `true` only when a live host answers on its local IPC endpoint.
+///
+/// Unlike [`host_peers_list`], this never falls back to on-disk state, so it is the
+/// correct liveness probe for UI toggles.
+pub async fn host_is_running(paths: &ConfigPaths) -> bool {
+    match send_host_request(
+        paths,
+        LocalRequest::new(local_request::Kind::HostUpgradeStatus(
+            HostUpgradeStatusRequest {},
+        )),
+    )
+    .await
+    {
+        Ok(_) => true,
+        Err(HostError::HostNotRunning { .. }) => false,
+        Err(_) => false,
+    }
 }
 
 /// Requests a one-time pairing ticket from a running host (`natmux host pair`).
