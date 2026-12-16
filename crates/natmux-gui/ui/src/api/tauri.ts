@@ -268,6 +268,7 @@ export const api = {
   fitSessionWindowAspect: (width: number, height: number) =>
     invoke<void>("fit_session_window_aspect", { width, height }),
   focusMainWindow: () => invoke<void>("focus_main_window"),
+  setWindowTheme: (theme: "dark" | "light") => invoke<void>("set_window_theme", { theme }),
   onSessionOpenHost: (cb: (host: string) => void) =>
     listen<string>("session-open-host", (ev) => cb(ev.payload)),
   hostPairTicket: (role: string, ttlSecs?: number) =>

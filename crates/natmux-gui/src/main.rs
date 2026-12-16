@@ -126,6 +126,7 @@ fn main() {
             commands::open_session_window,
             commands::fit_session_window_aspect,
             commands::focus_main_window,
+            commands::set_window_theme,
             commands::host_pair_ticket,
             commands::host_respond_confirmation_cmd,
             commands::host_revoke_peer_cmd,

@@ -29,6 +29,7 @@ function useTheme(): [ThemeMode, () => void] {
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
     localStorage.setItem("natmux-theme", theme);
+    void api.setWindowTheme(theme).catch(() => {});
   }, [theme]);
   useEffect(() => {
     const onStorage = (e: StorageEvent) => {
