@@ -454,98 +454,18 @@ function MainLauncherWindow({ theme, toggleTheme }: { theme: ThemeMode; toggleTh
             Акаунт
           </button>
         </div>
-
-        <div className="card" style={{ marginTop: "auto", display: "flex", flexDirection: "column", gap: 6 }}>
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-            <strong style={{ fontSize: 12 }}>Додати хост</strong>
-            <div style={{ display: "flex", gap: 3 }}>
-              <button
-                className={`btn ${pairMode === "ticket" ? "primary" : ""}`}
-                style={{ padding: "1px 6px", fontSize: 11 }}
-                onClick={() => setPairMode("ticket")}
-              >
-                Тікет
-              </button>
-              <button
-                className={`btn ${pairMode === "password" ? "primary" : ""}`}
-                style={{ padding: "1px 6px", fontSize: 11 }}
-                onClick={() => setPairMode("password")}
-              >
-                Пароль
-              </button>
-            </div>
-          </div>
-
-          {pairMode === "ticket" ? (
-            <>
-              <input
-                className="input"
-                placeholder="natmux1... тікет"
-                value={ticketInput}
-                onChange={(e) => setTicketInput(e.target.value)}
-              />
-              <button
-                className="btn primary"
-                disabled={!ticketInput.trim()}
-                onClick={async () => {
-                  try {
-                    setError(null);
-                    const name = await api.pairTicket(ticketInput.trim());
-                    setTicketInput("");
-                    await refreshPeers();
-                    setSelectedHost(name);
-                    setSection("computers");
-                  } catch (e) {
-                    setError(String(e));
-                  }
-                }}
-              >
-                <IconPlus size={13} />
-                Спарити за тікетом
-              </button>
-            </>
-          ) : (
-            <>
-              <input
-                className="input"
-                placeholder="EndpointId (або LAN)"
-                value={pwEndpointId}
-                onChange={(e) => setPwEndpointId(e.target.value)}
-              />
-              <input
-                className="input"
-                type="password"
-                placeholder="Пароль хоста"
-                value={pwValue}
-                onChange={(e) => setPwValue(e.target.value)}
-              />
-              <button
-                className="btn primary"
-                disabled={!pwEndpointId.trim() || !pwValue}
-                onClick={async () => {
-                  try {
-                    setError(null);
-                    const name = await api.pairPassword(pwEndpointId.trim(), pwValue);
-                    setPwValue("");
-                    await refreshPeers();
-                    setSelectedHost(name);
-                    setSection("computers");
-                  } catch (e) {
-                    setError(String(e));
-                  }
-                }}
-              >
-                <IconPlus size={13} />
-                Увійти за паролем
-              </button>
-            </>
-          )}
-        </div>
       </aside>
 
       <main className="main-area">
         <div className="content">
-          {error && <div className="error-banner">{error}</div>}
+          {error && (
+            <div className="error-banner">
+              <span>{error}</span>
+              <button className="banner-close" onClick={() => setError(null)}>
+                ×
+              </button>
+            </div>
+          )}
 
           {section === "local_host" ? (
             <HostPanel />
@@ -642,17 +562,105 @@ function MainLauncherWindow({ theme, toggleTheme }: { theme: ThemeMode; toggleTh
               )}
             </div>
           ) : (
-            <div className="card" style={{ flex: 1, display: "flex", flexDirection: "column", gap: 6, overflowY: "auto" }}>
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                <strong>Збережені ПК ({peers.saved.length})</strong>
-                <span style={{ fontSize: 11, color: "var(--muted)" }}>
-                  Подвійний клік — відкрити сесію
-                </span>
-              </div>
-              {peers.saved.length === 0 ? (
-                <div style={{ color: "var(--muted)", fontSize: 12, padding: "12px 0" }}>
-                  Немає збережених пристроїв. Додайте хост у панелі ліворуч (тікет або пароль).
+            <div style={{ display: "flex", flexDirection: "column", gap: 8, flex: 1, minHeight: 0 }}>
+              <div className="card" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                  <strong style={{ fontSize: 12 }}>Додати хост</strong>
+                  <div style={{ display: "flex", gap: 4 }}>
+                    <button
+                      className={`btn ${pairMode === "ticket" ? "primary" : ""}`}
+                      style={{ padding: "2px 8px", fontSize: 11 }}
+                      onClick={() => setPairMode("ticket")}
+                    >
+                      Тікет
+                    </button>
+                    <button
+                      className={`btn ${pairMode === "password" ? "primary" : ""}`}
+                      style={{ padding: "2px 8px", fontSize: 11 }}
+                      onClick={() => setPairMode("password")}
+                    >
+                      Пароль
+                    </button>
+                  </div>
                 </div>
+                {pairMode === "ticket" ? (
+                  <div className="row">
+                    <input
+                      className="input"
+                      style={{ flex: 1 }}
+                      placeholder="Вставте natmux1... тікет"
+                      value={ticketInput}
+                      onChange={(e) => setTicketInput(e.target.value)}
+                    />
+                    <button
+                      className="btn primary"
+                      disabled={!ticketInput.trim()}
+                      onClick={async () => {
+                        try {
+                          setError(null);
+                          const name = await api.pairTicket(ticketInput.trim());
+                          setTicketInput("");
+                          await refreshPeers();
+                          setSelectedHost(name);
+                        } catch (e) {
+                          setError(String(e));
+                        }
+                      }}
+                    >
+                      <IconPlus size={13} />
+                      Спарити
+                    </button>
+                  </div>
+                ) : (
+                  <div className="row">
+                    <input
+                      className="input"
+                      style={{ flex: 2, minWidth: 140 }}
+                      placeholder="EndpointId (або клік по LAN)"
+                      value={pwEndpointId}
+                      onChange={(e) => setPwEndpointId(e.target.value)}
+                    />
+                    <input
+                      className="input"
+                      type="password"
+                      style={{ flex: 1, minWidth: 100 }}
+                      placeholder="Пароль хоста"
+                      value={pwValue}
+                      onChange={(e) => setPwValue(e.target.value)}
+                    />
+                    <button
+                      className="btn primary"
+                      disabled={!pwEndpointId.trim() || !pwValue}
+                      onClick={async () => {
+                        try {
+                          setError(null);
+                          const name = await api.pairPassword(pwEndpointId.trim(), pwValue);
+                          setPwValue("");
+                          await refreshPeers();
+                          setSelectedHost(name);
+                        } catch (e) {
+                          setError(String(e));
+                        }
+                      }}
+                    >
+                      <IconPlus size={13} />
+                      Увійти
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div className="card" style={{ flex: 1, display: "flex", flexDirection: "column", gap: 6, overflowY: "auto" }}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                  <strong>Збережені ПК ({peers.saved.length})</strong>
+                  <span style={{ fontSize: 11, color: "var(--muted)" }}>
+                    Подвійний клік — відкрити сесію
+                  </span>
+                </div>
+                {peers.saved.length === 0 ? (
+                  <div style={{ color: "var(--muted)", fontSize: 12, padding: "12px 0" }}>
+                    Немає збережених пристроїв. Вставте тікет або EndpointId + пароль вище.
+                  </div>
               ) : (
                 peers.saved.map((p) => {
                   const active = selectedHost === p.name;
@@ -727,6 +735,7 @@ function MainLauncherWindow({ theme, toggleTheme }: { theme: ThemeMode; toggleTh
                   ))}
                 </div>
               )}
+              </div>
             </div>
           )}
         </div>
