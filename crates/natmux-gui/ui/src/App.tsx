@@ -6,6 +6,7 @@ import { FileManager } from "./components/FileManager";
 import { HostPanel } from "./components/HostPanel";
 import {
   IconArrowUp,
+  IconCopy,
   IconFolder,
   IconLogOut,
   IconMonitor,
@@ -327,7 +328,17 @@ function MainLauncherWindow({ theme, toggleTheme }: { theme: ThemeMode; toggleTh
   const [pwValue, setPwValue] = useState("");
   const [pairMode, setPairMode] = useState<"ticket" | "password">("ticket");
   const [accountKeyInput, setAccountKeyInput] = useState("");
+  const [showAccountToken, setShowAccountToken] = useState(false);
+  const [copiedField, setCopiedField] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  const copyText = (field: string, value: string | null | undefined) => {
+    if (!value) return;
+    void navigator.clipboard.writeText(value).then(() => {
+      setCopiedField(field);
+      window.setTimeout(() => setCopiedField((cur) => (cur === field ? null : cur)), 1800);
+    });
+  };
 
   const refreshPeers = async () => {
     try {
@@ -543,7 +554,45 @@ function MainLauncherWindow({ theme, toggleTheme }: { theme: ThemeMode; toggleTh
               <strong>Особистий акаунт (Ed25519 P2P Sync)</strong>
               {account?.initialized ? (
                 <>
-                  <div className="badge ok">Account ID: {account.account_id}</div>
+                  <div className="row">
+                    <span className="badge ok" style={{ flex: 1, fontFamily: "monospace", wordBreak: "break-all" }}>
+                      Account ID: {account.account_id}
+                    </span>
+                    <button
+                      className="btn"
+                      title="Скопіювати Account ID"
+                      onClick={() => copyText("id", account.account_id)}
+                    >
+                      <IconCopy size={13} />
+                      {copiedField === "id" ? "Скопійовано" : "Копіювати"}
+                    </button>
+                  </div>
+                  {account.key_token && (
+                    <div className="row">
+                      <input
+                        className="input"
+                        readOnly
+                        type={showAccountToken ? "text" : "password"}
+                        style={{ flex: 1, fontFamily: "monospace" }}
+                        value={account.key_token}
+                        title="Ключ входу в акаунт на іншому пристрої"
+                      />
+                      <button
+                        className="btn"
+                        onClick={() => setShowAccountToken((v) => !v)}
+                      >
+                        {showAccountToken ? "Сховати" : "Показати"}
+                      </button>
+                      <button
+                        className="btn primary"
+                        title="Скопіювати ключ входу в акаунт"
+                        onClick={() => copyText("token", account.key_token)}
+                      >
+                        <IconCopy size={13} />
+                        {copiedField === "token" ? "Скопійовано" : "Копіювати ключ"}
+                      </button>
+                    </div>
+                  )}
                   <div style={{ fontSize: 12, color: "var(--muted)" }}>
                     Синхронізованих хостів: {account.synced_peers}
                   </div>
