@@ -272,6 +272,22 @@ impl NatmuxEndpoint {
         addr: impl Into<EndpointAddr>,
         timeout: Duration,
     ) -> Result<NatmuxConnection, NetError> {
+        let mut addr: EndpointAddr = addr.into();
+        if addr.id != self.endpoint.id() {
+            let local_ips: std::collections::HashSet<std::net::IpAddr> =
+                self.endpoint.addr().ip_addrs().map(|s| s.ip()).collect();
+            if !local_ips.is_empty() {
+                addr = EndpointAddr::from_parts(
+                    addr.id,
+                    addr.addrs.into_iter().filter(|tr| match tr {
+                        iroh::TransportAddr::Ip(sock) => {
+                            sock.ip().is_loopback() || !local_ips.contains(&sock.ip())
+                        }
+                        _ => true,
+                    }),
+                );
+            }
+        }
         let conn = tokio::time::timeout(timeout, self.endpoint.connect(addr, &self.alpn))
             .await
             .map_err(|_| NetError::Timeout(timeout))??;
