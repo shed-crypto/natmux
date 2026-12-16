@@ -16,10 +16,10 @@ pub const AUTO_HIGH_MOTION_FRACTION: f32 = 0.40;
 pub const AUTO_WINDOW_FRAMES: usize = 30;
 
 /// Minimum high-motion frames inside the 30-frame window to switch `crisp` -> `smooth`.
-pub const AUTO_HIGH_MOTION_COUNT: usize = 20;
+pub const AUTO_HIGH_MOTION_COUNT: usize = 10;
 
 /// Static idle duration in `smooth` before emitting a lossless settle frame and switching to `crisp`.
-pub const AUTO_IDLE_SETTLE_DELAY: Duration = Duration::from_millis(300);
+pub const AUTO_IDLE_SETTLE_DELAY: Duration = Duration::from_millis(1500);
 
 /// Maximum frames per second for `crisp` tile encoding.
 pub const CRISP_MAX_FPS: u32 = 30;
@@ -399,12 +399,12 @@ mod tests {
     }
 
     #[test]
-    fn auto_mode_switches_to_smooth_on_motion_and_settles_to_crisp_after_300ms() {
+    fn auto_mode_switches_to_smooth_on_motion_and_settles_to_crisp_after_1500ms() {
         let t0 = Instant::now();
         let mut ctrl = AutoModeController::new(ScreenMode::Auto, t0);
         assert_eq!(ctrl.active(), ActiveCodec::Crisp);
 
-        // 20 frames with >40% changed within 30 frames -> Smooth + force_idr
+        // 10 frames with >40% changed within 30 frames -> Smooth + force_idr
         let mut promoted = false;
         for i in 0..30 {
             let d = ctrl.evaluate(0.55, true, t0 + Duration::from_millis(i * 16));
@@ -420,13 +420,13 @@ mod tests {
         let d_busy = ctrl.evaluate(1.0, true, t0 + Duration::from_millis(500));
         assert_eq!(d_busy.codec, ActiveCodec::Smooth);
 
-        // Idle for 200ms -> still Smooth
-        let d_200 = ctrl.evaluate(0.0, false, t0 + Duration::from_millis(700));
-        assert_eq!(d_200.codec, ActiveCodec::Smooth);
+        // Idle for 700ms -> still Smooth
+        let d_700 = ctrl.evaluate(0.0, false, t0 + Duration::from_millis(1200));
+        assert_eq!(d_700.codec, ActiveCodec::Smooth);
 
-        // Idle for >=300ms -> Crisp + force_full_crisp
-        let d_300 = ctrl.evaluate(0.0, false, t0 + Duration::from_millis(810));
-        assert_eq!(d_300.codec, ActiveCodec::Crisp);
-        assert!(d_300.force_full_crisp);
+        // Idle for >=1500ms -> Crisp + force_full_crisp
+        let d_1500 = ctrl.evaluate(0.0, false, t0 + Duration::from_millis(2050));
+        assert_eq!(d_1500.codec, ActiveCodec::Crisp);
+        assert!(d_1500.force_full_crisp);
     }
 }

@@ -140,6 +140,15 @@ impl HostRuntime {
         let clipboard = ClipboardSubsystem::new();
         let target_binary = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("natmux"));
         cleanup_upgrade_artifacts(&target_binary);
+        // On Windows the `.updater.exe` process may still be exiting/verifying health for a few
+        // seconds after spawning us, so retry cleanup shortly after startup.
+        let cleanup_bin = target_binary.clone();
+        tokio::spawn(async move {
+            for delay in [1_u64, 3, 8] {
+                tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+                cleanup_upgrade_artifacts(&cleanup_bin);
+            }
+        });
         let upgrade = UpgradeManager::new(
             target_binary,
             state.paths.dir().to_path_buf(),
@@ -290,10 +299,14 @@ impl HostRuntime {
 
         let _tray = if self.enable_tray {
             let screen_for_tray = self.screen.clone();
+            let shutdown_for_tray = self.shutdown_tx.clone();
             Some(HostTrayHandle::spawn(
                 Arc::clone(&self.confirm),
                 self.screen.active_label_handle(),
                 Arc::new(move || screen_for_tray.disconnect_active()),
+                Arc::new(move || {
+                    let _ = shutdown_for_tray.send(true);
+                }),
                 self.shutdown_rx.clone(),
             ))
         } else {
@@ -404,13 +417,13 @@ impl HostRuntime {
 
         let _ = self.shutdown_tx.send(true);
         self.pty.registry().shutdown_all();
-        self.endpoint.close().await;
-
         if let Some(handle) = ipc_task {
-            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+            let _ = tokio::time::timeout(Duration::from_millis(500), handle).await;
         }
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.endpoint.close()).await;
+
         for handle in conn_tasks {
-            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+            let _ = tokio::time::timeout(Duration::from_millis(500), handle).await;
         }
 
         info!("natmux host runtime stopped");

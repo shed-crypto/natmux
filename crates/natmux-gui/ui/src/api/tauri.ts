@@ -25,6 +25,10 @@ export interface PeerStatus {
   remote_addr: string | null;
   rtt_ms: number | null;
   host_name: string | null;
+  host_version: string | null;
+  upgrade_sent_bytes: number | null;
+  upgrade_total_bytes: number | null;
+  upgrade_stage: string | null;
 }
 
 export interface AccountStatus {
@@ -139,6 +143,8 @@ export interface HostPtyEvent {
 
 export interface HostOverview {
   running: boolean;
+  endpoint_id: string | null;
+  autostart_enabled: boolean;
   peers: HostPeer[];
   sessions: RemoteSession[];
   pending_confirmations: PendingConfirmation[];
@@ -255,6 +261,16 @@ export const api = {
     ),
 
   hostOverview: (afterPtySeq: number) => invoke<HostOverview>("host_overview", { afterPtySeq }),
+  hostStart: () => invoke<void>("host_start_cmd"),
+  hostStop: () => invoke<void>("host_stop_cmd"),
+  hostSetAutostart: (enabled: boolean) => invoke<void>("host_set_autostart_cmd", { enabled }),
+  openSessionWindow: (host: string) => invoke<void>("open_session_window", { host }),
+  fitSessionWindowAspect: (width: number, height: number) =>
+    invoke<void>("fit_session_window_aspect", { width, height }),
+  focusMainWindow: () => invoke<void>("focus_main_window"),
+  setWindowTheme: (theme: "dark" | "light") => invoke<void>("set_window_theme", { theme }),
+  onSessionOpenHost: (cb: (host: string) => void) =>
+    listen<string>("session-open-host", (ev) => cb(ev.payload)),
   hostPairTicket: (role: string, ttlSecs?: number) =>
     invoke<HostTicket>("host_pair_ticket", { role, ttlSecs: ttlSecs ?? null }),
   hostRespondConfirmation: (id: string, allow: boolean) =>

@@ -8,6 +8,8 @@ use crate::confirm::ConfirmationGate;
 
 /// Callback invoked when the tray user clicks "Disconnect screen".
 pub type DisconnectScreenFn = Arc<dyn Fn() + Send + Sync>;
+/// Callback invoked when the tray user clicks "Stop host".
+pub type StopHostFn = Arc<dyn Fn() + Send + Sync>;
 
 /// Handle to stop and join the host system tray thread cleanly.
 #[derive(Debug)]
@@ -25,15 +27,28 @@ impl HostTrayHandle {
         gate: Arc<ConfirmationGate>,
         active_screen_label: Arc<std::sync::Mutex<Option<String>>>,
         on_disconnect_screen: DisconnectScreenFn,
+        on_stop_host: StopHostFn,
         shutdown: watch::Receiver<bool>,
     ) -> Self {
         #[cfg(windows)]
         {
-            win::spawn_tray(gate, active_screen_label, on_disconnect_screen, shutdown)
+            win::spawn_tray(
+                gate,
+                active_screen_label,
+                on_disconnect_screen,
+                on_stop_host,
+                shutdown,
+            )
         }
         #[cfg(not(windows))]
         {
-            let _ = (gate, active_screen_label, on_disconnect_screen, shutdown);
+            let _ = (
+                gate,
+                active_screen_label,
+                on_disconnect_screen,
+                on_stop_host,
+                shutdown,
+            );
             Self {}
         }
     }
@@ -70,15 +85,15 @@ mod win {
         NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-        DispatchMessageW, GetCursorPos, GetMessageW, IDI_APPLICATION, IDYES, LoadIconW,
-        MB_ICONQUESTION, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MF_GRAYED, MF_STRING, MSG,
-        MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
-        TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage, WM_APP, WM_COMMAND,
-        WM_DESTROY, WM_RBUTTONUP, WNDCLASSW,
+        AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
+        DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, HICON,
+        IDI_APPLICATION, IDYES, LoadIconW, MB_ICONQUESTION, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO,
+        MF_GRAYED, MF_STRING, MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW,
+        SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage,
+        WM_APP, WM_COMMAND, WM_DESTROY, WM_RBUTTONUP, WNDCLASSW,
     };
 
-    use super::{DisconnectScreenFn, HostTrayHandle};
+    use super::{DisconnectScreenFn, HostTrayHandle, StopHostFn};
     use crate::confirm::ConfirmationGate;
 
     const WM_TRAY_ICON: u32 = WM_APP + 1;
@@ -86,11 +101,13 @@ mod win {
     const WM_SHUTDOWN_TRAY: u32 = WM_APP + 3;
 
     const CMD_DISCONNECT_SCREEN: usize = 1001;
+    const CMD_STOP_HOST: usize = 1002;
 
     struct TrayContext {
         gate: Arc<ConfirmationGate>,
         active_screen_label: Arc<Mutex<Option<String>>>,
         on_disconnect_screen: DisconnectScreenFn,
+        on_stop_host: StopHostFn,
         prompted_ids: Mutex<HashSet<String>>,
     }
 
@@ -98,6 +115,7 @@ mod win {
         gate: Arc<ConfirmationGate>,
         active_screen_label: Arc<Mutex<Option<String>>>,
         on_disconnect_screen: DisconnectScreenFn,
+        on_stop_host: StopHostFn,
         mut shutdown: watch::Receiver<bool>,
     ) -> HostTrayHandle {
         let hwnd_slot = Arc::new(AtomicUsize::new(0));
@@ -116,19 +134,26 @@ mod win {
                     gate: gate_for_thread,
                     active_screen_label,
                     on_disconnect_screen,
+                    on_stop_host,
                     prompted_ids: Mutex::new(HashSet::new()),
                 });
                 let ctx_ptr = Box::into_raw(ctx);
 
                 let hinstance = unsafe { GetModuleHandleW(ptr::null()) };
                 let class_name = to_wide("NatMuxHostTrayClass");
+                let custom_icon = create_natmux_tray_icon(hinstance);
+                let icon_handle = if !custom_icon.is_null() {
+                    custom_icon
+                } else {
+                    unsafe { LoadIconW(ptr::null_mut(), IDI_APPLICATION) }
+                };
                 let wc = WNDCLASSW {
                     style: 0,
                     lpfnWndProc: Some(tray_wnd_proc),
                     cbClsExtra: 0,
                     cbWndExtra: 0,
                     hInstance: hinstance,
-                    hIcon: unsafe { LoadIconW(ptr::null_mut(), IDI_APPLICATION) },
+                    hIcon: icon_handle,
                     hCursor: ptr::null_mut(),
                     hbrBackground: ptr::null_mut(),
                     lpszMenuName: ptr::null(),
@@ -174,7 +199,7 @@ mod win {
                 nid.uID = 1;
                 nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
                 nid.uCallbackMessage = WM_TRAY_ICON;
-                nid.hIcon = unsafe { LoadIconW(ptr::null_mut(), IDI_APPLICATION) };
+                nid.hIcon = icon_handle;
                 let tip = to_wide("natmux host");
                 let copy_len = tip.len().min(nid.szTip.len());
                 nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
@@ -190,6 +215,9 @@ mod win {
 
                 unsafe {
                     Shell_NotifyIconW(NIM_DELETE, &nid);
+                    if !custom_icon.is_null() {
+                        DestroyIcon(custom_icon);
+                    }
                     drop(Box::from_raw(ctx_ptr));
                 }
             })
@@ -272,8 +300,11 @@ mod win {
                 0
             }
             WM_COMMAND => {
-                if (wparam & 0xFFFF) == CMD_DISCONNECT_SCREEN {
+                let cmd_id = wparam & 0xFFFF;
+                if cmd_id == CMD_DISCONNECT_SCREEN {
                     (ctx.on_disconnect_screen)();
+                } else if cmd_id == CMD_STOP_HOST {
+                    (ctx.on_stop_host)();
                 }
                 0
             }
@@ -318,6 +349,10 @@ mod win {
         } else {
             let idle_text = to_wide("natmux host: idle");
             unsafe { AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, idle_text.as_ptr()) };
+        }
+        let stop_text = to_wide("Stop host (Exit)");
+        unsafe {
+            AppendMenuW(menu, MF_STRING, CMD_STOP_HOST, stop_text.as_ptr());
         }
 
         let mut pt = POINT { x: 0, y: 0 };
@@ -376,6 +411,64 @@ mod win {
                 )
             };
             ctx.gate.respond(&item.id, res == IDYES);
+        }
+    }
+
+    fn create_natmux_tray_icon(hinstance: windows_sys::Win32::Foundation::HINSTANCE) -> HICON {
+        const SZ: usize = 32;
+        let mut bgra = [0u8; SZ * SZ * 4];
+        let set_px = |buf: &mut [u8], x: usize, y: usize, b: u8, g: u8, r: u8, a: u8| {
+            let i = (y * SZ + x) * 4;
+            buf[i] = b;
+            buf[i + 1] = g;
+            buf[i + 2] = r;
+            buf[i + 3] = a;
+        };
+        for y in 2..30 {
+            for x in 2..30 {
+                let border = x == 2 || x == 29 || y == 2 || y == 29;
+                if border {
+                    set_px(&mut bgra, x, y, 68, 68, 68, 255);
+                } else {
+                    set_px(&mut bgra, x, y, 32, 32, 32, 255);
+                }
+            }
+        }
+        // Back screen frame (#0078d4 -> BGR: 212, 120, 0)
+        for y in 6..20 {
+            for x in 10..26 {
+                if !(8..18).contains(&y) || !(12..24).contains(&x) {
+                    set_px(&mut bgra, x, y, 212, 120, 0, 255);
+                }
+            }
+        }
+        // Front screen frame (#eeeeee)
+        for y in 12..26 {
+            for x in 6..22 {
+                if (14..24).contains(&y) && (8..20).contains(&x) {
+                    set_px(&mut bgra, x, y, 32, 32, 32, 255);
+                } else {
+                    set_px(&mut bgra, x, y, 238, 238, 238, 255);
+                }
+            }
+        }
+        // Top accent bar inside front frame (#0078d4)
+        for y in 14..16 {
+            for x in 8..20 {
+                set_px(&mut bgra, x, y, 212, 120, 0, 255);
+            }
+        }
+        let and_mask = [0u8; (SZ * SZ) / 8];
+        unsafe {
+            CreateIcon(
+                hinstance,
+                SZ as i32,
+                SZ as i32,
+                1,
+                32,
+                and_mask.as_ptr(),
+                bgra.as_ptr(),
+            )
         }
     }
 

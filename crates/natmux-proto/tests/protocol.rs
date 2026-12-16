@@ -587,6 +587,10 @@ fn local_ipc_requests_and_responses_roundtrip() {
                 rtt_ms: Some(3),
                 relay_url: Some("https://relay.example.com".to_owned()),
                 direct_addrs: vec!["192.168.1.42:47800".to_owned()],
+                host_version: Some("0.4.0".to_owned()),
+                upgrade_sent_bytes: None,
+                upgrade_total_bytes: None,
+                upgrade_stage: None,
             }),
         })),
         LocalResponse::new(local_response::Kind::Peers(ListPeersResponse {

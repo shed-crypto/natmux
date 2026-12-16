@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-const MIN_BITRATE_BPS: u32 = 1_000_000;
+const MIN_BITRATE_BPS: u32 = 250_000;
 const MAX_BITRATE_BPS: u32 = 30_000_000;
 const BASE_1080P_BITRATE_BPS: u64 = 8_000_000;
 /// Starting bitrate at 1080p on a direct (non-relay) path; adaptive control lowers it on pressure.
@@ -46,7 +46,7 @@ pub struct BitrateController {
 }
 
 impl BitrateController {
-    /// Computes initial bitrate scaled by pixel count (`8 Mbps` at `1920x1080`) within `[1, 30] Mbps`
+    /// Computes initial bitrate scaled by pixel count (`8 Mbps` at `1920x1080`) within `[0.25, 30] Mbps`
     /// and capped at `relay_max_mbps` when connected via relay.
     #[must_use]
     pub fn new(width: u32, height: u32, is_relay: bool, relay_max_mbps: u32) -> Self {

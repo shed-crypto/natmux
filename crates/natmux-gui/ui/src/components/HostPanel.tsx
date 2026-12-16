@@ -33,6 +33,7 @@ export function HostPanel() {
   const [qrUrl, setQrUrl] = useState<string | null>(null);
   const [role, setRole] = useState("terminal");
   const [password, setPassword] = useState("");
+  const [hostBusy, setHostBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
   const [mirrorTabs, setMirrorTabs] = useState<MirrorTab[]>([]);
   const [activeSid, setActiveSid] = useState<string | null>(null);
@@ -128,14 +129,104 @@ export function HostPanel() {
 
   if (!overview?.running) {
     return (
-      <div className="card">
-        Локальний хост-процес (`natmux host`) не запущено. Запусти `natmux host start`, щоб керувати підключеннями, QR-тікетами та переглядати дзеркало PTY.
+      <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10, maxWidth: 560 }}>
+        <strong>Локальний хост вимкнено</strong>
+        <div style={{ fontSize: 12, color: "var(--muted)" }}>
+          Увімкніть хост в один клік, щоб цей ПК приймав вхідні підключення, генерував QR-тікети та задавав пароль.
+        </div>
+        {overview?.endpoint_id && (
+          <div className="row">
+            <span className="badge" style={{ fontFamily: "monospace", fontSize: 11 }}>
+              ID: {overview.endpoint_id.slice(0, 16)}…
+            </span>
+            <button
+              className="btn"
+              onClick={() => void navigator.clipboard.writeText(overview.endpoint_id!)}
+            >
+              Копіювати EndpointId
+            </button>
+          </div>
+        )}
+        <div className="row">
+          <button
+            className="btn primary"
+            disabled={hostBusy}
+            onClick={async () => {
+              setHostBusy(true);
+              try {
+                await api.hostStart();
+                setOverview(await api.hostOverview(afterSeqRef.current));
+              } finally {
+                setHostBusy(false);
+              }
+            }}
+          >
+            {hostBusy ? "Запуск..." : "Увімкнути хост"}
+          </button>
+          <label className="row" style={{ fontSize: 12, gap: 6, cursor: "pointer" }}>
+            <input
+              type="checkbox"
+              checked={Boolean(overview?.autostart_enabled)}
+              onChange={(e) => void api.hostSetAutostart(e.target.checked)}
+            />
+            Автозапуск при вході в ОС
+          </label>
+        </div>
       </div>
     );
   }
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 10, flex: 1, minHeight: 0 }}>
+      <div className="row card" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+        <div className="row" style={{ gap: 8 }}>
+          <span className="badge ok">Хост активний</span>
+          {overview.endpoint_id && (
+            <>
+              <span className="badge" style={{ fontFamily: "monospace", fontSize: 11 }}>
+                {overview.endpoint_id.slice(0, 16)}…
+              </span>
+              <button
+                className="btn"
+                onClick={() => {
+                  void navigator.clipboard.writeText(overview.endpoint_id!);
+                  setMsg("EndpointId скопійовано");
+                }}
+              >
+                Копіювати ID
+              </button>
+            </>
+          )}
+        </div>
+        <div className="row" style={{ gap: 8 }}>
+          <label className="row" style={{ fontSize: 12, gap: 5, cursor: "pointer" }}>
+            <input
+              type="checkbox"
+              checked={overview.autostart_enabled}
+              onChange={async (e) => {
+                await api.hostSetAutostart(e.target.checked);
+                setOverview(await api.hostOverview(afterSeqRef.current));
+              }}
+            />
+            Автозапуск
+          </label>
+          <button
+            className="btn danger"
+            disabled={hostBusy}
+            onClick={async () => {
+              setHostBusy(true);
+              try {
+                await api.hostStop();
+                setOverview(await api.hostOverview(afterSeqRef.current));
+              } finally {
+                setHostBusy(false);
+              }
+            }}
+          >
+            Зупинити хост
+          </button>
+        </div>
+      </div>
       <div className="row card">
         <select className="select" value={role} onChange={(e) => setRole(e.target.value)}>
           <option value="view">view</option>

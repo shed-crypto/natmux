@@ -33,13 +33,14 @@ function decodeBase64Bytes(b64: string): Uint8Array {
 export function TerminalTabs({ targetHost }: Props) {
   const [tabs, setTabs] = useState<TabEntry[]>([]);
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
-  const [shell, setShell] = useState("default");
+  const [shell, setShell] = useState("powershell");
   const [detached, setDetached] = useState<RemoteSession[]>([]);
   const [error, setError] = useState<string | null>(null);
 
   const containerRef = useRef<HTMLDivElement>(null);
   const tabsRef = useRef<TabEntry[]>([]);
   tabsRef.current = tabs;
+  const pendingOutputRef = useRef<Map<string, PtyOutputEvent[]>>(new Map());
 
   const refreshSessions = async () => {
     try {
@@ -54,7 +55,12 @@ export function TerminalTabs({ targetHost }: Props) {
     void refreshSessions();
     const unlistenProm = api.onPtyOutput((ev: PtyOutputEvent) => {
       const tab = tabsRef.current.find((t) => t.tabId === ev.tab_id);
-      if (!tab) return;
+      if (!tab) {
+        const q = pendingOutputRef.current.get(ev.tab_id) ?? [];
+        q.push(ev);
+        pendingOutputRef.current.set(ev.tab_id, q);
+        return;
+      }
       if (ev.data_base64) {
         tab.term.write(decodeBase64Bytes(ev.data_base64));
       }
@@ -74,11 +80,16 @@ export function TerminalTabs({ targetHost }: Props) {
     hostEl.innerHTML = "";
     if (!active) return;
 
-    const inner = document.createElement("div");
-    inner.style.width = "100%";
-    inner.style.height = "100%";
-    hostEl.appendChild(inner);
-    active.term.open(inner);
+    if (active.term.element) {
+      const wrapper = active.term.element.parentElement ?? active.term.element;
+      hostEl.appendChild(wrapper);
+    } else {
+      const inner = document.createElement("div");
+      inner.style.width = "100%";
+      inner.style.height = "100%";
+      hostEl.appendChild(inner);
+      active.term.open(inner);
+    }
     active.fit.fit();
     active.term.focus();
 
@@ -121,6 +132,18 @@ export function TerminalTabs({ targetHost }: Props) {
         term,
         fit,
       };
+      tabsRef.current = [...tabsRef.current, entry];
+      if (opened.snapshot_base64) {
+        term.write(decodeBase64Bytes(opened.snapshot_base64));
+      }
+      const queued = pendingOutputRef.current.get(opened.tab_id);
+      if (queued) {
+        pendingOutputRef.current.delete(opened.tab_id);
+        for (const ev of queued) {
+          if (ev.data_base64) term.write(decodeBase64Bytes(ev.data_base64));
+          if (ev.exited_code !== null) term.writeln(`\r\n[process exited with code ${ev.exited_code}]`);
+        }
+      }
       setTabs((prev) => [...prev, entry]);
       setActiveTabId(entry.tabId);
       await refreshSessions();
@@ -153,10 +176,9 @@ export function TerminalTabs({ targetHost }: Props) {
     <>
       <div className="row card">
         <select className="select" value={shell} onChange={(e) => setShell(e.target.value)}>
-          <option value="default">default</option>
-          <option value="pwsh">pwsh</option>
           <option value="powershell">powershell</option>
           <option value="cmd">cmd</option>
+          <option value="pwsh">pwsh</option>
           <option value="wsl">wsl</option>
           <option value="sh">sh</option>
         </select>

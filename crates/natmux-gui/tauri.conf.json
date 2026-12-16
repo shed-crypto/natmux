@@ -13,10 +13,11 @@
     "windows": [
       {
         "title": "natmux",
-        "width": 1280,
-        "height": 820,
-        "minWidth": 900,
-        "minHeight": 600
+        "width": 780,
+        "height": 540,
+        "minWidth": 660,
+        "minHeight": 460,
+        "center": true
       }
     ],
     "security": {
@@ -24,6 +25,11 @@
     }
   },
   "bundle": {
-    "active": false
+    "active": false,
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/icon.ico"
+    ]
   }
 }

@@ -11,7 +11,8 @@ use natmux_client::{
     CopyOptions, cp_download, cp_upload, remote_ls, remote_mkdir, remote_remove, remote_rename,
 };
 use natmux_host::{
-    host_attach_pty, host_list_sessions, host_pair, host_peers_list, host_pending_confirmations,
+    host_attach_pty, host_is_running, host_list_sessions, host_pair, host_peers_list,
+    host_pending_confirmations,
     host_pty_events, host_respond_confirmation, host_revoke_peer, host_set_password,
 };
 use natmux_proto::Role;
@@ -60,6 +61,10 @@ pub struct PeerStatusDto {
     pub remote_addr: Option<String>,
     pub rtt_ms: Option<f64>,
     pub host_name: Option<String>,
+    pub host_version: Option<String>,
+    pub upgrade_sent_bytes: Option<u64>,
+    pub upgrade_total_bytes: Option<u64>,
+    pub upgrade_stage: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -197,6 +202,8 @@ pub struct HostPtyEventDto {
 #[derive(Debug, Serialize)]
 pub struct HostOverviewDto {
     pub running: bool,
+    pub endpoint_id: Option<String>,
+    pub autostart_enabled: bool,
     pub peers: Vec<HostPeerDto>,
     pub sessions: Vec<RemoteSessionDto>,
     pub pending_confirmations: Vec<PendingConfirmationDto>,
@@ -254,6 +261,10 @@ pub async fn peer_status(
             remote_addr: None,
             rtt_ms: None,
             host_name: None,
+            host_version: None,
+            upgrade_sent_bytes: None,
+            upgrade_total_bytes: None,
+            upgrade_stage: None,
         });
     };
     Ok(PeerStatusDto {
@@ -262,6 +273,10 @@ pub async fn peer_status(
         remote_addr: peer.direct_addrs.into_iter().next().or(peer.relay_url),
         rtt_ms: peer.rtt_ms.map(|v| v as f64),
         host_name: Some(peer.name),
+        host_version: peer.host_version,
+        upgrade_sent_bytes: peer.upgrade_sent_bytes,
+        upgrade_total_bytes: peer.upgrade_total_bytes,
+        upgrade_stage: peer.upgrade_stage,
     })
 }
 
@@ -403,6 +418,7 @@ pub async fn list_screen_sources(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn start_screen_session(
     app: AppHandle,
     state: State<'_, GuiState>,
@@ -936,7 +952,7 @@ pub async fn open_remote_pty(
         attach_session_id: attach_session_id.filter(|s| !s.trim().is_empty()),
         read_only: false,
     };
-    let (_, mut stream) = client
+    let (accepted, mut stream) = client
         .open_stream(&target_host, StreamType::Pty, open.encode_to_vec())
         .await
         .map_err(err_str)?;
@@ -946,57 +962,114 @@ pub async fn open_remote_pty(
         .await
         .map_err(err_str)?
         .ok_or_else(|| "PTY stream closed before accept".to_owned())?;
+    let mut snapshot_base64 = None;
+    let mut initial_has_dsr = false;
     let session_id = match PtyFrame::from_raw(first_raw).map_err(err_str)? {
         PtyFrame::Accepted(acc) => acc.detail,
+        PtyFrame::Snapshot(snap) => {
+            snapshot_base64 = Some(STANDARD.encode(&snap.screen_ansi));
+            if accepted.detail.is_empty() {
+                "pty".to_owned()
+            } else {
+                accepted.detail
+            }
+        }
+        PtyFrame::Data(bytes) => {
+            initial_has_dsr = bytes.windows(4).any(|w| w == b"\x1b[6n");
+            snapshot_base64 = Some(STANDARD.encode(&bytes));
+            if accepted.detail.is_empty() {
+                "pty".to_owned()
+            } else {
+                accepted.detail
+            }
+        }
         PtyFrame::Rejected(rej) => return Err(rej.message),
         other => return Err(format!("unexpected PTY frame: {other:?}")),
     };
 
     let tab_id = state.next_tab_id();
-    let (send, mut recv) = stream.into_split();
-    state.remote_ptys.lock().await.insert(tab_id.clone(), send);
+    let (mut send, mut recv) = stream.into_split();
+    let (tx, mut rx) = mpsc::channel::<PtyFrame>(64);
+    state.remote_ptys.lock().await.insert(tab_id.clone(), tx);
 
     let tab_ev = tab_id.clone();
     let app_ev = app.clone();
     tokio::spawn(async move {
-        while let Ok(Some(raw)) = recv.recv_raw().await {
-            let Ok(frame) = PtyFrame::from_raw(raw) else {
-                break;
-            };
-            match frame {
-                PtyFrame::Data(bytes) => {
-                    let _ = app_ev.emit(
-                        "pty-output",
-                        PtyOutputPayload {
-                            tab_id: tab_ev.clone(),
-                            data_base64: STANDARD.encode(&bytes),
-                            exited_code: None,
-                        },
-                    );
+        let mut dsr_replied = initial_has_dsr;
+        if initial_has_dsr
+            && let Ok(reply) = PtyFrame::Data(Bytes::from_static(b"\x1b[1;1R")).encode_to_bytes()
+        {
+            let _ = send.send_encoded(&reply).await;
+        }
+        loop {
+            tokio::select! {
+                biased;
+                maybe_out = rx.recv() => {
+                    let Some(frame) = maybe_out else {
+                        break;
+                    };
+                    let is_end = matches!(frame, PtyFrame::Detach | PtyFrame::Close);
+                    if let Ok(encoded) = frame.encode_to_bytes()
+                        && send.send_encoded(&encoded).await.is_err()
+                    {
+                        break;
+                    }
+                    if is_end {
+                        let _ = send.finish().await;
+                        break;
+                    }
                 }
-                PtyFrame::Snapshot(snap) => {
-                    let _ = app_ev.emit(
-                        "pty-output",
-                        PtyOutputPayload {
-                            tab_id: tab_ev.clone(),
-                            data_base64: STANDARD.encode(&snap.screen_ansi),
-                            exited_code: None,
-                        },
-                    );
+                recv_res = recv.recv_raw() => {
+                    match recv_res {
+                        Ok(Some(raw)) => {
+                            let Ok(frame) = PtyFrame::from_raw(raw) else {
+                                break;
+                            };
+                            match frame {
+                                PtyFrame::Data(bytes) => {
+                                    if !dsr_replied && bytes.windows(4).any(|w| w == b"\x1b[6n") {
+                                        if let Ok(reply) = PtyFrame::Data(Bytes::from_static(b"\x1b[1;1R")).encode_to_bytes() {
+                                            let _ = send.send_encoded(&reply).await;
+                                        }
+                                        dsr_replied = true;
+                                    }
+                                    let _ = app_ev.emit(
+                                        "pty-output",
+                                        PtyOutputPayload {
+                                            tab_id: tab_ev.clone(),
+                                            data_base64: STANDARD.encode(&bytes),
+                                            exited_code: None,
+                                        },
+                                    );
+                                }
+                                PtyFrame::Snapshot(snap) => {
+                                    let _ = app_ev.emit(
+                                        "pty-output",
+                                        PtyOutputPayload {
+                                            tab_id: tab_ev.clone(),
+                                            data_base64: STANDARD.encode(&snap.screen_ansi),
+                                            exited_code: None,
+                                        },
+                                    );
+                                }
+                                PtyFrame::Exit(exit) => {
+                                    let _ = app_ev.emit(
+                                        "pty-output",
+                                        PtyOutputPayload {
+                                            tab_id: tab_ev.clone(),
+                                            data_base64: String::new(),
+                                            exited_code: Some(exit.code),
+                                        },
+                                    );
+                                    break;
+                                }
+                                PtyFrame::Close => break,
+                                _ => {}
+                            }
+                        }
+                        Ok(None) | Err(_) => break,
+                    }
                 }
-                PtyFrame::Exit(exit) => {
-                    let _ = app_ev.emit(
-                        "pty-output",
-                        PtyOutputPayload {
-                            tab_id: tab_ev.clone(),
-                            data_base64: String::new(),
-                            exited_code: Some(exit.code),
-                        },
-                    );
-                    break;
-                }
-                PtyFrame::Close => break,
-                _ => {}
             }
         }
     });
@@ -1004,7 +1077,7 @@ pub async fn open_remote_pty(
     Ok(OpenedPtyDto {
         tab_id,
         session_id,
-        snapshot_base64: None,
+        snapshot_base64,
     })
 }
 
@@ -1015,12 +1088,11 @@ pub async fn pty_write(
     data_base64: String,
 ) -> Result<(), String> {
     let bytes = STANDARD.decode(data_base64).map_err(err_str)?;
-    let frame = PtyFrame::Data(Bytes::from(bytes))
-        .encode_to_bytes()
-        .map_err(err_str)?;
-    let mut guard = state.remote_ptys.lock().await;
-    if let Some(send) = guard.get_mut(&tab_id) {
-        send.send_encoded(&frame).await.map_err(err_str)?;
+    let tx = state.remote_ptys.lock().await.get(&tab_id).cloned();
+    if let Some(tx) = tx {
+        tx.send(PtyFrame::Data(Bytes::from(bytes)))
+            .await
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -1032,32 +1104,27 @@ pub async fn pty_resize(
     cols: u32,
     rows: u32,
 ) -> Result<(), String> {
-    let frame = PtyFrame::Resize(PtyResize { cols, rows })
-        .encode_to_bytes()
-        .map_err(err_str)?;
-    let mut guard = state.remote_ptys.lock().await;
-    if let Some(send) = guard.get_mut(&tab_id) {
-        send.send_encoded(&frame).await.map_err(err_str)?;
+    let tx = state.remote_ptys.lock().await.get(&tab_id).cloned();
+    if let Some(tx) = tx {
+        tx.send(PtyFrame::Resize(PtyResize { cols, rows }))
+            .await
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
 
 #[tauri::command]
 pub async fn pty_detach(state: State<'_, GuiState>, tab_id: String) -> Result<(), String> {
-    if let Some(mut send) = state.remote_ptys.lock().await.remove(&tab_id) {
-        let frame = PtyFrame::Detach.encode_to_bytes().map_err(err_str)?;
-        let _ = send.send_encoded(&frame).await;
-        let _ = send.finish().await;
+    if let Some(tx) = state.remote_ptys.lock().await.remove(&tab_id) {
+        let _ = tx.send(PtyFrame::Detach).await;
     }
     Ok(())
 }
 
 #[tauri::command]
 pub async fn pty_close(state: State<'_, GuiState>, tab_id: String) -> Result<(), String> {
-    if let Some(mut send) = state.remote_ptys.lock().await.remove(&tab_id) {
-        let frame = PtyFrame::Close.encode_to_bytes().map_err(err_str)?;
-        let _ = send.send_encoded(&frame).await;
-        let _ = send.finish().await;
+    if let Some(tx) = state.remote_ptys.lock().await.remove(&tab_id) {
+        let _ = tx.send(PtyFrame::Close).await;
     }
     Ok(())
 }
@@ -1220,15 +1287,25 @@ pub async fn host_overview(
     state: State<'_, GuiState>,
     after_pty_seq: u64,
 ) -> Result<HostOverviewDto, String> {
-    let Ok(peers_resp) = host_peers_list(&state.paths).await else {
+    let autostart_enabled = natmux_host::AutostartTarget::default_for_os()
+        .and_then(|t| natmux_host::is_autostart_enabled(&t))
+        .unwrap_or(false);
+    let local_endpoint_id = natmux_net::init_host_state(&state.paths)
+        .ok()
+        .map(|s| s.secret_key.public().to_string());
+
+    if !host_is_running(&state.paths).await {
         return Ok(HostOverviewDto {
             running: false,
+            endpoint_id: local_endpoint_id,
+            autostart_enabled,
             peers: Vec::new(),
             sessions: Vec::new(),
             pending_confirmations: Vec::new(),
             pty_events: Vec::new(),
         });
-    };
+    }
+    let peers_resp = host_peers_list(&state.paths).await.unwrap_or_default();
     let sessions = host_list_sessions(&state.paths)
         .await
         .map(|s| {
@@ -1287,6 +1364,8 @@ pub async fn host_overview(
 
     Ok(HostOverviewDto {
         running: true,
+        endpoint_id: local_endpoint_id,
+        autostart_enabled,
         peers: peers_resp
             .into_iter()
             .map(|p| HostPeerDto {
@@ -1300,6 +1379,186 @@ pub async fn host_overview(
         pending_confirmations,
         pty_events,
     })
+}
+
+#[tauri::command]
+pub async fn host_start_cmd(state: State<'_, GuiState>) -> Result<(), String> {
+    if host_is_running(&state.paths).await {
+        return Ok(());
+    }
+    let spec = natmux_host::BackgroundSpawnSpec {
+        program: state.daemon_bin.clone(),
+        args: vec![
+            "--config-dir".to_owned(),
+            state.paths.dir().to_string_lossy().into_owned(),
+            "host".to_owned(),
+            "start".to_owned(),
+        ],
+        env: Vec::new(),
+        current_dir: None,
+    };
+    natmux_host::spawn_background(&spec).map_err(err_str)?;
+    for _ in 0..20 {
+        if host_is_running(&state.paths).await {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn host_stop_cmd(state: State<'_, GuiState>) -> Result<(), String> {
+    match natmux_host::host_stop(&state.paths).await {
+        Ok(_) => {}
+        Err(e) => {
+            let msg = err_str(e);
+            if !msg.contains("host is not running") {
+                return Err(msg);
+            }
+        }
+    }
+    for _ in 0..20 {
+        if !host_is_running(&state.paths).await {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn host_set_autostart_cmd(
+    state: State<'_, GuiState>,
+    enabled: bool,
+) -> Result<(), String> {
+    let target = natmux_host::AutostartTarget::default_for_os().map_err(err_str)?;
+    let spec = natmux_host::AutostartSpec {
+        entry_name: "natmux-host".to_owned(),
+        executable: state.daemon_bin.clone(),
+        args: vec![
+            "--config-dir".to_owned(),
+            state.paths.dir().to_string_lossy().into_owned(),
+            "host".to_owned(),
+            "start".to_owned(),
+        ],
+    };
+    if enabled {
+        natmux_host::enable_autostart(&spec, &target).map_err(err_str)?;
+    } else {
+        natmux_host::disable_autostart(&target).map_err(err_str)?;
+    }
+    Ok(())
+}
+
+fn fit_session_window_size(mon_log_w: f64, mon_log_h: f64, aspect_w: f64, aspect_h: f64) -> (f64, f64) {
+    const TOP_CHROME_PX: f64 = 136.0;
+    const SIDE_PAD_PX: f64 = 16.0;
+    let max_h = (mon_log_h * 0.82).clamp(460.0, 720.0);
+    let max_w = (mon_log_w * 0.94).max(720.0);
+    let aspect = (aspect_w / aspect_h.max(1.0)).clamp(0.5, 4.0);
+    let stage_h = (max_h - TOP_CHROME_PX).max(320.0);
+    let ideal_w = stage_h * aspect + SIDE_PAD_PX;
+    if ideal_w > max_w {
+        let clamped_h = ((max_w - SIDE_PAD_PX) / aspect + TOP_CHROME_PX).clamp(460.0, max_h);
+        (max_w, clamped_h)
+    } else {
+        (ideal_w.max(720.0), max_h)
+    }
+}
+
+#[tauri::command]
+pub async fn open_session_window(app: AppHandle, host: String) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("session") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+        let _ = app.emit_to("session", "session-open-host", host);
+        return Ok(());
+    }
+    let encoded: String = host
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect();
+    let url = format!("index.html?window=session&host={encoded}");
+    let (mut win_w, mut win_h) = (984.0_f64, 680.0_f64);
+    if let Ok(Some(mon)) = app.primary_monitor() {
+        let scale = mon.scale_factor().max(1.0);
+        let log_w = mon.size().width as f64 / scale;
+        let log_h = mon.size().height as f64 / scale;
+        (win_w, win_h) = fit_session_window_size(log_w, log_h, 16.0, 9.0);
+    }
+    let mut builder =
+        tauri::WebviewWindowBuilder::new(&app, "session", tauri::WebviewUrl::App(url.into()))
+            .title("natmux — Сесія")
+            .inner_size(win_w, win_h)
+            .min_inner_size(720.0, 460.0)
+            .center();
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon).map_err(err_str)?;
+    }
+    let win = builder.build().map_err(err_str)?;
+    crate::configure_webview_window(&win);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn fit_session_window_aspect(
+    app: AppHandle,
+    width: u32,
+    height: u32,
+) -> Result<(), String> {
+    if width == 0 || height == 0 {
+        return Ok(());
+    }
+    let Some(win) = app.get_webview_window("session") else {
+        return Ok(());
+    };
+    if win.is_maximized().unwrap_or(false) || win.is_fullscreen().unwrap_or(false) {
+        return Ok(());
+    }
+    let mon = win
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| app.primary_monitor().ok().flatten());
+    if let Some(mon) = mon {
+        let scale = mon.scale_factor().max(1.0);
+        let log_w = mon.size().width as f64 / scale;
+        let log_h = mon.size().height as f64 / scale;
+        let (win_w, win_h) = fit_session_window_size(log_w, log_h, width as f64, height as f64);
+        let _ = win.set_size(tauri::LogicalSize::new(win_w, win_h));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn focus_main_window(app: AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_window_theme(app: AppHandle, theme: String) -> Result<(), String> {
+    let target = if theme == "light" {
+        Some(tauri::Theme::Light)
+    } else {
+        Some(tauri::Theme::Dark)
+    };
+    for win in app.webview_windows().values() {
+        let _ = win.set_theme(target);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1486,7 +1745,7 @@ pub async fn upgrade_host(
 ) -> Result<UpgradeHostResult, String> {
     let client = state.ensure_daemon().await?;
     let resp = client
-        .upgrade_host(&host, binary_path, true, 35)
+        .upgrade_host(&host, binary_path, true, 60)
         .await
         .map_err(err_str)?;
     Ok(UpgradeHostResult {
