@@ -418,10 +418,10 @@ function MainLauncherWindow({ theme, toggleTheme }: { theme: ThemeMode; toggleTh
                 try {
                   if (localHostRunning) await api.hostStop();
                   else await api.hostStart();
-                  await refreshLocalHost();
                 } catch (e) {
                   setError(String(e));
                 } finally {
+                  await refreshLocalHost();
                   setLocalHostBusy(false);
                 }
               }}
