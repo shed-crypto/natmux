@@ -33,7 +33,7 @@ function decodeBase64Bytes(b64: string): Uint8Array {
 export function TerminalTabs({ targetHost }: Props) {
   const [tabs, setTabs] = useState<TabEntry[]>([]);
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
-  const [shell, setShell] = useState("default");
+  const [shell, setShell] = useState("powershell");
   const [detached, setDetached] = useState<RemoteSession[]>([]);
   const [error, setError] = useState<string | null>(null);
 
@@ -153,10 +153,9 @@ export function TerminalTabs({ targetHost }: Props) {
     <>
       <div className="row card">
         <select className="select" value={shell} onChange={(e) => setShell(e.target.value)}>
-          <option value="default">default</option>
-          <option value="pwsh">pwsh</option>
           <option value="powershell">powershell</option>
           <option value="cmd">cmd</option>
+          <option value="pwsh">pwsh</option>
           <option value="wsl">wsl</option>
           <option value="sh">sh</option>
         </select>

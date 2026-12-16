@@ -830,11 +830,18 @@ pub fn verify_staged_binary(staged_path: &Path, expected_blake3: &[u8]) -> Resul
     }
     set_executable_permissions(staged_path)?;
 
-    let out = Command::new(staged_path)
+    let mut ver_cmd = Command::new(staged_path);
+    ver_cmd
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        ver_cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let out = ver_cmd
         .output()
         .map_err(|e| format!("preflight --version launch failed: {e}"))?;
     if !out.status.success() {

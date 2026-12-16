@@ -951,7 +951,7 @@ pub async fn open_remote_pty(
         attach_session_id: attach_session_id.filter(|s| !s.trim().is_empty()),
         read_only: false,
     };
-    let (_, mut stream) = client
+    let (accepted, mut stream) = client
         .open_stream(&target_host, StreamType::Pty, open.encode_to_vec())
         .await
         .map_err(err_str)?;
@@ -961,8 +961,25 @@ pub async fn open_remote_pty(
         .await
         .map_err(err_str)?
         .ok_or_else(|| "PTY stream closed before accept".to_owned())?;
+    let mut snapshot_base64 = None;
     let session_id = match PtyFrame::from_raw(first_raw).map_err(err_str)? {
         PtyFrame::Accepted(acc) => acc.detail,
+        PtyFrame::Snapshot(snap) => {
+            snapshot_base64 = Some(STANDARD.encode(&snap.screen_ansi));
+            if accepted.detail.is_empty() {
+                "pty".to_owned()
+            } else {
+                accepted.detail
+            }
+        }
+        PtyFrame::Data(bytes) => {
+            snapshot_base64 = Some(STANDARD.encode(&bytes));
+            if accepted.detail.is_empty() {
+                "pty".to_owned()
+            } else {
+                accepted.detail
+            }
+        }
         PtyFrame::Rejected(rej) => return Err(rej.message),
         other => return Err(format!("unexpected PTY frame: {other:?}")),
     };
@@ -1019,7 +1036,7 @@ pub async fn open_remote_pty(
     Ok(OpenedPtyDto {
         tab_id,
         session_id,
-        snapshot_base64: None,
+        snapshot_base64,
     })
 }
 
@@ -1479,6 +1496,19 @@ pub async fn focus_main_window(app: AppHandle) -> Result<(), String> {
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_window_theme(app: AppHandle, theme: String) -> Result<(), String> {
+    let target = if theme == "light" {
+        Some(tauri::Theme::Light)
+    } else {
+        Some(tauri::Theme::Dark)
+    };
+    for win in app.webview_windows().values() {
+        let _ = win.set_theme(target);
     }
     Ok(())
 }
