@@ -1373,10 +1373,17 @@ pub async fn host_start_cmd(state: State<'_, GuiState>) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn host_stop_cmd(state: State<'_, GuiState>) -> Result<(), String> {
-    natmux_host::host_stop(&state.paths)
-        .await
-        .map(|_| ())
-        .map_err(err_str)
+    match natmux_host::host_stop(&state.paths).await {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            let msg = err_str(e);
+            if msg.contains("host is not running") {
+                Ok(())
+            } else {
+                Err(msg)
+            }
+        }
+    }
 }
 
 #[tauri::command]
