@@ -576,7 +576,23 @@ mod win_session {
             })
             .map_err(|e| HostError::io("spawn screen capture thread", e))?;
 
-        let (enc_w, enc_h, monitor_rect, enc_name) = match init_rx.await {
+        let mut stop_watch = stop_tx.subscribe();
+        tokio::pin!(init_rx);
+        let init_res = loop {
+            if *stop_watch.borrow() {
+                return Ok(());
+            }
+            tokio::select! {
+                biased;
+                _ = stop_watch.changed() => {
+                    if *stop_watch.borrow() {
+                        return Ok(());
+                    }
+                }
+                res = &mut init_rx => break res,
+            }
+        };
+        let (enc_w, enc_h, monitor_rect, enc_name) = match init_res {
             Ok(Ok(info)) => info,
             Ok(Err((code, msg))) => {
                 send_screen_rejected(send, code, msg).await?;
@@ -633,8 +649,10 @@ mod win_session {
         )
         .await?;
 
-        let mut stop_watch = stop_tx.subscribe();
         loop {
+            if *stop_watch.borrow() {
+                break;
+            }
             tokio::select! {
                 biased;
 
@@ -654,10 +672,31 @@ mod win_session {
                         OutgoingVideo::H264(chunk) => VideoFrame::Frame(chunk).encode_to_bytes()?,
                         OutgoingVideo::Tiles(tiles) => VideoFrame::Tiles(tiles).encode_to_bytes()?,
                     };
-                    if let Err(err) = video_send.send_encoded(&bytes).await {
-                        debug!(error = %err, "video stream send failed");
-                        let _ = stop_tx.send(true);
-                        break;
+                    let send_res = tokio::select! {
+                        biased;
+                        changed = stop_watch.changed() => {
+                            if changed.is_err() || *stop_watch.borrow() {
+                                break;
+                            }
+                            Ok(Ok(()))
+                        }
+                        res = tokio::time::timeout(
+                            std::time::Duration::from_secs(3),
+                            video_send.send_encoded(&bytes),
+                        ) => res,
+                    };
+                    match send_res {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => {
+                            debug!(error = %err, "video stream send failed");
+                            let _ = stop_tx.send(true);
+                            break;
+                        }
+                        Err(_) => {
+                            warn!("video stream send timed out; stopping screen session");
+                            let _ = stop_tx.send(true);
+                            break;
+                        }
                     }
                 }
                 Some(ev) = screen_ev_rx.recv() => {
@@ -706,13 +745,20 @@ mod win_session {
             }
         }
 
-        let _ = video_send
-            .send_encoded(&VideoFrame::Close.encode_to_bytes()?)
-            .await;
+        // Bound Close writes so an abruptly disconnected client with a full QUIC send buffer
+        // cannot block SessionCleanup from releasing `self.active`.
+        let close_timeout = std::time::Duration::from_millis(250);
+        let _ = tokio::time::timeout(
+            close_timeout,
+            video_send.send_encoded(&VideoFrame::Close.encode_to_bytes()?),
+        )
+        .await;
         let _ = video_send.finish();
-        let _ = send
-            .send_encoded(&ScreenFrame::Close.encode_to_bytes()?)
-            .await;
+        let _ = tokio::time::timeout(
+            close_timeout,
+            send.send_encoded(&ScreenFrame::Close.encode_to_bytes()?),
+        )
+        .await;
         let _ = send.finish();
         Ok(())
     }
