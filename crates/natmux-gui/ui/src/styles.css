@@ -386,13 +386,17 @@ body,
   position: relative;
   flex: 1;
   min-height: 0;
-  background: #0c0c0c;
+  background: var(--panel-alt);
   border: 1px solid var(--border);
   border-radius: 3px;
   display: flex;
   align-items: center;
   justify-content: center;
   overflow: hidden;
+}
+
+.screen-stage.streaming {
+  background: #0c0c0c;
 }
 
 .screen-canvas {

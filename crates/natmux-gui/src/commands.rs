@@ -1374,16 +1374,21 @@ pub async fn host_start_cmd(state: State<'_, GuiState>) -> Result<(), String> {
 #[tauri::command]
 pub async fn host_stop_cmd(state: State<'_, GuiState>) -> Result<(), String> {
     match natmux_host::host_stop(&state.paths).await {
-        Ok(_) => Ok(()),
+        Ok(_) => {}
         Err(e) => {
             let msg = err_str(e);
-            if msg.contains("host is not running") {
-                Ok(())
-            } else {
-                Err(msg)
+            if !msg.contains("host is not running") {
+                return Err(msg);
             }
         }
     }
+    for _ in 0..20 {
+        if host_peers_list(&state.paths).await.is_err() {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    }
+    Ok(())
 }
 
 #[tauri::command]
