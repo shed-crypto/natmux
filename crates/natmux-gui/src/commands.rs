@@ -1009,10 +1009,10 @@ pub async fn open_remote_pty(
                         break;
                     };
                     let is_end = matches!(frame, PtyFrame::Detach | PtyFrame::Close);
-                    if let Ok(encoded) = frame.encode_to_bytes() {
-                        if send.send_encoded(&encoded).await.is_err() {
-                            break;
-                        }
+                    if let Ok(encoded) = frame.encode_to_bytes()
+                        && send.send_encoded(&encoded).await.is_err()
+                    {
+                        break;
                     }
                     if is_end {
                         let _ = send.finish().await;
