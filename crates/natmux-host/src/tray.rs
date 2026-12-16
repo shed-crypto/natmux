@@ -85,12 +85,12 @@ mod win {
         NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-        DispatchMessageW, GetCursorPos, GetMessageW, IDI_APPLICATION, IDYES, LoadIconW,
-        MB_ICONQUESTION, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MF_GRAYED, MF_STRING, MSG,
-        MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
-        TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage, WM_APP, WM_COMMAND,
-        WM_DESTROY, WM_RBUTTONUP, WNDCLASSW,
+        AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
+        DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, HICON,
+        IDI_APPLICATION, IDYES, LoadIconW, MB_ICONQUESTION, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO,
+        MF_GRAYED, MF_STRING, MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW,
+        SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage,
+        WM_APP, WM_COMMAND, WM_DESTROY, WM_RBUTTONUP, WNDCLASSW,
     };
 
     use super::{DisconnectScreenFn, HostTrayHandle, StopHostFn};
@@ -141,13 +141,19 @@ mod win {
 
                 let hinstance = unsafe { GetModuleHandleW(ptr::null()) };
                 let class_name = to_wide("NatMuxHostTrayClass");
+                let custom_icon = create_natmux_tray_icon(hinstance);
+                let icon_handle = if !custom_icon.is_null() {
+                    custom_icon
+                } else {
+                    unsafe { LoadIconW(ptr::null_mut(), IDI_APPLICATION) }
+                };
                 let wc = WNDCLASSW {
                     style: 0,
                     lpfnWndProc: Some(tray_wnd_proc),
                     cbClsExtra: 0,
                     cbWndExtra: 0,
                     hInstance: hinstance,
-                    hIcon: unsafe { LoadIconW(ptr::null_mut(), IDI_APPLICATION) },
+                    hIcon: icon_handle,
                     hCursor: ptr::null_mut(),
                     hbrBackground: ptr::null_mut(),
                     lpszMenuName: ptr::null(),
@@ -193,7 +199,7 @@ mod win {
                 nid.uID = 1;
                 nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
                 nid.uCallbackMessage = WM_TRAY_ICON;
-                nid.hIcon = unsafe { LoadIconW(ptr::null_mut(), IDI_APPLICATION) };
+                nid.hIcon = icon_handle;
                 let tip = to_wide("natmux host");
                 let copy_len = tip.len().min(nid.szTip.len());
                 nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
@@ -209,6 +215,9 @@ mod win {
 
                 unsafe {
                     Shell_NotifyIconW(NIM_DELETE, &nid);
+                    if !custom_icon.is_null() {
+                        DestroyIcon(custom_icon);
+                    }
                     drop(Box::from_raw(ctx_ptr));
                 }
             })
@@ -402,6 +411,64 @@ mod win {
                 )
             };
             ctx.gate.respond(&item.id, res == IDYES);
+        }
+    }
+
+    fn create_natmux_tray_icon(hinstance: windows_sys::Win32::Foundation::HINSTANCE) -> HICON {
+        const SZ: usize = 32;
+        let mut bgra = [0u8; SZ * SZ * 4];
+        let set_px = |buf: &mut [u8], x: usize, y: usize, b: u8, g: u8, r: u8, a: u8| {
+            let i = (y * SZ + x) * 4;
+            buf[i] = b;
+            buf[i + 1] = g;
+            buf[i + 2] = r;
+            buf[i + 3] = a;
+        };
+        for y in 2..30 {
+            for x in 2..30 {
+                let border = x == 2 || x == 29 || y == 2 || y == 29;
+                if border {
+                    set_px(&mut bgra, x, y, 68, 68, 68, 255);
+                } else {
+                    set_px(&mut bgra, x, y, 32, 32, 32, 255);
+                }
+            }
+        }
+        // Back screen frame (#0078d4 -> BGR: 212, 120, 0)
+        for y in 6..20 {
+            for x in 10..26 {
+                if !(8..18).contains(&y) || !(12..24).contains(&x) {
+                    set_px(&mut bgra, x, y, 212, 120, 0, 255);
+                }
+            }
+        }
+        // Front screen frame (#eeeeee)
+        for y in 12..26 {
+            for x in 6..22 {
+                if (14..24).contains(&y) && (8..20).contains(&x) {
+                    set_px(&mut bgra, x, y, 32, 32, 32, 255);
+                } else {
+                    set_px(&mut bgra, x, y, 238, 238, 238, 255);
+                }
+            }
+        }
+        // Top accent bar inside front frame (#0078d4)
+        for y in 14..16 {
+            for x in 8..20 {
+                set_px(&mut bgra, x, y, 212, 120, 0, 255);
+            }
+        }
+        let and_mask = [0u8; (SZ * SZ) / 8];
+        unsafe {
+            CreateIcon(
+                hinstance,
+                SZ as i32,
+                SZ as i32,
+                1,
+                32,
+                and_mask.as_ptr(),
+                bgra.as_ptr(),
+            )
         }
     }
 
