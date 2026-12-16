@@ -282,14 +282,21 @@ function SessionWindow({
             </div>
           ) : (
             <>
-              {activeSubTab === "screen" && (
+              <div
+                style={{
+                  display: activeSubTab === "screen" ? "flex" : "none",
+                  flex: 1,
+                  minHeight: 0,
+                  flexDirection: "column",
+                }}
+              >
                 <ScreenViewer
                   key={activeHost}
                   targetHost={activeHost}
                   upgrading={upgrading}
                   reconnectSeq={reconnectSeq}
                 />
-              )}
+              </div>
               {openHosts.map((h) => {
                 const visible = h === activeHost;
                 const sub = hostSubTabs[h] ?? "screen";
