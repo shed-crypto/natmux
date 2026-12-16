@@ -140,6 +140,15 @@ impl HostRuntime {
         let clipboard = ClipboardSubsystem::new();
         let target_binary = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("natmux"));
         cleanup_upgrade_artifacts(&target_binary);
+        // On Windows the `.updater.exe` process may still be exiting/verifying health for a few
+        // seconds after spawning us, so retry cleanup shortly after startup.
+        let cleanup_bin = target_binary.clone();
+        tokio::spawn(async move {
+            for delay in [1_u64, 3, 8] {
+                tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+                cleanup_upgrade_artifacts(&cleanup_bin);
+            }
+        });
         let upgrade = UpgradeManager::new(
             target_binary,
             state.paths.dir().to_path_buf(),
