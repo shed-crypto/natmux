@@ -11,6 +11,8 @@ import {
   IconSliders,
   IconSquare,
   IconUnlock,
+  IconVolume,
+  IconVolumeMuted,
   IconZap,
 } from "./Icons";
 
@@ -106,9 +108,10 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
   const [clipboardSync, setClipboardSync] = useState(true);
   const [audioEnabled, setAudioEnabled] = useState<boolean>(() => {
     try {
-      return localStorage.getItem("natmux_audio_enabled") === "1";
+      const saved = localStorage.getItem("natmux_audio_enabled");
+      return saved === null ? true : saved === "1";
     } catch {
-      return false;
+      return true;
     }
   });
   const [audioVolume, setAudioVolume] = useState<number>(() => {
@@ -835,12 +838,9 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
         })}
         <button
           className={`btn ${useVirtualDisplay ? "primary" : ""}`}
+          disabled={!sources.virtual_display_available}
           onMouseDown={(e) => e.preventDefault()}
           onClick={() => {
-            if (!sources.virtual_display_available) {
-              setError("Віртуальний монітор потребує драйвера Parsec VDD (IddCx) на віддаленому ПК");
-              return;
-            }
             const next = !useVirtualDisplay;
             setUseVirtualDisplay(next);
             if (next) {
@@ -898,25 +898,22 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
           <IconClipboard size={13} />
           Буфер
         </label>
-        <label className="check" title="Звук з віддаленого ПК">
+        <label className="check audio-toggle" title="Звук з віддаленого ПК">
           <input
             type="checkbox"
             checked={audioEnabled}
             onChange={(e) => setAudioEnabled(e.target.checked)}
           />
+          {audioEnabled ? <IconVolume size={15} /> : <IconVolumeMuted size={15} />}
           Звук
         </label>
         {audioEnabled && (
-          <input
-            type="range"
-            min={0}
-            max={1}
-            step={0.05}
-            value={audioVolume}
-            onChange={(e) => setAudioVolume(Number(e.target.value))}
-            title={`Гучність: ${Math.round(audioVolume * 100)}%`}
-            style={{ width: 64, accentColor: "var(--accent)", cursor: "pointer" }}
-          />
+          <label className="audio-volume" title={`Гучність: ${Math.round(audioVolume * 100)}%`}>
+            <IconVolume size={14} />
+            <input type="range" min={0} max={1} step={0.05} value={audioVolume}
+              aria-label="Remote audio volume" onChange={(e) => setAudioVolume(Number(e.target.value))} />
+            <output>{Math.round(audioVolume * 100)}%</output>
+          </label>
         )}
         <label className="check" title="Піксель-у-піксель без масштабування">
           <input
@@ -1074,16 +1071,22 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
                 </select>
               </div>
               <div className="popover-row">
-                <span>Гучність ({Math.round(audioVolume * 100)}%)</span>
-                <input
-                  type="range"
-                  min={0}
-                  max={1}
-                  step={0.05}
-                  value={audioVolume}
-                  onChange={(e) => setAudioVolume(Number(e.target.value))}
-                />
+                <span>Звук</span>
+                <label className="check">
+                  <input type="checkbox" checked={audioEnabled} onChange={(e) => setAudioEnabled(e.target.checked)} />
+                  {audioEnabled ? <IconVolume size={14} /> : <IconVolumeMuted size={14} />}
+                  {audioEnabled ? "Увімкнено" : "Вимкнено"}
+                </label>
               </div>
+              {audioEnabled && <div className="popover-row audio-settings-row">
+                <span>Гучність</span>
+                <label className="audio-volume settings-volume">
+                  <IconVolume size={14} />
+                  <input type="range" min={0} max={1} step={0.05} value={audioVolume}
+                    aria-label="Remote audio volume" onChange={(e) => setAudioVolume(Number(e.target.value))} />
+                  <output>{Math.round(audioVolume * 100)}%</output>
+                </label>
+              </div>}
               <div
                 className="popover-row"
                 title={
