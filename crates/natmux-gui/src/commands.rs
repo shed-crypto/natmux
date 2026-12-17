@@ -83,10 +83,13 @@ pub struct AccountStatusDto {
 pub struct MonitorDto {
     pub id: String,
     pub name: String,
+    pub x: i32,
+    pub y: i32,
     pub width: u32,
     pub height: u32,
     pub scale_milli: u32,
     pub is_primary: bool,
+    pub is_virtual: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -407,11 +410,14 @@ pub async fn list_screen_sources(
             .into_iter()
             .map(|m| MonitorDto {
                 id: m.id,
-                name: m.name,
+                name: m.name.trim_end_matches(" [VDD]").to_owned(),
+                x: m.x,
+                y: m.y,
                 width: m.width,
                 height: m.height,
                 scale_milli: m.scale_milli,
                 is_primary: m.is_primary,
+                is_virtual: m.name.contains("[VDD]"),
             })
             .collect(),
         windows: list
@@ -447,7 +453,7 @@ pub async fn start_screen_session(
     virtual_make_primary: Option<bool>,
     virtual_fps: Option<u32>,
 ) -> Result<ScreenSessionDto, String> {
-    stop_screen_session_inner(&state).await;
+    stop_screen_session_inner(&state, true).await;
     let client = state.ensure_daemon().await?;
     let kind = if source_kind == "window" {
         ScreenSourceKind::Window
@@ -605,12 +611,15 @@ pub async fn start_screen_session(
 }
 
 #[tauri::command]
-pub async fn stop_screen_session(state: State<'_, GuiState>) -> Result<(), String> {
-    stop_screen_session_inner(&state).await;
+pub async fn stop_screen_session(
+    state: State<'_, GuiState>,
+    keep_vdd: Option<bool>,
+) -> Result<(), String> {
+    stop_screen_session_inner(&state, keep_vdd.unwrap_or(false)).await;
     Ok(())
 }
 
-async fn stop_screen_session_inner(state: &GuiState) {
+pub(crate) async fn stop_screen_session_inner(state: &GuiState, keep_vdd: bool) {
     state
         .screen_gen
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -628,7 +637,11 @@ async fn stop_screen_session_inner(state: &GuiState) {
             let _ = inp.finish().await;
         }
         if let Ok(bytes) = ScreenFrame::Stop(ScreenStop {
-            reason: "client closed".to_owned(),
+            reason: if keep_vdd {
+                "switch".to_owned()
+            } else {
+                "client closed".to_owned()
+            },
         })
         .encode_to_bytes()
         {

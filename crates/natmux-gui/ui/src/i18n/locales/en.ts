@@ -93,6 +93,7 @@ export const en: Record<TranslationKey, string> = {
 
   // Screen Viewer
   "screen.virtBtn": "+ Virt",
+  "screen.virtOffTitle": "Turn off virtual display",
   "screen.virtAvailableTitle": "Create a temporary virtual display ({driver})",
   "screen.virtMissingTitle": "Virtual display (requires Parsec VDD driver on host)",
   "screen.refreshSources": "Refresh sources",

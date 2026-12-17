@@ -129,6 +129,7 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
   const audioGainRef = useRef<GainNode | null>(null);
   const [useVirtualDisplay, setUseVirtualDisplay] = useState(false);
   const [virtualMakePrimary, setVirtualMakePrimary] = useState(true);
+  const [vddActive, setVddActive] = useState(false);
   const [installingRemoteVdd, setInstallingRemoteVdd] = useState(false);
   const [sharp1to1, setSharp1to1] = useState(true);
   const [screenMode, setScreenMode] = useState<"auto" | "crisp" | "smooth">("auto");
@@ -231,10 +232,13 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
         }
         if (cached) setCursorImg(cached);
       } else if (ev.kind === "stopped") {
+        if (switchingRef.current || ev.reason === "switch") {
+          return;
+        }
         setSession(null);
         if (upgradingRef.current) {
           wasActiveBeforeUpgradeRef.current = true;
-        } else {
+        } else if (ev.reason !== "session closed" && ev.reason !== "client closed") {
           setError(`Screen session stopped: ${ev.reason}`);
         }
       }
@@ -597,13 +601,14 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
     };
   }, [session, targetHost]);
 
-  const startSessionFor = async (sourceStr: string) => {
+  const startSessionFor = async (sourceStr: string, virtualOverride?: boolean) => {
     if (switchingRef.current) return;
+    const useVdd = virtualOverride ?? useVirtualDisplay;
     switchingRef.current = true;
     try {
       setError(null);
       if (session) {
-        await api.stopScreenSession().catch(() => {});
+        await api.stopScreenSession(true).catch(() => {});
         setSession(null);
         await new Promise((r) => window.setTimeout(r, 150));
       }
@@ -613,12 +618,12 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
       const id = sourceStr.slice(colonIdx + 1);
       const rect = stageRef.current?.getBoundingClientRect();
       const dpr = window.devicePixelRatio || 1;
-      const vw = useVirtualDisplay
+      const vw = useVdd
         ? Math.max(800, Math.round((rect?.width ?? 1280) * dpr))
         : sharp1to1
           ? 3840
           : Math.max(640, Math.round((rect?.width ?? 1280) * dpr));
-      const vh = useVirtualDisplay
+      const vh = useVdd
         ? Math.max(600, Math.round((rect?.height ?? 720) * dpr))
         : sharp1to1
           ? 2160
@@ -632,7 +637,7 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
           vw,
           vh,
           screenMode,
-          useVirtualDisplay,
+          useVdd,
           virtualMakePrimary,
         );
       } catch (firstErr) {
@@ -646,7 +651,7 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
             vw,
             vh,
             screenMode,
-            useVirtualDisplay,
+            useVdd,
             virtualMakePrimary,
           );
         } else {
@@ -654,6 +659,14 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
         }
       }
       setSession(s);
+      if (useVdd) {
+        setVddActive(true);
+        void api.listScreenSources(targetHost).then((list) => {
+          setSources(list);
+          const vMon = list.monitors.find((m) => m.is_virtual);
+          if (vMon) setSelectedSource(`monitor:${vMon.id}`);
+        }).catch(() => {});
+      }
       canvasRef.current?.focus();
     } catch (e) {
       setError(String(e));
@@ -666,9 +679,12 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
 
   const stopSession = async () => {
     setCaptureKeys(false);
+    setUseVirtualDisplay(false);
+    setVddActive(false);
     await api.stopClipboardSync();
-    await api.stopScreenSession();
+    await api.stopScreenSession(false);
     setSession(null);
+    void refreshSources();
   };
 
   const exitCaptureAndFullscreen = () => {
@@ -787,10 +803,24 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
 
   const escapeLabel = escapeMode === "right_ctrl" ? t("screen.rightCtrl") : "Ctrl+Alt+Shift+Z";
 
+  const orderedMonitors = [...sources.monitors].sort(
+    (a, b) => (a.x ?? 0) - (b.x ?? 0) || (a.y ?? 0) - (b.y ?? 0),
+  );
+  const monitorLabel = (m: { is_virtual?: boolean; name: string }, _fallbackIdx: number) => {
+    if (m.is_virtual) {
+      const vList = orderedMonitors.filter((x) => x.is_virtual);
+      const vIdx = vList.findIndex((x) => x.name === m.name);
+      return `V${(vIdx >= 0 ? vIdx : 0) + 1}`;
+    }
+    const pList = orderedMonitors.filter((x) => !x.is_virtual);
+    const pIdx = pList.findIndex((x) => x.name === m.name);
+    return String(pIdx >= 0 ? pIdx + 1 : 1);
+  };
+
   return (
     <>
       <div className="toolbar">
-        {sources.monitors.map((m, idx) => {
+        {orderedMonitors.map((m, idx) => {
           const val = `monitor:${m.id}`;
           const active = selectedSource === val && !!session;
           return (
@@ -798,34 +828,59 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
               key={m.id}
               className={`btn ${active ? "primary" : ""}`}
               onMouseDown={(e) => e.preventDefault()}
-              onClick={() => startSessionFor(val)}
-              title={`${m.name} (${m.width}×${m.height})`}
+              onClick={() => {
+                const isVirt = Boolean(m.is_virtual);
+                setUseVirtualDisplay(isVirt);
+                void startSessionFor(val, isVirt);
+              }}
+              title={`${m.name} (${m.width}×${m.height})${m.is_primary ? " ★" : ""}`}
             >
               <IconMonitor size={13} />
-              {idx + 1}
+              {monitorLabel(m, idx)}
             </button>
           );
         })}
         {(sources.virtual_display_available || sources.virtual_display_supported) && (
-          <button
-            className={`btn ${useVirtualDisplay ? "primary" : ""}`}
-            disabled={!sources.virtual_display_available}
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => {
-              const next = !useVirtualDisplay;
-              setUseVirtualDisplay(next);
-              if (next) {
-                void startSessionFor(selectedSource);
+          <>
+            <button
+              className="btn"
+              disabled={!sources.virtual_display_available}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                const next = !useVirtualDisplay;
+                setUseVirtualDisplay(next);
+                void startSessionFor(selectedSource, next);
+              }}
+              title={
+                sources.virtual_display_available
+                  ? t("screen.virtAvailableTitle", { driver: sources.virtual_display_driver ?? "IddCx" })
+                  : t("screen.virtMissingTitle")
               }
-            }}
-            title={
-              sources.virtual_display_available
-                ? t("screen.virtAvailableTitle", { driver: sources.virtual_display_driver ?? "IddCx" })
-                : t("screen.virtMissingTitle")
-            }
-          >
-            {t("screen.virtBtn")}
-          </button>
+            >
+              {t("screen.virtBtn")}
+            </button>
+            {vddActive && (
+              <button
+                className="btn danger icon"
+                title={t("screen.virtOffTitle")}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={async () => {
+                  setUseVirtualDisplay(false);
+                  setVddActive(false);
+                  if (session) {
+                    await api.stopScreenSession(false).catch(() => {});
+                    setSession(null);
+                    await refreshSources();
+                    await startSessionFor("monitor:monitor:0", false);
+                  } else {
+                    void refreshSources();
+                  }
+                }}
+              >
+                ×
+              </button>
+            )}
+          </>
         )}
         <button
           className="btn icon"
@@ -1203,15 +1258,19 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
             >
               ⋮⋮
             </span>
-            {sources.monitors.map((m, idx) => (
+            {orderedMonitors.map((m, idx) => (
               <button
                 key={m.id}
                 className={`btn ${selectedSource === `monitor:${m.id}` ? "primary" : ""}`}
-                onClick={() => startSessionFor(`monitor:${m.id}`)}
-                title={`${m.name} (${m.width}×${m.height})`}
+                onClick={() => {
+                  const isVirt = Boolean(m.is_virtual);
+                  setUseVirtualDisplay(isVirt);
+                  void startSessionFor(`monitor:${m.id}`, isVirt);
+                }}
+                title={`${m.name} (${m.width}×${m.height})${m.is_primary ? " ★" : ""}`}
               >
                 <IconMonitor size={12} />
-                {idx + 1}
+                {monitorLabel(m, idx)}
               </button>
             ))}
             <span className="status-text">

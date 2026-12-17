@@ -89,6 +89,7 @@ export const uk = {
 
   // Screen Viewer
   "screen.virtBtn": "+ Вірт",
+  "screen.virtOffTitle": "Вимкнути віртуальний монітор",
   "screen.virtAvailableTitle": "Створити тимчасовий віртуальний монітор ({driver})",
   "screen.virtMissingTitle": "Віртуальний монітор (потрібен драйвер Parsec VDD на хості)",
   "screen.refreshSources": "Оновити джерела",

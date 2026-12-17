@@ -263,6 +263,8 @@ mod win_vdd {
         let target_h = height.clamp(480, 2160);
         let target_fps = if fps == 0 { 60 } else { fps.clamp(30, 120) };
         apply_display_mode(&monitor_name, target_w, target_h, target_fps, make_primary);
+        // Give Windows DWM/DXGI a moment to finish attaching and switching primary before capture starts.
+        std::thread::sleep(Duration::from_millis(300));
 
         info!(
             monitor = %monitor_name,
@@ -349,6 +351,33 @@ mod win_vdd {
         out
     }
 
+    pub fn is_parsec_device(device_name: &str) -> bool {
+        let mut idx = 0u32;
+        loop {
+            let mut enum_dd: DISPLAY_DEVICEW = unsafe { zeroed() };
+            enum_dd.cb = size_of::<DISPLAY_DEVICEW>() as u32;
+            if unsafe { EnumDisplayDevicesW(ptr::null(), idx, &mut enum_dd, 0) } == 0 {
+                return false;
+            }
+            idx += 1;
+            let end = enum_dd
+                .DeviceName
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(enum_dd.DeviceName.len());
+            if String::from_utf16_lossy(&enum_dd.DeviceName[..end]) == device_name {
+                let s_end = enum_dd
+                    .DeviceString
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(enum_dd.DeviceString.len());
+                return String::from_utf16_lossy(&enum_dd.DeviceString[..s_end])
+                    .to_ascii_lowercase()
+                    .contains("parsec");
+            }
+        }
+    }
+
     fn apply_display_mode(
         monitor_name: &str,
         width: u32,
@@ -369,22 +398,24 @@ mod win_vdd {
         dm.dmPelsHeight = height;
         dm.dmDisplayFrequency = fps;
         dm.dmFields |= DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
-        let mut flags = CDS_UPDATEREGISTRY | CDS_NORESET;
-        if make_primary {
-            dm.Anonymous1.Anonymous2.dmPosition.x = 0;
-            dm.Anonymous1.Anonymous2.dmPosition.y = 0;
-            dm.dmFields |= DM_POSITION;
-            flags |= CDS_SET_PRIMARY;
-        }
         let rc = unsafe {
-            ChangeDisplaySettingsExW(wide.as_ptr(), &dm, ptr::null_mut(), flags, ptr::null())
+            ChangeDisplaySettingsExW(
+                wide.as_ptr(),
+                &dm,
+                ptr::null_mut(),
+                CDS_UPDATEREGISTRY | CDS_NORESET,
+                ptr::null(),
+            )
         };
         if rc != 0 {
-            warn!(monitor = %monitor_name, rc, "ChangeDisplaySettingsExW returned non-zero");
+            warn!(monitor = %monitor_name, rc, "ChangeDisplaySettingsExW mode update returned non-zero");
         }
         unsafe {
             ChangeDisplaySettingsExW(ptr::null(), ptr::null(), ptr::null_mut(), 0, ptr::null())
         };
+        if make_primary {
+            set_primary_monitor(monitor_name);
+        }
     }
 
     fn set_primary_monitor(monitor_name: &str) {
@@ -397,17 +428,46 @@ mod win_vdd {
         if unsafe { EnumDisplaySettingsW(wide.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm) } == 0 {
             return;
         }
-        dm.Anonymous1.Anonymous2.dmPosition.x = 0;
-        dm.Anonymous1.Anonymous2.dmPosition.y = 0;
-        dm.dmFields |= DM_POSITION;
+        let shift_x = dm.dmPelsWidth as i32;
+        let others: Vec<String> = snapshot_active_monitors()
+            .into_iter()
+            .filter(|m| m.name != monitor_name)
+            .map(|m| m.name)
+            .collect();
         unsafe {
-            ChangeDisplaySettingsExW(
+            for other in others {
+                let other_wide: Vec<u16> =
+                    OsStr::new(&other).encode_wide().chain(Some(0)).collect();
+                let mut other_dm: DEVMODEW = zeroed();
+                other_dm.dmSize = size_of::<DEVMODEW>() as u16;
+                if EnumDisplaySettingsW(other_wide.as_ptr(), ENUM_CURRENT_SETTINGS, &mut other_dm)
+                    != 0
+                    && other_dm.Anonymous1.Anonymous2.dmPosition.x >= 0
+                {
+                    other_dm.Anonymous1.Anonymous2.dmPosition.x += shift_x;
+                    other_dm.dmFields |= DM_POSITION;
+                    ChangeDisplaySettingsExW(
+                        other_wide.as_ptr(),
+                        &other_dm,
+                        ptr::null_mut(),
+                        CDS_UPDATEREGISTRY | CDS_NORESET,
+                        ptr::null(),
+                    );
+                }
+            }
+            dm.Anonymous1.Anonymous2.dmPosition.x = 0;
+            dm.Anonymous1.Anonymous2.dmPosition.y = 0;
+            dm.dmFields |= DM_POSITION;
+            let rc = ChangeDisplaySettingsExW(
                 wide.as_ptr(),
                 &dm,
                 ptr::null_mut(),
                 CDS_UPDATEREGISTRY | CDS_SET_PRIMARY | CDS_NORESET,
                 ptr::null(),
             );
+            if rc != 0 {
+                warn!(monitor = %monitor_name, rc, "CDS_SET_PRIMARY returned non-zero");
+            }
             ChangeDisplaySettingsExW(ptr::null(), ptr::null(), ptr::null_mut(), 0, ptr::null());
         }
     }
@@ -479,6 +539,20 @@ mod win_vdd {
             let slice = std::slice::from_raw_parts(path_ptr, len);
             Some(String::from_utf16_lossy(slice))
         }
+    }
+}
+
+/// Returns `true` if `device_name` (e.g. `\\.\DISPLAY5`) belongs to the Parsec virtual display adapter.
+#[must_use]
+pub fn is_virtual_monitor_device(device_name: &str) -> bool {
+    #[cfg(windows)]
+    {
+        win_vdd::is_parsec_device(device_name)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = device_name;
+        false
     }
 }
 

@@ -41,10 +41,13 @@ export interface AccountStatus {
 export interface MonitorInfo {
   id: string;
   name: string;
+  x?: number;
+  y?: number;
   width: number;
   height: number;
   scale_milli: number;
   is_primary: boolean;
+  is_virtual?: boolean;
 }
 
 export interface WindowInfo {
@@ -215,7 +218,8 @@ export const api = {
       virtualMakePrimary: virtualMakePrimary ?? false,
       virtualFps: 60,
     }),
-  stopScreenSession: () => invoke<void>("stop_screen_session"),
+  stopScreenSession: (keepVdd?: boolean) =>
+    invoke<void>("stop_screen_session", { keepVdd: keepVdd ?? false }),
   screenViewportUpdate: (width: number, height: number, mode?: "auto" | "crisp" | "smooth") =>
     invoke<void>("screen_viewport_update", { width, height, mode: mode ?? null }),
   screenRequestKeyframe: () => invoke<void>("screen_request_keyframe"),

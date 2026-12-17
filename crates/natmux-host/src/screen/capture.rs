@@ -159,7 +159,10 @@ mod win {
                     .iter()
                     .position(|&c| c == 0)
                     .unwrap_or(desc.DeviceName.len());
-                let name = String::from_utf16_lossy(&desc.DeviceName[..end]);
+                let mut name = String::from_utf16_lossy(&desc.DeviceName[..end]);
+                if crate::screen::virtual_display::is_virtual_monitor_device(&name) {
+                    name.push_str(" [VDD]");
+                }
 
                 let mut is_primary = rect.left == 0 && rect.top == 0;
                 let mut mi = MONITORINFO {
