@@ -34,6 +34,8 @@ export function HostPanel() {
   const [role, setRole] = useState("terminal");
   const [password, setPassword] = useState("");
   const [hostBusy, setHostBusy] = useState(false);
+  const [vddStatus, setVddStatus] = useState<{ available: boolean; driver_name: string | null } | null>(null);
+  const [vddInstalling, setVddInstalling] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
   const [mirrorTabs, setMirrorTabs] = useState<MirrorTab[]>([]);
   const [activeSid, setActiveSid] = useState<string | null>(null);
@@ -93,6 +95,7 @@ export function HostPanel() {
       } catch {}
     };
     void poll();
+    void api.probeVirtualDisplay().then(setVddStatus).catch(() => {});
     const timer = window.setInterval(() => void poll(), 1000);
     return () => {
       window.clearInterval(timer);
@@ -226,6 +229,37 @@ export function HostPanel() {
             Зупинити хост
           </button>
         </div>
+      </div>
+      <div className="row card" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+        <div className="row" style={{ gap: 8 }}>
+          <span style={{ fontSize: 12, fontWeight: 500 }}>Віртуальний дисплей:</span>
+          {vddStatus?.available ? (
+            <span className="badge ok">Встановлено ({vddStatus.driver_name ?? "Parsec VDD"})</span>
+          ) : (
+            <span className="badge">Не встановлено</span>
+          )}
+        </div>
+        {!vddStatus?.available && (
+          <button
+            className="btn primary"
+            disabled={vddInstalling}
+            onClick={async () => {
+              setVddInstalling(true);
+              setMsg("Завантаження та встановлення Parsec VDD (підтвердіть UAC)...");
+              try {
+                const res = await api.installVirtualDisplayDriver();
+                setVddStatus(res);
+                setMsg("Драйвер Parsec VDD встановлено");
+              } catch (e) {
+                setMsg(`Помилка встановлення драйвера: ${String(e)}`);
+              } finally {
+                setVddInstalling(false);
+              }
+            }}
+          >
+            {vddInstalling ? "Встановлення..." : "Встановити драйвер (Parsec VDD)"}
+          </button>
+        )}
       </div>
       <div className="row card">
         <select className="select" value={role} onChange={(e) => setRole(e.target.value)}>

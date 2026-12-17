@@ -285,6 +285,10 @@ export const api = {
     invoke<void>("remote_remove_cmd", { targetHost, path, recursive }),
   remoteRename: (targetHost: string, fromPath: string, toPath: string) =>
     invoke<void>("remote_rename_cmd", { targetHost, fromPath, toPath }),
+  probeVirtualDisplay: () =>
+    invoke<{ available: boolean; driver_name: string | null }>("probe_virtual_display"),
+  installVirtualDisplayDriver: () =>
+    invoke<{ available: boolean; driver_name: string | null }>("install_virtual_display_driver"),
   upgradeHost: (host: string, binaryPath?: string) =>
     invoke<{ previous_version: string; new_version: string; rolled_back: boolean; detail: string }>(
       "upgrade_host",

@@ -123,6 +123,8 @@ fn main() {
             commands::remote_mkdir_cmd,
             commands::remote_remove_cmd,
             commands::remote_rename_cmd,
+            commands::probe_virtual_display,
+            commands::install_virtual_display_driver,
             commands::host_overview,
             commands::host_start_cmd,
             commands::host_stop_cmd,
