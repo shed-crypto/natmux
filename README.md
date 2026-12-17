@@ -9,8 +9,9 @@ Zero-config peer-to-peer remote desktop, terminal multiplexer, file manager, and
 ```text
 +-----------------------+         Encrypted QUIC (iroh)          +------------------------+
 |  natmux-gui / cli     | <====================================> |  natmux host / service |
-|  (natmux-client pool) |   P0: Input & Control                  |  (natmux-host)         |
+|  (natmux-client pool) |   P0: Input, Control & QUIC Datagrams  |  (natmux-host)         |
 +-----------------------+   P1: Video (H.264 / Crisp tiles)      +------------------------+
+                            P1: Audio (Opus 48 kHz / PcmI16)
                             P2: Interactive PTY / Exec
                             P3: Chunked File Transfer / Upgrade
 ```
@@ -23,22 +24,35 @@ Zero-config peer-to-peer remote desktop, terminal multiplexer, file manager, and
 | `natmux-client` | Background client daemon, connection pool, local IPC, stream proxies, upgrade orchestrator |
 | `natmux-mcp` | Model Context Protocol (MCP) stdio server exposing remote exec/files/screen tools |
 | `natmux-cli` | Unified `natmux` CLI binary (client + host + service + upgrade) |
-| `natmux-gui` | Tauri 2 + React + WebGL2/WebCodecs desktop GUI (dark & light themes) |
+| `natmux-gui` | Tauri 2 + React + WebGL2/WebCodecs desktop GUI (dark & light themes, `UA` / `EN` i18n) |
 
-## Screen Modes & Input
+## Codecs, Screen Modes & Audio
 
-- **`Auto` (Default):** Automatically promotes to 60 FPS hardware/software **H.264 (`Smooth`)** during motion (`10/30` frames >40% changed), settles back to lossless **64×64 `zstd` tiles (`Crisp`)** after `1500 ms` idle, and stays in low-bitrate `Smooth` H.264 (`250 kbps` floor) over slow `relay` links.
-- **`Crisp`:** Pixel-exact `64×64` dirty-tile RGBA8 + `zstd` updates (only changed tiles are transmitted).
-- **`Smooth`:** Continuous low-latency H.264 Annex B stream with adaptive CBR bitrate control.
-- **Input & Escape:** Supports absolute mouse, Win32 Raw Input relative mouse (`Game / Raw`), and full keyboard hook (`Win`, `Alt+Tab`) with configurable escape (`Right Ctrl` or `Ctrl+Alt+Shift+Z`).
+| Mode / Codec | Technology | Best For |
+| --- | --- | --- |
+| **`Auto`** *(default)* | Adaptive **`Crisp`** ↔ **`Smooth`** switching | General desktop work: crisp text when idle, smooth motion when scrolling/video |
+| **`Crisp`** | Lossless `64×64` dirty-tile RGBA8 + `zstd` | Coding, IDEs, terminals, spreadsheets, pixel-exact UI |
+| **`Smooth`** | Continuous **H.264 Annex B** + adaptive CBR | Games, video playback, 3D apps, low-bitrate `relay` links (`250 kbps` floor) |
+| **`1:1` Scale** | Native remote resolution (up to `3840×2160`) | Sharpest rendering without server-side downscaling (toggle in `Settings`) |
+| **Audio (`Opus` / `PcmI16`)** | 48 kHz stereo (10 ms frames), `Auto` / `Datagram` / `Stream` | Low-latency system audio via QUIC datagrams (`Datagram`) or reliable `Stream` |
+
+- **`Auto` switching thresholds:** Promotes to 60 FPS **H.264 (`Smooth`)** during motion (`10/30` frames >40% changed), settles back to lossless **`Crisp`** after `1500 ms` idle, and stays in low-bitrate `Smooth` over slow `relay` links.
+- **Input & Media Keys:** Supports absolute mouse, Win32 Raw Input relative mouse (`Game / Raw` via `MouseRelDatagram`), full keyboard hook (`Win`, `Alt+Tab`), and media/service keys (`Volume Up/Down/Mute`, `Play/Pause`, `Next/Prev`, `Browser` keys) when input capture is active (`Right Ctrl` or `Ctrl+Alt+Shift+Z` to release).
+- **Virtual Display (Windows):** Supports temporary virtual monitors via signed **Parsec VDD** (`IddCx`) with `+ Virt` in the viewer toolbar and 1-click installation in GUI settings or `natmux host install-vdd` (hidden on non-Windows hosts).
+
+## Terminals & File Manager
+
+- **Terminals:** Interactive remote PTY (`shell`, `attach`), optional `visible_on_host` shared host console, and external window pop-out (closing the external window keeps the session alive on the host for reattach).
+- **File Manager:** Dual-pane local/remote browser with Windows drive-root navigation (`/`), inline folder creation, drag-and-drop upload, and BLAKE3 integrity verification & resume.
 
 ## CLI Examples
 
 ### 1. Start Host & Pair
 ```powershell
-# Start host in background and print a one-time pairing ticket + QR
+# Start host in background, install Parsec VDD (Windows), and print a one-time pairing ticket + QR
 natmux host start --background
-natmux host pair-ticket
+natmux host install-vdd
+natmux host pair
 
 # Pair from client
 natmux pair natmux1...
