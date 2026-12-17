@@ -128,7 +128,13 @@ mod win {
     pub fn list_sources() -> Result<ScreenSourcesList, (ErrorCode, String)> {
         let monitors = enumerate_monitors().map_err(|e| (ErrorCode::Internal, e.to_string()))?;
         let windows = enumerate_windows();
-        Ok(ScreenSourcesList { monitors, windows })
+        let vdd = crate::screen::virtual_display::probe_virtual_display();
+        Ok(ScreenSourcesList {
+            monitors,
+            windows,
+            virtual_display_available: vdd.available,
+            virtual_display_driver: vdd.driver_name,
+        })
     }
 
     fn enumerate_monitors() -> windows::core::Result<Vec<MonitorInfo>> {

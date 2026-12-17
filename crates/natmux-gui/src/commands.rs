@@ -102,6 +102,8 @@ pub struct WindowDto {
 pub struct ScreenSourcesDto {
     pub monitors: Vec<MonitorDto>,
     pub windows: Vec<WindowDto>,
+    pub virtual_display_available: bool,
+    pub virtual_display_driver: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -417,6 +419,8 @@ pub async fn list_screen_sources(
                 is_minimized: w.is_minimized,
             })
             .collect(),
+        virtual_display_available: list.virtual_display_available,
+        virtual_display_driver: list.virtual_display_driver,
     })
 }
 
@@ -431,6 +435,9 @@ pub async fn start_screen_session(
     viewport_width: u32,
     viewport_height: u32,
     mode: Option<String>,
+    use_virtual_display: Option<bool>,
+    virtual_make_primary: Option<bool>,
+    virtual_fps: Option<u32>,
 ) -> Result<ScreenSessionDto, String> {
     stop_screen_session_inner(&state).await;
     let client = state.ensure_daemon().await?;
@@ -449,6 +456,9 @@ pub async fn start_screen_session(
             mode: screen_mode as i32,
             viewport_width,
             viewport_height,
+            use_virtual_display: use_virtual_display.unwrap_or(false),
+            virtual_make_primary: virtual_make_primary.unwrap_or(false),
+            virtual_fps: virtual_fps.unwrap_or(60),
         })),
     };
     let (opened, screen_stream) = client

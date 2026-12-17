@@ -1016,6 +1016,9 @@ fn screen_video_input_clipboard_and_v03_local_ipc_roundtrips() {
                 mode: ScreenMode::Smooth as i32,
                 viewport_width: 1920,
                 viewport_height: 1080,
+                use_virtual_display: true,
+                virtual_make_primary: true,
+                virtual_fps: 60,
             })),
         }),
         ScreenFrame::Open(ScreenOpen {
@@ -1045,6 +1048,8 @@ fn screen_video_input_clipboard_and_v03_local_ipc_roundtrips() {
                 height: 800,
                 is_minimized: false,
             }],
+            virtual_display_available: true,
+            virtual_display_driver: Some("ParsecVdd".to_owned()),
         }),
         ScreenFrame::Snapshot(ScreenSnapshot {
             width: 1280,
