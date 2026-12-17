@@ -58,6 +58,24 @@ pub async fn run(ctx: &Context, args: HostArgs) -> Result<i32, CliError> {
         },
         HostCommand::ApplyUpgrade(apply) => apply_upgrade_host(ctx, apply).await?,
         HostCommand::Service(svc) => run_service_cmd(ctx, svc.command)?,
+        HostCommand::InstallVdd => {
+            let probe = tokio::task::spawn_blocking(
+                natmux_host::screen::virtual_display::install_virtual_display_driver,
+            )
+            .await
+            .map_err(|e| natmux_host::HostError::Io {
+                context: "install-vdd".to_owned(),
+                source: std::io::Error::other(format!("task failed: {e}")),
+            })?
+            .map_err(|e| natmux_host::HostError::Io {
+                context: "install-vdd".to_owned(),
+                source: std::io::Error::other(e),
+            })?;
+            println!(
+                "Parsec VDD installed: {}",
+                probe.driver_name.as_deref().unwrap_or("IddCx")
+            );
+        }
     }
     Ok(0)
 }

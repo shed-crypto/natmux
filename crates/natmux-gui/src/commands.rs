@@ -21,6 +21,7 @@ use natmux_proto::wire::audio::{
     AudioCodec, AudioFrame, AudioMute, AudioStart, AudioStop, AudioTransport,
 };
 use natmux_proto::wire::clipboard::{ClipboardFrame, ClipboardText};
+use natmux_proto::wire::exec::{ExecFrame, ExecOpen, ExecShell};
 use natmux_proto::wire::input::{
     InputFrame, KeyEvent, LockStateEvent, MouseAbsEvent, MouseButtonEvent, MouseWheelEvent,
 };
@@ -82,10 +83,13 @@ pub struct AccountStatusDto {
 pub struct MonitorDto {
     pub id: String,
     pub name: String,
+    pub x: i32,
+    pub y: i32,
     pub width: u32,
     pub height: u32,
     pub scale_milli: u32,
     pub is_primary: bool,
+    pub is_virtual: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -104,6 +108,7 @@ pub struct ScreenSourcesDto {
     pub windows: Vec<WindowDto>,
     pub virtual_display_available: bool,
     pub virtual_display_driver: Option<String>,
+    pub virtual_display_supported: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -394,17 +399,25 @@ pub async fn list_screen_sources(
         .list_screen_sources(&target_host)
         .await
         .map_err(err_str)?;
+    let virtual_display_supported = list.virtual_display_available
+        || list
+            .monitors
+            .iter()
+            .any(|m| m.name.starts_with(r"\\.\DISPLAY"));
     Ok(ScreenSourcesDto {
         monitors: list
             .monitors
             .into_iter()
             .map(|m| MonitorDto {
                 id: m.id,
-                name: m.name,
+                name: m.name.trim_end_matches(" [VDD]").to_owned(),
+                x: m.x,
+                y: m.y,
                 width: m.width,
                 height: m.height,
                 scale_milli: m.scale_milli,
                 is_primary: m.is_primary,
+                is_virtual: m.name.contains("[VDD]"),
             })
             .collect(),
         windows: list
@@ -420,6 +433,7 @@ pub async fn list_screen_sources(
             })
             .collect(),
         virtual_display_available: list.virtual_display_available,
+        virtual_display_supported,
         virtual_display_driver: list.virtual_display_driver,
     })
 }
@@ -439,7 +453,7 @@ pub async fn start_screen_session(
     virtual_make_primary: Option<bool>,
     virtual_fps: Option<u32>,
 ) -> Result<ScreenSessionDto, String> {
-    stop_screen_session_inner(&state).await;
+    stop_screen_session_inner(&state, true).await;
     let client = state.ensure_daemon().await?;
     let kind = if source_kind == "window" {
         ScreenSourceKind::Window
@@ -597,12 +611,15 @@ pub async fn start_screen_session(
 }
 
 #[tauri::command]
-pub async fn stop_screen_session(state: State<'_, GuiState>) -> Result<(), String> {
-    stop_screen_session_inner(&state).await;
+pub async fn stop_screen_session(
+    state: State<'_, GuiState>,
+    keep_vdd: Option<bool>,
+) -> Result<(), String> {
+    stop_screen_session_inner(&state, keep_vdd.unwrap_or(false)).await;
     Ok(())
 }
 
-async fn stop_screen_session_inner(state: &GuiState) {
+pub(crate) async fn stop_screen_session_inner(state: &GuiState, keep_vdd: bool) {
     state
         .screen_gen
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -620,7 +637,11 @@ async fn stop_screen_session_inner(state: &GuiState) {
             let _ = inp.finish().await;
         }
         if let Ok(bytes) = ScreenFrame::Stop(ScreenStop {
-            reason: "client closed".to_owned(),
+            reason: if keep_vdd {
+                "switch".to_owned()
+            } else {
+                "client closed".to_owned()
+            },
         })
         .encode_to_bytes()
         {
@@ -1359,7 +1380,28 @@ pub async fn list_remote_sessions(
 
 #[tauri::command]
 pub async fn list_local_dir(path: Option<String>) -> Result<LocalDirDto, String> {
-    let target = match path.filter(|p| !p.trim().is_empty()) {
+    let trimmed = path.as_deref().map(str::trim).filter(|p| !p.is_empty());
+    #[cfg(windows)]
+    if matches!(trimmed, Some("/") | Some("\\")) {
+        let mut entries = Vec::new();
+        for letter in b'A'..=b'Z' {
+            let drive = format!("{}:", letter as char);
+            if std::path::Path::new(&format!("{drive}\\")).exists() {
+                entries.push(FsEntryDto {
+                    name: drive,
+                    is_dir: true,
+                    is_symlink: false,
+                    size: 0,
+                });
+            }
+        }
+        return Ok(LocalDirDto {
+            path: "/".to_owned(),
+            entries,
+        });
+    }
+
+    let target = match trimmed {
         Some(p) => PathBuf::from(p),
         None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
     };
@@ -1380,8 +1422,13 @@ pub async fn list_local_dir(path: Option<String>) -> Result<LocalDirDto, String>
         });
     }
     entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+    let display_path = canon.display().to_string();
+    let clean_path = display_path
+        .strip_prefix(r"\\?\")
+        .map(str::to_owned)
+        .unwrap_or(display_path);
     Ok(LocalDirDto {
-        path: canon.display().to_string(),
+        path: clean_path,
         entries,
     })
 }
@@ -1958,4 +2005,92 @@ pub async fn upgrade_host(
         rolled_back: resp.rolled_back,
         detail: resp.detail,
     })
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VirtualDisplayStatusDto {
+    pub supported: bool,
+    pub available: bool,
+    pub driver_name: Option<String>,
+}
+
+#[tauri::command]
+pub async fn probe_virtual_display() -> Result<VirtualDisplayStatusDto, String> {
+    let cap = natmux_host::screen::virtual_display::probe_virtual_display();
+    Ok(VirtualDisplayStatusDto {
+        supported: cfg!(windows),
+        available: cap.available,
+        driver_name: cap.driver_name,
+    })
+}
+
+#[tauri::command]
+pub async fn install_virtual_display_driver() -> Result<VirtualDisplayStatusDto, String> {
+    let cap = tokio::task::spawn_blocking(
+        natmux_host::screen::virtual_display::install_virtual_display_driver,
+    )
+    .await
+    .map_err(err_str)??;
+    Ok(VirtualDisplayStatusDto {
+        supported: cfg!(windows),
+        available: cap.available,
+        driver_name: cap.driver_name,
+    })
+}
+
+#[tauri::command]
+pub async fn install_remote_virtual_display(
+    state: State<'_, GuiState>,
+    target_host: String,
+) -> Result<String, String> {
+    let client = state.ensure_daemon().await?;
+    let open = ExecOpen {
+        command: Some(
+            "$exe = (Get-Process natmux -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Path); \
+             if (-not $exe) { $exe = 'natmux' }; \
+             & $exe host install-vdd"
+                .to_owned(),
+        ),
+        argv: Vec::new(),
+        shell: ExecShell::PowerShell as i32,
+        cwd: None,
+        env: BTreeMap::new(),
+        timeout_ms: Some(180_000),
+        max_output_bytes: Some(64 * 1024),
+        stdin: None,
+        stream_stdin: false,
+    };
+    let (_accepted, mut stream) = client
+        .open_stream(&target_host, StreamType::Exec, open.encode_to_vec())
+        .await
+        .map_err(err_str)?;
+
+    let mut out = String::new();
+    let mut err_out = String::new();
+    let mut exit_code: Option<i32> = None;
+    while let Some(raw) = stream.recv_raw().await.map_err(err_str)? {
+        match ExecFrame::from_raw(raw).map_err(err_str)? {
+            ExecFrame::Stdout(b) => out.push_str(&String::from_utf8_lossy(&b)),
+            ExecFrame::Stderr(b) => err_out.push_str(&String::from_utf8_lossy(&b)),
+            ExecFrame::Exit(ex) => {
+                exit_code = Some(ex.code);
+                break;
+            }
+            ExecFrame::Rejected(rej) => return Err(rej.message),
+            _ => {}
+        }
+    }
+    if exit_code.unwrap_or(-1) != 0 {
+        let msg = if !err_out.trim().is_empty() {
+            err_out.trim().to_owned()
+        } else {
+            out.trim().to_owned()
+        };
+        return Err(if msg.is_empty() {
+            "Помилка встановлення драйвера на віддаленому ПК".to_owned()
+        } else {
+            msg
+        });
+    }
+    Ok(out.trim().to_owned())
 }

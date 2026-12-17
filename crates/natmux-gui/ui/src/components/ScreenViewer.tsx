@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { api, CODE_TO_HID, type ScreenEvent, type ScreenSession, type ScreenSources } from "../api/tauri";
+import { useI18n } from "../i18n";
 import {
   IconClipboard,
   IconLock,
@@ -11,6 +12,8 @@ import {
   IconSliders,
   IconSquare,
   IconUnlock,
+  IconVolume,
+  IconVolumeMuted,
   IconZap,
 } from "./Icons";
 
@@ -88,6 +91,7 @@ function rgbaBase64ToDataUrl(b64: string, width: number, height: number): string
 type CursorImg = { url: string; hx: number; hy: number; w: number; h: number };
 
 export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }: Props) {
+  const { t } = useI18n();
   const stageRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [sources, setSources] = useState<ScreenSources>({
@@ -100,20 +104,22 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
   const [session, setSession] = useState<ScreenSession | null>(null);
   const [fps, setFps] = useState(0);
   const [bitrateKbps, setBitrateKbps] = useState(0);
-  const [audioStats, setAudioStats] = useState<{ lossPct: number; jitterMs: number; mode: string } | null>(null);
   const [resLabel, setResLabel] = useState("-");
   const [error, setError] = useState<string | null>(null);
   const [clipboardSync, setClipboardSync] = useState(true);
   const [audioEnabled, setAudioEnabled] = useState<boolean>(() => {
     try {
-      return localStorage.getItem("natmux_audio_enabled") === "1";
+      const saved = localStorage.getItem("natmux_audio_enabled_v2");
+      return saved === null ? true : saved === "1";
     } catch {
-      return false;
+      return true;
     }
   });
   const [audioVolume, setAudioVolume] = useState<number>(() => {
     try {
-      const v = Number(localStorage.getItem("natmux_audio_vol"));
+      const raw = localStorage.getItem("natmux_audio_vol_v2");
+      if (raw === null || raw.trim() === "") return 0.8;
+      const v = Number(raw);
       return Number.isFinite(v) && v >= 0 && v <= 1 ? v : 0.8;
     } catch {
       return 0.8;
@@ -123,6 +129,8 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
   const audioGainRef = useRef<GainNode | null>(null);
   const [useVirtualDisplay, setUseVirtualDisplay] = useState(false);
   const [virtualMakePrimary, setVirtualMakePrimary] = useState(true);
+  const [vddActive, setVddActive] = useState(false);
+  const [installingRemoteVdd, setInstallingRemoteVdd] = useState(false);
   const [sharp1to1, setSharp1to1] = useState(true);
   const [screenMode, setScreenMode] = useState<"auto" | "crisp" | "smooth">("auto");
   const [mouseMode, setMouseMode] = useState<"auto" | "abs" | "rel">("auto");
@@ -161,6 +169,10 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
     keyChainRef.current = keyChainRef.current
       .then(() => api.sendInputKey(hid, pressed))
       .catch(() => {});
+  };
+
+  const adjustAudioVolume = (delta: number) => {
+    setAudioVolume((volume) => Math.min(1, Math.max(0, Math.round((volume + delta) * 20) / 20)));
   };
 
   const syncLockStateIfPending = (e: {
@@ -220,10 +232,13 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
         }
         if (cached) setCursorImg(cached);
       } else if (ev.kind === "stopped") {
+        if (switchingRef.current || ev.reason === "switch") {
+          return;
+        }
         setSession(null);
         if (upgradingRef.current) {
           wasActiveBeforeUpgradeRef.current = true;
-        } else {
+        } else if (ev.reason !== "session closed" && ev.reason !== "client closed") {
           setError(`Screen session stopped: ${ev.reason}`);
         }
       }
@@ -350,51 +365,16 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
           void ctx.resume();
         }
 
-        let lastSeq: number | null = null;
-        let lastArrivalMs: number | null = null;
-        let lastPtsMs: number | null = null;
-        let jitterMs = 0;
-        let rxCount = 0;
-        let lostCount = 0;
-        const recordAudioTelemetry = (seq: number, ptsUs: number) => {
-          const nowMs = performance.now();
-          const ptsMs = ptsUs / 1000;
-          if (lastSeq !== null && seq > lastSeq + 1) {
-            lostCount += seq - lastSeq - 1;
-          }
-          lastSeq = seq;
-          rxCount += 1;
-          if (lastArrivalMs !== null && lastPtsMs !== null) {
-            const d = Math.abs((nowMs - lastArrivalMs) - (ptsMs - lastPtsMs));
-            jitterMs += (d - jitterMs) / 16;
-          }
-          lastArrivalMs = nowMs;
-          lastPtsMs = ptsMs;
-          if (rxCount % 25 === 0) {
-            const total = rxCount + lostCount;
-            setAudioStats({
-              lossPct: total > 0 ? Math.round((lostCount * 1000) / total) / 10 : 0,
-              jitterMs: Math.round(jitterMs),
-              mode: started.transport,
-            });
-          }
-        };
-
         if (started.ws_url && started.token) {
           ws = new WebSocket(`${started.ws_url}?token=${encodeURIComponent(started.token)}`);
           ws.binaryType = "arraybuffer";
           ws.onmessage = (m) => {
             if (m.data instanceof ArrayBuffer && m.data.byteLength > 12) {
-              const hdr = new DataView(m.data, 0, 12);
-              const ptsUs = Number(hdr.getBigUint64(0, true));
-              const seq = hdr.getUint32(8, true);
-              recordAudioTelemetry(seq, ptsUs);
               pushPcm16(new Uint8Array(m.data, 12));
             }
           };
         } else {
           const u = await api.onAudioPacket((ev) => {
-            recordAudioTelemetry(ev.seq, ev.pts_us);
             const bin = atob(ev.pcm_base64);
             const bytes = new Uint8Array(bin.length);
             for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
@@ -415,7 +395,6 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
     return () => {
       cancelled = true;
       audioGainRef.current = null;
-      setAudioStats(null);
       if (ws) ws.close();
       if (unlisten) unlisten();
       if (proc) proc.disconnect();
@@ -426,8 +405,8 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
 
   useEffect(() => {
     try {
-      localStorage.setItem("natmux_audio_enabled", audioEnabled ? "1" : "0");
-      localStorage.setItem("natmux_audio_vol", String(audioVolume));
+      localStorage.setItem("natmux_audio_enabled_v2", audioEnabled ? "1" : "0");
+      localStorage.setItem("natmux_audio_vol_v2", String(audioVolume));
     } catch {
       // ignore storage errors
     }
@@ -622,13 +601,14 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
     };
   }, [session, targetHost]);
 
-  const startSessionFor = async (sourceStr: string) => {
+  const startSessionFor = async (sourceStr: string, virtualOverride?: boolean) => {
     if (switchingRef.current) return;
+    const useVdd = virtualOverride ?? useVirtualDisplay;
     switchingRef.current = true;
     try {
       setError(null);
       if (session) {
-        await api.stopScreenSession().catch(() => {});
+        await api.stopScreenSession(true).catch(() => {});
         setSession(null);
         await new Promise((r) => window.setTimeout(r, 150));
       }
@@ -638,12 +618,12 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
       const id = sourceStr.slice(colonIdx + 1);
       const rect = stageRef.current?.getBoundingClientRect();
       const dpr = window.devicePixelRatio || 1;
-      const vw = useVirtualDisplay
+      const vw = useVdd
         ? Math.max(800, Math.round((rect?.width ?? 1280) * dpr))
         : sharp1to1
           ? 3840
           : Math.max(640, Math.round((rect?.width ?? 1280) * dpr));
-      const vh = useVirtualDisplay
+      const vh = useVdd
         ? Math.max(600, Math.round((rect?.height ?? 720) * dpr))
         : sharp1to1
           ? 2160
@@ -657,7 +637,7 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
           vw,
           vh,
           screenMode,
-          useVirtualDisplay,
+          useVdd,
           virtualMakePrimary,
         );
       } catch (firstErr) {
@@ -671,7 +651,7 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
             vw,
             vh,
             screenMode,
-            useVirtualDisplay,
+            useVdd,
             virtualMakePrimary,
           );
         } else {
@@ -679,6 +659,14 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
         }
       }
       setSession(s);
+      if (useVdd) {
+        setVddActive(true);
+        void api.listScreenSources(targetHost).then((list) => {
+          setSources(list);
+          const vMon = list.monitors.find((m) => m.is_virtual);
+          if (vMon) setSelectedSource(`monitor:${vMon.id}`);
+        }).catch(() => {});
+      }
       canvasRef.current?.focus();
     } catch (e) {
       setError(String(e));
@@ -691,9 +679,12 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
 
   const stopSession = async () => {
     setCaptureKeys(false);
+    setUseVirtualDisplay(false);
+    setVddActive(false);
     await api.stopClipboardSync();
-    await api.stopScreenSession();
+    await api.stopScreenSession(false);
     setSession(null);
+    void refreshSources();
   };
 
   const exitCaptureAndFullscreen = () => {
@@ -704,7 +695,7 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
   };
 
   const handleStageMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
-    if ((!isFullscreen && !captureKeys) || topBarMode !== "hover_delay") return;
+    if (!isFullscreen || topBarMode !== "hover_delay") return;
     const rect = stageRef.current?.getBoundingClientRect();
     if (!rect) return;
     const relX = e.clientX - rect.left;
@@ -792,7 +783,7 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
   const mapButton = (btn: number) => (btn === 0 ? 1 : btn === 2 ? 2 : btn === 1 ? 3 : btn + 1);
 
   const showOverlayTopBar =
-    (isFullscreen || captureKeys) &&
+    isFullscreen &&
     (topBarMode === "always" || (topBarMode === "hover_delay" && topBarVisible));
 
   const dpr = window.devicePixelRatio || 1;
@@ -810,12 +801,26 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
   }
   cssScaleRef.current = cssScale;
 
-  const escapeLabel = escapeMode === "right_ctrl" ? "Правий Ctrl" : "Ctrl+Alt+Shift+Z";
+  const escapeLabel = escapeMode === "right_ctrl" ? t("screen.rightCtrl") : "Ctrl+Alt+Shift+Z";
+
+  const orderedMonitors = [...sources.monitors].sort(
+    (a, b) => (a.x ?? 0) - (b.x ?? 0) || (a.y ?? 0) - (b.y ?? 0),
+  );
+  const monitorLabel = (m: { is_virtual?: boolean; name: string }, _fallbackIdx: number) => {
+    if (m.is_virtual) {
+      const vList = orderedMonitors.filter((x) => x.is_virtual);
+      const vIdx = vList.findIndex((x) => x.name === m.name);
+      return `V${(vIdx >= 0 ? vIdx : 0) + 1}`;
+    }
+    const pList = orderedMonitors.filter((x) => !x.is_virtual);
+    const pIdx = pList.findIndex((x) => x.name === m.name);
+    return String(pIdx >= 0 ? pIdx + 1 : 1);
+  };
 
   return (
     <>
       <div className="toolbar">
-        {sources.monitors.map((m, idx) => {
+        {orderedMonitors.map((m, idx) => {
           const val = `monitor:${m.id}`;
           const active = selectedSource === val && !!session;
           return (
@@ -823,38 +828,84 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
               key={m.id}
               className={`btn ${active ? "primary" : ""}`}
               onMouseDown={(e) => e.preventDefault()}
-              onClick={() => startSessionFor(val)}
-              title={`${m.name} (${m.width}×${m.height})`}
+              onClick={() => {
+                const isVirt = Boolean(m.is_virtual);
+                setUseVirtualDisplay(isVirt);
+                void startSessionFor(val, isVirt);
+              }}
+              title={`${m.name} (${m.width}×${m.height})${m.is_primary ? " ★" : ""}`}
             >
               <IconMonitor size={13} />
-              {idx + 1}
+              {monitorLabel(m, idx)}
             </button>
           );
         })}
+        {(sources.virtual_display_available || sources.virtual_display_supported) && (
+          <>
+            <button
+              className="btn"
+              disabled={!sources.virtual_display_available}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                const next = !useVirtualDisplay;
+                setUseVirtualDisplay(next);
+                void startSessionFor(selectedSource, next);
+              }}
+              title={
+                sources.virtual_display_available
+                  ? t("screen.virtAvailableTitle", { driver: sources.virtual_display_driver ?? "IddCx" })
+                  : t("screen.virtMissingTitle")
+              }
+            >
+              {t("screen.virtBtn")}
+            </button>
+            {vddActive && (
+              <button
+                className="btn danger icon"
+                title={t("screen.virtOffTitle")}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={async () => {
+                  setUseVirtualDisplay(false);
+                  setVddActive(false);
+                  if (session) {
+                    await api.stopScreenSession(false).catch(() => {});
+                    setSession(null);
+                    await refreshSources();
+                    await startSessionFor("monitor:monitor:0", false);
+                  } else {
+                    void refreshSources();
+                  }
+                }}
+              >
+                ×
+              </button>
+            )}
+          </>
+        )}
         <button
           className="btn icon"
           onClick={refreshSources}
           disabled={!!session}
-          title="Оновити джерела"
+          title={t("screen.refreshSources")}
         >
           <IconRefresh size={13} />
         </button>
         {!session ? (
           <button className="btn primary" onClick={startSession}>
             <IconPlay size={13} />
-            Підключити
+            {t("screen.connect")}
           </button>
         ) : (
           <button className="btn danger" onClick={stopSession}>
             <IconSquare size={13} />
-            Стоп
+            {t("screen.stop")}
           </button>
         )}
         <span className="sep" />
         <button
           className={`btn ${captureKeys ? "ok" : ""}`}
           disabled={!session?.allow_control}
-          title={`Перенаправляє Win, Alt+Tab і мишу на віддалений ПК (щоб не спрацьовували на вашому). Вихід: ${escapeLabel}`}
+          title={t("screen.inputTitle", { escape: escapeLabel })}
           onMouseDown={(e) => e.preventDefault()}
           onClick={() => {
             const next = !captureKeys;
@@ -863,44 +914,28 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
           }}
         >
           {captureKeys ? <IconLock size={13} /> : <IconUnlock size={13} />}
-          {captureKeys ? "Ввід на тому ПК" : "Передати ввід"}
+          {captureKeys ? t("screen.inputRemote") : t("screen.inputForward")}
         </button>
-        <label className="check" title="Синхронізація буфера обміну">
+        <label className="check" title={t("screen.clipboardTitle")}>
           <input
             type="checkbox"
             checked={clipboardSync}
             onChange={(e) => setClipboardSync(e.target.checked)}
           />
           <IconClipboard size={13} />
-          Буфер
-        </label>
-        <label className="check" title="Звук з віддаленого ПК">
-          <input
-            type="checkbox"
-            checked={audioEnabled}
-            onChange={(e) => setAudioEnabled(e.target.checked)}
-          />
-          Звук
-        </label>
-        <label className="check" title="Піксель-у-піксель без масштабування">
-          <input
-            type="checkbox"
-            checked={sharp1to1}
-            onChange={(e) => setSharp1to1(e.target.checked)}
-          />
-          1:1
+          {t("screen.clipboard")}
         </label>
 
         <div className="popover-wrap">
           <button
             className={`btn ${openMenu === "actions" ? "primary" : ""}`}
             disabled={!session?.allow_control}
-            title="Надіслати системні комбінації"
+            title={t("screen.actionsTitle")}
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => setOpenMenu((m) => (m === "actions" ? null : "actions"))}
           >
             <IconZap size={13} />
-            Дії
+            {t("screen.actions")}
           </button>
           {openMenu === "actions" && (
             <div className="popover-menu" style={{ minWidth: 160 }}>
@@ -924,7 +959,7 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
               </button>
               <button
                 className="btn"
-                title="Працює в режимі сервісу Windows"
+                title={t("screen.actionsServiceTitle")}
                 onClick={() => {
                   void api.screenSendSas();
                   setOpenMenu(null);
@@ -939,17 +974,17 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
         <div className="popover-wrap">
           <button
             className={`btn ${openMenu === "settings" ? "primary" : ""}`}
-            title="Налаштування джерела, якості, миші та виходу"
+            title={t("screen.settingsTitle")}
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => setOpenMenu((m) => (m === "settings" ? null : "settings"))}
           >
             <IconSliders size={13} />
-            Параметри
+            {t("screen.settings")}
           </button>
           {openMenu === "settings" && (
             <div className="popover-menu">
               <div className="popover-row">
-                <span>Джерело</span>
+                <span>{t("screen.source")}</span>
                 <select
                   className="select"
                   value={selectedSource}
@@ -963,13 +998,13 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
                   ))}
                   {sources.windows.map((w) => (
                     <option key={w.id} value={`window:${w.id}`}>
-                      Вікно: {w.title} [{w.process_name}]
+                      {t("screen.windowPrefix")} {w.title} [{w.process_name}]
                     </option>
                   ))}
                 </select>
               </div>
               <div className="popover-row">
-                <span>Якість</span>
+                <span>{t("screen.quality")}</span>
                 <select
                   className="select"
                   value={screenMode}
@@ -985,98 +1020,136 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
                     }
                   }}
                 >
-                  <option value="auto">Авто</option>
-                  <option value="crisp">Чіткий (1:1)</option>
-                  <option value="smooth">Плавний (H.264)</option>
+                  <option value="auto">{t("screen.modeAuto")}</option>
+                  <option value="crisp">{t("screen.modeCrisp")}</option>
+                  <option value="smooth">{t("screen.modeSmooth")}</option>
                 </select>
               </div>
               <div className="popover-row">
-                <span>Миша</span>
+                <span>{t("screen.scale")}</span>
+                <label className="check" title={t("screen.scale1to1Title")}>
+                  <input
+                    type="checkbox"
+                    checked={sharp1to1}
+                    onChange={(e) => setSharp1to1(e.target.checked)}
+                  />
+                  {t("screen.scale1to1")}
+                </label>
+              </div>
+              <div className="popover-row">
+                <span>{t("screen.mouse")}</span>
                 <select
                   className="select"
                   value={mouseMode}
                   onChange={(e) => setMouseMode(e.target.value as "auto" | "abs" | "rel")}
                 >
-                  <option value="auto">Авто</option>
-                  <option value="abs">Абсолютна</option>
-                  <option value="rel">Гра (Raw)</option>
+                  <option value="auto">{t("screen.mouseAuto")}</option>
+                  <option value="abs">{t("screen.mouseAbs")}</option>
+                  <option value="rel">{t("screen.mouseRel")}</option>
                 </select>
               </div>
               <div className="popover-row">
-                <span>Вихід</span>
+                <span>{t("screen.escape")}</span>
                 <select
                   className="select"
                   value={escapeMode}
                   onChange={(e) => setEscapeMode(e.target.value as EscapeMode)}
                 >
-                  <option value="right_ctrl">Правий Ctrl</option>
+                  <option value="right_ctrl">{t("screen.rightCtrl")}</option>
                   <option value="ctrl_alt_shift_z">Ctrl+Alt+Shift+Z</option>
                 </select>
               </div>
               <div className="popover-row">
-                <span>Панель</span>
+                <span>{t("screen.panel")}</span>
                 <select
                   className="select"
                   value={topBarMode}
                   onChange={(e) => setTopBarMode(e.target.value as TopBarMode)}
                 >
-                  <option value="hover_delay">Утримання зверху</option>
-                  <option value="always">Постійна</option>
-                  <option value="hidden">Прихована</option>
+                  <option value="hover_delay">{t("screen.panelHover")}</option>
+                  <option value="always">{t("screen.panelAlways")}</option>
+                  <option value="hidden">{t("screen.panelHidden")}</option>
                 </select>
               </div>
               <div className="popover-row">
-                <span>Транспорт звуку</span>
+                <span>{t("screen.audioTransport")}</span>
                 <select
                   className="select"
                   value={audioTransport}
                   onChange={(e) => setAudioTransport(e.target.value as "auto" | "datagram" | "stream")}
                 >
-                  <option value="auto">Авто (Datagram / Stream)</option>
-                  <option value="datagram">Швидкий (Datagram / UDP)</option>
-                  <option value="stream">Надійний (Stream)</option>
+                  <option value="auto">{t("screen.audioAuto")}</option>
+                  <option value="datagram">{t("screen.audioDatagram")}</option>
+                  <option value="stream">{t("screen.audioStream")}</option>
                 </select>
               </div>
               <div className="popover-row">
-                <span>Гучність ({Math.round(audioVolume * 100)}%)</span>
-                <input
-                  type="range"
-                  min={0}
-                  max={1}
-                  step={0.05}
-                  value={audioVolume}
-                  onChange={(e) => setAudioVolume(Number(e.target.value))}
-                />
-              </div>
-              <div
-                className="popover-row"
-                title={
-                  sources?.virtual_display_available
-                    ? `Драйвер: ${sources.virtual_display_driver ?? "IddCx"}`
-                    : "Потрібен драйвер Parsec VDD (IddCx) на хості"
-                }
-              >
-                <span>Вірт. екран</span>
+                <span>{t("screen.audio")}</span>
                 <label className="check">
-                  <input
-                    type="checkbox"
-                    disabled={!sources?.virtual_display_available}
-                    checked={useVirtualDisplay}
-                    onChange={(e) => setUseVirtualDisplay(e.target.checked)}
-                  />
-                  {sources?.virtual_display_available ? "Тимчасовий" : "Нема драйвера"}
+                  <input type="checkbox" checked={audioEnabled} onChange={(e) => setAudioEnabled(e.target.checked)} />
+                  {audioEnabled ? <IconVolume size={14} /> : <IconVolumeMuted size={14} />}
+                  {audioEnabled ? t("screen.enabled") : t("screen.disabled")}
                 </label>
               </div>
+              {audioEnabled && <div className="popover-row audio-settings-row">
+                <span>{t("screen.volume")}</span>
+                <label className="audio-settings-range">
+                  <input type="range" min={0} max={1} step={0.05} value={audioVolume}
+                    aria-label="Remote audio volume" onChange={(e) => setAudioVolume(Number(e.target.value))} />
+                  <output>{Math.round(audioVolume * 100)}%</output>
+                </label>
+              </div>}
+              {(sources?.virtual_display_available || sources?.virtual_display_supported) && (
+                <div
+                  className="popover-row"
+                  title={
+                    sources?.virtual_display_available
+                      ? `Driver: ${sources.virtual_display_driver ?? "IddCx"}`
+                      : t("screen.virtMissingTitle")
+                  }
+                >
+                  <span>{t("screen.virtScreen")}</span>
+                  {sources?.virtual_display_available ? (
+                    <label className="check">
+                      <input
+                        type="checkbox"
+                        checked={useVirtualDisplay}
+                        onChange={(e) => setUseVirtualDisplay(e.target.checked)}
+                      />
+                      {t("screen.virtTemp")}
+                    </label>
+                  ) : (
+                    <button
+                      className="btn primary"
+                      disabled={installingRemoteVdd}
+                      onClick={async () => {
+                        setInstallingRemoteVdd(true);
+                        setError(null);
+                        try {
+                          await api.installRemoteVirtualDisplay(targetHost);
+                          await refreshSources();
+                        } catch (e) {
+                          setError(String(e));
+                        } finally {
+                          setInstallingRemoteVdd(false);
+                        }
+                      }}
+                    >
+                      {installingRemoteVdd ? t("screen.virtInstalling") : t("screen.virtInstall")}
+                    </button>
+                  )}
+                </div>
+              )}
               {useVirtualDisplay && (
                 <div className="popover-row">
-                  <span>Основний</span>
+                  <span>{t("screen.virtPrimary")}</span>
                   <label className="check">
                     <input
                       type="checkbox"
                       checked={virtualMakePrimary}
                       onChange={(e) => setVirtualMakePrimary(e.target.checked)}
                     />
-                    Тимчасово основний
+                    {t("screen.virtTempPrimary")}
                   </label>
                 </div>
               )}
@@ -1086,7 +1159,7 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
 
         <button
           className="btn icon"
-          title="На весь екран"
+          title={t("screen.fullscreen")}
           onMouseDown={(e) => e.preventDefault()}
           onClick={() => {
             setOpenMenu(null);
@@ -1100,10 +1173,47 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
         >
           <IconMaximize size={13} />
         </button>
+        <span className="toolbar-sep" />
+        <div
+          className="audio-control-group"
+          onWheel={(e) => {
+            e.preventDefault();
+            adjustAudioVolume(e.deltaY < 0 ? 0.05 : -0.05);
+          }}
+        >
+          <div className="audio-volume-control">
+            <button
+              className="audio-volume-trigger"
+              type="button"
+              onClick={() => setAudioEnabled((enabled) => !enabled)}
+              title={t("screen.audioToggleTitle", {
+                action: audioEnabled ? t("screen.disableAction") : t("screen.enableAction"),
+                pct: Math.round(audioVolume * 100),
+              })}
+              aria-label={`${audioEnabled ? "Disable" : "Enable"} remote audio`}
+              aria-pressed={audioEnabled}
+            >
+              {!audioEnabled || audioVolume === 0 ? <IconVolumeMuted size={15} /> : <IconVolume size={15} />}
+            </button>
+            <div className="audio-volume-popover">
+              <span>{t("screen.volume")}</span>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.05}
+                value={audioVolume}
+                aria-label="Remote audio volume"
+                onChange={(e) => setAudioVolume(Number(e.target.value))}
+              />
+              <output>{Math.round(audioVolume * 100)}%</output>
+            </div>
+          </div>
+        </div>
         <span className="status-text">
           {session
-            ? `${resLabel} · ${fps} FPS · ${bitrateKbps >= 1000 ? `${(bitrateKbps / 1000).toFixed(1)} Mbps` : `${bitrateKbps} kbps`}${audioEnabled && audioStats ? ` · 🔊 ${audioStats.mode} (${audioStats.jitterMs}ms, ${audioStats.lossPct}% loss)` : ""}`
-            : "очікування"}
+            ? `${resLabel} · ${fps} FPS · ${bitrateKbps >= 1000 ? `${(bitrateKbps / 1000).toFixed(1)} Mbps` : `${bitrateKbps} kbps`}`
+            : t("screen.waiting")}
         </span>
       </div>
 
@@ -1115,12 +1225,12 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
         {error && (
           <div className="error-banner floating">
             <span>{error}</span>
-            <button className="banner-close" title="Закрити" onClick={() => setError(null)}>
+            <button className="banner-close" title={t("screen.close")} onClick={() => setError(null)}>
               ×
             </button>
           </div>
         )}
-        {(isFullscreen || captureKeys) && topBarMode === "hover_delay" && !showOverlayTopBar && (
+        {isFullscreen && topBarMode === "hover_delay" && !showOverlayTopBar && (
           <div className="overlay-notch" style={{ left: `${topBarX}%` }} />
         )}
         {showOverlayTopBar && (
@@ -1143,35 +1253,39 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
           >
             <span
               className="overlay-drag-handle"
-              title="Перетягніть панель уздовж верхнього краю"
+              title={t("screen.dragBarTitle")}
               onMouseDown={startTopBarDrag}
             >
               ⋮⋮
             </span>
-            {sources.monitors.map((m, idx) => (
+            {orderedMonitors.map((m, idx) => (
               <button
                 key={m.id}
                 className={`btn ${selectedSource === `monitor:${m.id}` ? "primary" : ""}`}
-                onClick={() => startSessionFor(`monitor:${m.id}`)}
-                title={`${m.name} (${m.width}×${m.height})`}
+                onClick={() => {
+                  const isVirt = Boolean(m.is_virtual);
+                  setUseVirtualDisplay(isVirt);
+                  void startSessionFor(`monitor:${m.id}`, isVirt);
+                }}
+                title={`${m.name} (${m.width}×${m.height})${m.is_primary ? " ★" : ""}`}
               >
                 <IconMonitor size={12} />
-                {idx + 1}
+                {monitorLabel(m, idx)}
               </button>
             ))}
             <span className="status-text">
-              {resLabel} · {fps} FPS · Вихід: {escapeLabel}
+              {resLabel} · {fps} FPS · {t("screen.escape")}: {escapeLabel}
             </span>
             <button className="btn danger" onClick={exitCaptureAndFullscreen}>
               <IconLogOut size={12} />
-              Вийти
+              {t("screen.escape")}
             </button>
           </div>
         )}
         {!session && (
           <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 8, color: "var(--muted)", fontSize: 13 }}>
             <IconMonitor size={32} style={{ opacity: 0.45 }} />
-            <span>Натисніть «Підключити» або оберіть монітор вище</span>
+            <span>{t("screen.emptyHint")}</span>
           </div>
         )}
         <canvas

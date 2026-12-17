@@ -41,10 +41,13 @@ export interface AccountStatus {
 export interface MonitorInfo {
   id: string;
   name: string;
+  x?: number;
+  y?: number;
   width: number;
   height: number;
   scale_milli: number;
   is_primary: boolean;
+  is_virtual?: boolean;
 }
 
 export interface WindowInfo {
@@ -60,6 +63,7 @@ export interface ScreenSources {
   monitors: MonitorInfo[];
   windows: WindowInfo[];
   virtual_display_available: boolean;
+  virtual_display_supported?: boolean;
   virtual_display_driver: string | null;
 }
 
@@ -214,7 +218,8 @@ export const api = {
       virtualMakePrimary: virtualMakePrimary ?? false,
       virtualFps: 60,
     }),
-  stopScreenSession: () => invoke<void>("stop_screen_session"),
+  stopScreenSession: (keepVdd?: boolean) =>
+    invoke<void>("stop_screen_session", { keepVdd: keepVdd ?? false }),
   screenViewportUpdate: (width: number, height: number, mode?: "auto" | "crisp" | "smooth") =>
     invoke<void>("screen_viewport_update", { width, height, mode: mode ?? null }),
   screenRequestKeyframe: () => invoke<void>("screen_request_keyframe"),
@@ -285,6 +290,16 @@ export const api = {
     invoke<void>("remote_remove_cmd", { targetHost, path, recursive }),
   remoteRename: (targetHost: string, fromPath: string, toPath: string) =>
     invoke<void>("remote_rename_cmd", { targetHost, fromPath, toPath }),
+  probeVirtualDisplay: () =>
+    invoke<{ supported: boolean; available: boolean; driver_name: string | null }>(
+      "probe_virtual_display",
+    ),
+  installVirtualDisplayDriver: () =>
+    invoke<{ supported: boolean; available: boolean; driver_name: string | null }>(
+      "install_virtual_display_driver",
+    ),
+  installRemoteVirtualDisplay: (targetHost: string) =>
+    invoke<string>("install_remote_virtual_display", { targetHost }),
   upgradeHost: (host: string, binaryPath?: string) =>
     invoke<{ previous_version: string; new_version: string; rolled_back: boolean; detail: string }>(
       "upgrade_host",
@@ -356,4 +371,18 @@ export const CODE_TO_HID: Record<string, number> = {
   NumpadDecimal: 0x63, IntlBackslash: 0x64, ContextMenu: 0x65,
   ControlLeft: 0xe0, ShiftLeft: 0xe1, AltLeft: 0xe2, MetaLeft: 0xe3,
   ControlRight: 0xe4, ShiftRight: 0xe5, AltRight: 0xe6, MetaRight: 0xe7,
+  AudioVolumeMute: 0x7f, VolumeMute: 0x7f,
+  AudioVolumeUp: 0x80, VolumeUp: 0x80,
+  AudioVolumeDown: 0x81, VolumeDown: 0x81,
+  MediaTrackNext: 0x100,
+  MediaTrackPrevious: 0x101,
+  MediaStop: 0x102,
+  MediaPlayPause: 0x103,
+  BrowserBack: 0x104,
+  BrowserForward: 0x105,
+  BrowserRefresh: 0x106,
+  BrowserHome: 0x107,
+  LaunchMail: 0x108,
+  LaunchApp2: 0x109,
+  LaunchMediaPlayer: 0x10a,
 };
