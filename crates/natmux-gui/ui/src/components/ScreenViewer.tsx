@@ -102,7 +102,6 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
   const [session, setSession] = useState<ScreenSession | null>(null);
   const [fps, setFps] = useState(0);
   const [bitrateKbps, setBitrateKbps] = useState(0);
-  const [audioStats, setAudioStats] = useState<{ lossPct: number; jitterMs: number; mode: string } | null>(null);
   const [resLabel, setResLabel] = useState("-");
   const [error, setError] = useState<string | null>(null);
   const [clipboardSync, setClipboardSync] = useState(true);
@@ -359,51 +358,16 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
           void ctx.resume();
         }
 
-        let lastSeq: number | null = null;
-        let lastArrivalMs: number | null = null;
-        let lastPtsMs: number | null = null;
-        let jitterMs = 0;
-        let rxCount = 0;
-        let lostCount = 0;
-        const recordAudioTelemetry = (seq: number, ptsUs: number) => {
-          const nowMs = performance.now();
-          const ptsMs = ptsUs / 1000;
-          if (lastSeq !== null && seq > lastSeq + 1) {
-            lostCount += seq - lastSeq - 1;
-          }
-          lastSeq = seq;
-          rxCount += 1;
-          if (lastArrivalMs !== null && lastPtsMs !== null) {
-            const d = Math.abs((nowMs - lastArrivalMs) - (ptsMs - lastPtsMs));
-            jitterMs += (d - jitterMs) / 16;
-          }
-          lastArrivalMs = nowMs;
-          lastPtsMs = ptsMs;
-          if (rxCount % 25 === 0) {
-            const total = rxCount + lostCount;
-            setAudioStats({
-              lossPct: total > 0 ? Math.round((lostCount * 1000) / total) / 10 : 0,
-              jitterMs: Math.round(jitterMs),
-              mode: started.transport,
-            });
-          }
-        };
-
         if (started.ws_url && started.token) {
           ws = new WebSocket(`${started.ws_url}?token=${encodeURIComponent(started.token)}`);
           ws.binaryType = "arraybuffer";
           ws.onmessage = (m) => {
             if (m.data instanceof ArrayBuffer && m.data.byteLength > 12) {
-              const hdr = new DataView(m.data, 0, 12);
-              const ptsUs = Number(hdr.getBigUint64(0, true));
-              const seq = hdr.getUint32(8, true);
-              recordAudioTelemetry(seq, ptsUs);
               pushPcm16(new Uint8Array(m.data, 12));
             }
           };
         } else {
           const u = await api.onAudioPacket((ev) => {
-            recordAudioTelemetry(ev.seq, ev.pts_us);
             const bin = atob(ev.pcm_base64);
             const bytes = new Uint8Array(bin.length);
             for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
@@ -424,7 +388,6 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
     return () => {
       cancelled = true;
       audioGainRef.current = null;
-      setAudioStats(null);
       if (ws) ws.close();
       if (unlisten) unlisten();
       if (proc) proc.disconnect();
@@ -906,18 +869,10 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
             e.preventDefault();
             adjustAudioVolume(e.deltaY < 0 ? 0.05 : -0.05);
           }}>
-          <label className="check" title="Звук з віддаленого ПК">
-            <input
-              type="checkbox"
-              checked={audioEnabled}
-              onChange={(e) => setAudioEnabled(e.target.checked)}
-            />
-            Звук
-          </label>
           <div className="audio-volume-control">
-            <button className="audio-volume-trigger" type="button"
-              title={`Гучність: ${Math.round(audioVolume * 100)}%. Колесо миші змінює гучність`}
-              aria-label={`Remote audio volume ${Math.round(audioVolume * 100)} percent`}>
+            <button className="audio-volume-trigger" type="button" onClick={() => setAudioEnabled((enabled) => !enabled)}
+              title={`${audioEnabled ? "Вимкнути" : "Увімкнути"} звук. Гучність: ${Math.round(audioVolume * 100)}%. Колесо змінює гучність`}
+              aria-label={`${audioEnabled ? "Disable" : "Enable"} remote audio`} aria-pressed={audioEnabled}>
               {!audioEnabled || audioVolume === 0 ? <IconVolumeMuted size={15} /> : <IconVolume size={15} />}
             </button>
             <div className="audio-volume-popover">
@@ -1153,7 +1108,7 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
         </button>
         <span className="status-text">
           {session
-            ? `${resLabel} · ${fps} FPS · ${bitrateKbps >= 1000 ? `${(bitrateKbps / 1000).toFixed(1)} Mbps` : `${bitrateKbps} kbps`}${audioEnabled && audioStats ? ` · 🔊 ${audioStats.mode} (${audioStats.jitterMs}ms, ${audioStats.lossPct}% loss)` : ""}`
+            ? `${resLabel} · ${fps} FPS · ${bitrateKbps >= 1000 ? `${(bitrateKbps / 1000).toFixed(1)} Mbps` : `${bitrateKbps} kbps`}`
             : "очікування"}
         </span>
       </div>
