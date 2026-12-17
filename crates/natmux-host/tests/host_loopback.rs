@@ -800,6 +800,7 @@ async fn host_enforces_capabilities_limits_unknown_streams_and_live_revocation()
             env: BTreeMap::new(),
             attach_session_id: Some(session_id),
             read_only: false,
+            visible_on_host: false,
         })
         .encode_to_bytes()
         .unwrap(),
@@ -1479,6 +1480,7 @@ async fn host_pty_detach_reattach_local_attach_exec_allowlist_and_password_ipc()
             env: BTreeMap::new(),
             attach_session_id: Some(session_id.clone()),
             read_only: false,
+            visible_on_host: false,
         })
         .encode_to_bytes()
         .unwrap(),

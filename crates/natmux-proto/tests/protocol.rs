@@ -788,6 +788,7 @@ fn v01_and_v02_control_and_pty_backward_compatibility() {
         env: BTreeMap::new(),
         attach_session_id: Some("sess-01".to_owned()),
         read_only: true,
+        visible_on_host: false,
     };
     let legacy_decoded_pty = V01PtyOpen::decode(v02_pty_open.encode_to_vec().as_slice()).unwrap();
     assert_eq!(legacy_decoded_pty.cols, 120);
@@ -805,6 +806,7 @@ fn pty_v02_fs_and_local_ipc_v02_roundtrips() {
             env: BTreeMap::new(),
             attach_session_id: Some("sess-42".to_owned()),
             read_only: true,
+            visible_on_host: true,
         }),
         PtyFrame::Detach,
         PtyFrame::Snapshot(PtySnapshot {

@@ -34,6 +34,7 @@ export function TerminalTabs({ targetHost }: Props) {
   const [tabs, setTabs] = useState<TabEntry[]>([]);
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
   const [shell, setShell] = useState("powershell");
+  const [visibleOnHost, setVisibleOnHost] = useState(false);
   const [detached, setDetached] = useState<RemoteSession[]>([]);
   const [error, setError] = useState<string | null>(null);
 
@@ -121,6 +122,7 @@ export function TerminalTabs({ targetHost }: Props) {
         100,
         30,
         attachId,
+        attachId ? false : visibleOnHost,
       );
       term.onData((data) => {
         void api.ptyWrite(opened.tab_id, encodeBase64Utf8(data));
@@ -162,6 +164,22 @@ export function TerminalTabs({ targetHost }: Props) {
     await refreshSessions();
   };
 
+  const popoutTab = async (tabId: string, sessionId: string) => {
+    try {
+      setError(null);
+      await api.ptyDetach(tabId);
+      setTabs((prev) => {
+        const next = prev.filter((t) => t.tabId !== tabId);
+        if (activeTabId === tabId) setActiveTabId(next[0]?.tabId ?? null);
+        return next;
+      });
+      await api.openExternalTerminal(targetHost, sessionId);
+      await refreshSessions();
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
   const closeTab = async (tabId: string) => {
     await api.ptyClose(tabId);
     setTabs((prev) => {
@@ -185,6 +203,14 @@ export function TerminalTabs({ targetHost }: Props) {
         <button className="btn primary" onClick={() => void openTab()}>
           + Новий термінал
         </button>
+        <label className="check" title="Відкрити спільне вікно консолі також на віддаленому ПК">
+          <input
+            type="checkbox"
+            checked={visibleOnHost}
+            onChange={(e) => setVisibleOnHost(e.target.checked)}
+          />
+          Показувати на хості
+        </label>
         <button className="btn" onClick={() => void refreshSessions()}>
           Оновити сесії ({detached.length})
         </button>
@@ -205,6 +231,17 @@ export function TerminalTabs({ targetHost }: Props) {
               onClick={() => setActiveTabId(t.tabId)}
             >
               <span>{t.title}</span>
+              <button
+                className="btn"
+                style={{ padding: "1px 6px" }}
+                title="У зовнішньому вікні"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void popoutTab(t.tabId, t.sessionId);
+                }}
+              >
+                ↗
+              </button>
               <button
                 className="btn"
                 style={{ padding: "1px 6px" }}
