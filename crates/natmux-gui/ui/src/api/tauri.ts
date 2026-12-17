@@ -59,6 +59,8 @@ export interface WindowInfo {
 export interface ScreenSources {
   monitors: MonitorInfo[];
   windows: WindowInfo[];
+  virtual_display_available: boolean;
+  virtual_display_driver: string | null;
 }
 
 export interface ScreenSession {
@@ -198,6 +200,8 @@ export const api = {
     viewportWidth: number,
     viewportHeight: number,
     mode?: "auto" | "crisp" | "smooth",
+    useVirtualDisplay?: boolean,
+    virtualMakePrimary?: boolean,
   ) =>
     invoke<ScreenSession>("start_screen_session", {
       targetHost,
@@ -206,6 +210,9 @@ export const api = {
       viewportWidth,
       viewportHeight,
       mode: mode ?? "auto",
+      useVirtualDisplay: useVirtualDisplay ?? false,
+      virtualMakePrimary: virtualMakePrimary ?? false,
+      virtualFps: 60,
     }),
   stopScreenSession: () => invoke<void>("stop_screen_session"),
   screenViewportUpdate: (width: number, height: number, mode?: "auto" | "crisp" | "smooth") =>

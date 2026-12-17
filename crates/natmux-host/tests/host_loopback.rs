@@ -1825,6 +1825,7 @@ async fn host_v03_screen_start_video_and_input_stream_work() {
                 mode: ScreenMode::Smooth as i32,
                 viewport_width: 1280,
                 viewport_height: 720,
+                ..Default::default()
             })),
         })
         .encode_to_bytes()

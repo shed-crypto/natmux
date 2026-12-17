@@ -93,6 +93,7 @@ async fn e2e_v03_daemon_client_screen_start_subscribe_video_and_input() {
             mode: ScreenMode::Smooth as i32,
             viewport_width: 1280,
             viewport_height: 720,
+            ..Default::default()
         })),
     };
     let (opened, screen_stream) = client.open_screen_stream("local-pc", open).await.unwrap();
@@ -233,6 +234,7 @@ async fn e2e_v03_live_remote_monitor_switch_cursor_and_stability() {
                 mode: ScreenMode::Smooth as i32,
                 viewport_width: 3840,
                 viewport_height: 2160,
+                ..Default::default()
             })),
         };
         let (opened, screen_stream) = client

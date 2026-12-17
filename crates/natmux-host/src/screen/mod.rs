@@ -4,6 +4,7 @@ pub mod capture;
 pub mod crisp;
 pub mod encoder;
 pub mod input;
+pub mod virtual_display;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -552,7 +553,40 @@ mod win_session {
         let (video_tx, mut video_rx) = mpsc::channel::<OutgoingVideo>(6);
         let (init_tx, init_rx) = tokio::sync::oneshot::channel::<CaptureInitResult>();
 
-        let source_ref = start_req.source.clone();
+        let _vdd_guard = if start_req.use_virtual_display {
+            match super::virtual_display::VirtualDisplayGuard::create(
+                start_req.viewport_width,
+                start_req.viewport_height,
+                start_req.virtual_fps,
+                start_req.virtual_make_primary,
+            ) {
+                Ok(guard) => Some(guard),
+                Err((code, msg)) => {
+                    send_screen_rejected(send, code, msg).await?;
+                    return Ok(());
+                }
+            }
+        } else {
+            None
+        };
+
+        let source_ref = if let Some(ref vdd) = _vdd_guard {
+            let resolved_id = super::list_sources()
+                .ok()
+                .and_then(|s| {
+                    s.monitors
+                        .into_iter()
+                        .find(|m| m.name == vdd.monitor_name)
+                        .map(|m| m.id)
+                })
+                .unwrap_or_else(|| "monitor:0".to_owned());
+            Some(super::ScreenSourceRef {
+                kind: natmux_proto::wire::screen::ScreenSourceKind::Monitor as i32,
+                id: resolved_id,
+            })
+        } else {
+            start_req.source.clone()
+        };
         let session_id_bg = session_id.to_owned();
         let stop_tx_bg = stop_tx.clone();
         let kf_bg = Arc::clone(&keyframe_requested);

@@ -90,7 +90,12 @@ type CursorImg = { url: string; hx: number; hy: number; w: number; h: number };
 export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }: Props) {
   const stageRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const [sources, setSources] = useState<ScreenSources>({ monitors: [], windows: [] });
+  const [sources, setSources] = useState<ScreenSources>({
+    monitors: [],
+    windows: [],
+    virtual_display_available: false,
+    virtual_display_driver: null,
+  });
   const [selectedSource, setSelectedSource] = useState("monitor:monitor:0");
   const [session, setSession] = useState<ScreenSession | null>(null);
   const [fps, setFps] = useState(0);
@@ -115,6 +120,8 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
   });
   const [audioTransport, setAudioTransport] = useState<"auto" | "datagram" | "stream">("auto");
   const audioGainRef = useRef<GainNode | null>(null);
+  const [useVirtualDisplay, setUseVirtualDisplay] = useState(false);
+  const [virtualMakePrimary, setVirtualMakePrimary] = useState(true);
   const [sharp1to1, setSharp1to1] = useState(true);
   const [screenMode, setScreenMode] = useState<"auto" | "crisp" | "smooth">("auto");
   const [mouseMode, setMouseMode] = useState<"auto" | "abs" | "rel">("auto");
@@ -594,16 +601,42 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
       const id = sourceStr.slice(colonIdx + 1);
       const rect = stageRef.current?.getBoundingClientRect();
       const dpr = window.devicePixelRatio || 1;
-      const vw = sharp1to1 ? 3840 : Math.max(640, Math.round((rect?.width ?? 1280) * dpr));
-      const vh = sharp1to1 ? 2160 : Math.max(360, Math.round((rect?.height ?? 720) * dpr));
+      const vw = useVirtualDisplay
+        ? Math.max(800, Math.round((rect?.width ?? 1280) * dpr))
+        : sharp1to1
+          ? 3840
+          : Math.max(640, Math.round((rect?.width ?? 1280) * dpr));
+      const vh = useVirtualDisplay
+        ? Math.max(600, Math.round((rect?.height ?? 720) * dpr))
+        : sharp1to1
+          ? 2160
+          : Math.max(360, Math.round((rect?.height ?? 720) * dpr));
       let s: ScreenSession;
       try {
-        s = await api.startScreenSession(targetHost, kind, id, vw, vh, screenMode);
+        s = await api.startScreenSession(
+          targetHost,
+          kind,
+          id,
+          vw,
+          vh,
+          screenMode,
+          useVirtualDisplay,
+          virtualMakePrimary,
+        );
       } catch (firstErr) {
         if (String(firstErr).includes("Busy")) {
           await api.stopScreenSession().catch(() => {});
           await new Promise((r) => window.setTimeout(r, 450));
-          s = await api.startScreenSession(targetHost, kind, id, vw, vh, screenMode);
+          s = await api.startScreenSession(
+            targetHost,
+            kind,
+            id,
+            vw,
+            vh,
+            screenMode,
+            useVirtualDisplay,
+            virtualMakePrimary,
+          );
         } else {
           throw firstErr;
         }
@@ -978,6 +1011,38 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
                   onChange={(e) => setAudioVolume(Number(e.target.value))}
                 />
               </div>
+              <div
+                className="popover-row"
+                title={
+                  sources?.virtual_display_available
+                    ? `Драйвер: ${sources.virtual_display_driver ?? "IddCx"}`
+                    : "Потрібен драйвер Parsec VDD (IddCx) на хості"
+                }
+              >
+                <span>Вірт. екран</span>
+                <label className="check">
+                  <input
+                    type="checkbox"
+                    disabled={!sources?.virtual_display_available}
+                    checked={useVirtualDisplay}
+                    onChange={(e) => setUseVirtualDisplay(e.target.checked)}
+                  />
+                  {sources?.virtual_display_available ? "Тимчасовий" : "Нема драйвера"}
+                </label>
+              </div>
+              {useVirtualDisplay && (
+                <div className="popover-row">
+                  <span>Основний</span>
+                  <label className="check">
+                    <input
+                      type="checkbox"
+                      checked={virtualMakePrimary}
+                      onChange={(e) => setVirtualMakePrimary(e.target.checked)}
+                    />
+                    Тимчасово основний
+                  </label>
+                </div>
+              )}
             </div>
           )}
         </div>
