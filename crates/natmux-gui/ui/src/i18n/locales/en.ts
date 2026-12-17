@@ -89,6 +89,7 @@ export const en: Record<TranslationKey, string> = {
   "host.allow": "Allow",
   "host.deny": "Deny",
   "host.authorizedClients": "Authorized clients ({count}):",
+  "host.activePtySessions": "Active PTY sessions:",
 
   // Screen Viewer
   "screen.virtBtn": "+ Virt",
@@ -104,8 +105,13 @@ export const en: Record<TranslationKey, string> = {
   "screen.clipboardTitle": "Clipboard sync",
   "screen.actions": "Actions",
   "screen.actionsTitle": "Send system key combos",
+  "screen.actionsServiceTitle": "Works in Windows service mode",
   "screen.settings": "Settings",
-  "screen.settingsTitle": "Settings",
+  "screen.settingsTitle": "Source, quality, mouse, and release settings",
+  "screen.source": "Source",
+  "screen.windowPrefix": "Window:",
+  "screen.quality": "Quality",
+  "screen.dragBarTitle": "Drag bar along the top edge",
   "screen.mode": "Mode",
   "screen.modeAuto": "Auto",
   "screen.modeCrisp": "Crisp (1:1)",

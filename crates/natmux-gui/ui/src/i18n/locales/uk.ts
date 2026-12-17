@@ -85,6 +85,7 @@ export const uk = {
   "host.allow": "Дозволити",
   "host.deny": "Відхилити",
   "host.authorizedClients": "Авторизовані клієнти ({count}):",
+  "host.activePtySessions": "Активні PTY-сесії:",
 
   // Screen Viewer
   "screen.virtBtn": "+ Вірт",
@@ -100,8 +101,13 @@ export const uk = {
   "screen.clipboardTitle": "Синхронізація буфера обміну",
   "screen.actions": "Дії",
   "screen.actionsTitle": "Надіслати системні комбінації",
+  "screen.actionsServiceTitle": "Працює в режимі сервісу Windows",
   "screen.settings": "Параметри",
-  "screen.settingsTitle": "Параметри",
+  "screen.settingsTitle": "Налаштування джерела, якості, миші та виходу",
+  "screen.source": "Джерело",
+  "screen.windowPrefix": "Вікно:",
+  "screen.quality": "Якість",
+  "screen.dragBarTitle": "Перетягніть панель уздовж верхнього краю",
   "screen.mode": "Режим",
   "screen.modeAuto": "Авто",
   "screen.modeCrisp": "Чіткий (1:1)",

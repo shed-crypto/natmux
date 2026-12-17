@@ -348,7 +348,7 @@ export function HostPanel() {
       </div>
 
       <div className="row">
-        <strong style={{ fontSize: 12 }}>Активні PTY-сесії:</strong>
+        <strong style={{ fontSize: 12 }}>{t("host.activePtySessions")}</strong>
         {overview.sessions.map((s) => (
           <button
             key={s.session_id}

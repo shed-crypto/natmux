@@ -359,7 +359,7 @@ export function FileManager({ targetHost }: Props) {
               <input
                 className="input"
                 autoFocus
-                placeholder="Назва нової папки..."
+                placeholder={t("files.createFolderPlaceholder")}
                 style={{ flex: 1, minWidth: 0 }}
                 value={newDirName}
                 onChange={(e) => setNewDirName(e.target.value)}
@@ -381,7 +381,7 @@ export function FileManager({ targetHost }: Props) {
               </button>
               <button
                 className="btn icon"
-                title="Скасувати"
+                title={t("files.cancel")}
                 onClick={() => {
                   setCreatingDir(false);
                   setNewDirName("");

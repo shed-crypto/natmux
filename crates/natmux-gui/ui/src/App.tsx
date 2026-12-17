@@ -57,8 +57,7 @@ function SessionWindow({
   theme: ThemeMode;
   toggleTheme: () => void;
 }) {
-  const { locale, cycleLocale, t } = useI18n();
-  const localeLabel = SUPPORTED_LOCALES.find((l) => l.code === locale)?.label ?? locale.toUpperCase();
+  const { locale, setLocale, t } = useI18n();
   const [openHosts, setOpenHosts] = useState<string[]>(initialHost ? [initialHost] : []);
   const [activeHost, setActiveHost] = useState<string | null>(initialHost || null);
   const [hostSubTabs, setHostSubTabs] = useState<Record<string, HostSubTab>>({});
@@ -172,14 +171,19 @@ function SessionWindow({
           >
             <IconPlus size={13} />
           </button>
-          <button
-            className="host-tab"
-            style={{ marginLeft: "auto", fontSize: 11, fontWeight: 600 }}
+          <select
+            className="select"
+            style={{ marginLeft: "auto", padding: "2px 6px", fontSize: 11, fontWeight: 600 }}
             title={t("app.language")}
-            onClick={cycleLocale}
+            value={locale}
+            onChange={(e) => setLocale(e.target.value as typeof locale)}
           >
-            {localeLabel}
-          </button>
+            {SUPPORTED_LOCALES.map((l) => (
+              <option key={l.code} value={l.code}>
+                {l.label}
+              </option>
+            ))}
+          </select>
           <button
             className="host-tab"
             title={theme === "dark" ? t("app.lightTheme") : t("app.darkTheme")}
@@ -337,8 +341,7 @@ function SessionWindow({
 }
 
 function MainLauncherWindow({ theme, toggleTheme }: { theme: ThemeMode; toggleTheme: () => void }) {
-  const { locale, cycleLocale, t } = useI18n();
-  const localeLabel = SUPPORTED_LOCALES.find((l) => l.code === locale)?.label ?? locale.toUpperCase();
+  const { locale, setLocale, t } = useI18n();
   const [peers, setPeers] = useState<PeersList>({ saved: [], discovered: [] });
   const [selectedHost, setSelectedHost] = useState<string | null>(null);
   const [peerStatus, setPeerStatus] = useState<PeerStatus | null>(null);
@@ -423,14 +426,19 @@ function MainLauncherWindow({ theme, toggleTheme }: { theme: ThemeMode; toggleTh
         <div className="sidebar-header">
           <span>natmux</span>
           <div className="row" style={{ gap: 4 }}>
-            <button
-              className="btn icon"
-              style={{ padding: "2px 6px", fontSize: 10, fontWeight: 600 }}
+            <select
+              className="select"
+              style={{ padding: "2px 4px", fontSize: 10, fontWeight: 600 }}
               title={t("app.language")}
-              onClick={cycleLocale}
+              value={locale}
+              onChange={(e) => setLocale(e.target.value as typeof locale)}
             >
-              {localeLabel}
-            </button>
+              {SUPPORTED_LOCALES.map((l) => (
+                <option key={l.code} value={l.code}>
+                  {l.label}
+                </option>
+              ))}
+            </select>
             <button
               className="btn icon"
               style={{ padding: "2px 5px" }}

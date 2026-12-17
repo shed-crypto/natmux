@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { api, CODE_TO_HID, type ScreenEvent, type ScreenSession, type ScreenSources } from "../api/tauri";
+import { useI18n } from "../i18n";
 import {
   IconClipboard,
   IconLock,
@@ -90,6 +91,7 @@ function rgbaBase64ToDataUrl(b64: string, width: number, height: number): string
 type CursorImg = { url: string; hx: number; hy: number; w: number; h: number };
 
 export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }: Props) {
+  const { t } = useI18n();
   const stageRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [sources, setSources] = useState<ScreenSources>({
@@ -783,7 +785,7 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
   }
   cssScaleRef.current = cssScale;
 
-  const escapeLabel = escapeMode === "right_ctrl" ? "Правий Ctrl" : "Ctrl+Alt+Shift+Z";
+  const escapeLabel = escapeMode === "right_ctrl" ? t("screen.rightCtrl") : "Ctrl+Alt+Shift+Z";
 
   return (
     <>
@@ -817,36 +819,36 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
           }}
           title={
             sources.virtual_display_available
-              ? `Створити тимчасовий віртуальний монітор (${sources.virtual_display_driver ?? "IddCx"})`
-              : "Віртуальний монітор (потрібен драйвер Parsec VDD на хості)"
+              ? t("screen.virtAvailableTitle", { driver: sources.virtual_display_driver ?? "IddCx" })
+              : t("screen.virtMissingTitle")
           }
         >
-          + Вірт
+          {t("screen.virtBtn")}
         </button>
         <button
           className="btn icon"
           onClick={refreshSources}
           disabled={!!session}
-          title="Оновити джерела"
+          title={t("screen.refreshSources")}
         >
           <IconRefresh size={13} />
         </button>
         {!session ? (
           <button className="btn primary" onClick={startSession}>
             <IconPlay size={13} />
-            Підключити
+            {t("screen.connect")}
           </button>
         ) : (
           <button className="btn danger" onClick={stopSession}>
             <IconSquare size={13} />
-            Стоп
+            {t("screen.stop")}
           </button>
         )}
         <span className="sep" />
         <button
           className={`btn ${captureKeys ? "ok" : ""}`}
           disabled={!session?.allow_control}
-          title={`Перенаправляє Win, Alt+Tab і мишу на віддалений ПК (щоб не спрацьовували на вашому). Вихід: ${escapeLabel}`}
+          title={t("screen.inputTitle", { escape: escapeLabel })}
           onMouseDown={(e) => e.preventDefault()}
           onClick={() => {
             const next = !captureKeys;
@@ -855,28 +857,28 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
           }}
         >
           {captureKeys ? <IconLock size={13} /> : <IconUnlock size={13} />}
-          {captureKeys ? "Ввід на тому ПК" : "Передати ввід"}
+          {captureKeys ? t("screen.inputRemote") : t("screen.inputForward")}
         </button>
-        <label className="check" title="Синхронізація буфера обміну">
+        <label className="check" title={t("screen.clipboardTitle")}>
           <input
             type="checkbox"
             checked={clipboardSync}
             onChange={(e) => setClipboardSync(e.target.checked)}
           />
           <IconClipboard size={13} />
-          Буфер
+          {t("screen.clipboard")}
         </label>
 
         <div className="popover-wrap">
           <button
             className={`btn ${openMenu === "actions" ? "primary" : ""}`}
             disabled={!session?.allow_control}
-            title="Надіслати системні комбінації"
+            title={t("screen.actionsTitle")}
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => setOpenMenu((m) => (m === "actions" ? null : "actions"))}
           >
             <IconZap size={13} />
-            Дії
+            {t("screen.actions")}
           </button>
           {openMenu === "actions" && (
             <div className="popover-menu" style={{ minWidth: 160 }}>
@@ -900,7 +902,7 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
               </button>
               <button
                 className="btn"
-                title="Працює в режимі сервісу Windows"
+                title={t("screen.actionsServiceTitle")}
                 onClick={() => {
                   void api.screenSendSas();
                   setOpenMenu(null);
@@ -915,17 +917,17 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
         <div className="popover-wrap">
           <button
             className={`btn ${openMenu === "settings" ? "primary" : ""}`}
-            title="Налаштування джерела, якості, миші та виходу"
+            title={t("screen.settingsTitle")}
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => setOpenMenu((m) => (m === "settings" ? null : "settings"))}
           >
             <IconSliders size={13} />
-            Параметри
+            {t("screen.settings")}
           </button>
           {openMenu === "settings" && (
             <div className="popover-menu">
               <div className="popover-row">
-                <span>Джерело</span>
+                <span>{t("screen.source")}</span>
                 <select
                   className="select"
                   value={selectedSource}
@@ -939,13 +941,13 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
                   ))}
                   {sources.windows.map((w) => (
                     <option key={w.id} value={`window:${w.id}`}>
-                      Вікно: {w.title} [{w.process_name}]
+                      {t("screen.windowPrefix")} {w.title} [{w.process_name}]
                     </option>
                   ))}
                 </select>
               </div>
               <div className="popover-row">
-                <span>Якість</span>
+                <span>{t("screen.quality")}</span>
                 <select
                   className="select"
                   value={screenMode}
@@ -961,79 +963,79 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
                     }
                   }}
                 >
-                  <option value="auto">Авто</option>
-                  <option value="crisp">Чіткий (1:1)</option>
-                  <option value="smooth">Плавний (H.264)</option>
+                  <option value="auto">{t("screen.modeAuto")}</option>
+                  <option value="crisp">{t("screen.modeCrisp")}</option>
+                  <option value="smooth">{t("screen.modeSmooth")}</option>
                 </select>
               </div>
               <div className="popover-row">
-                <span>Масштаб</span>
-                <label className="check" title="Піксель-у-піксель без серверного даунскейлу">
+                <span>{t("screen.scale")}</span>
+                <label className="check" title={t("screen.scale1to1Title")}>
                   <input
                     type="checkbox"
                     checked={sharp1to1}
                     onChange={(e) => setSharp1to1(e.target.checked)}
                   />
-                  1:1 (повна роздільність)
+                  {t("screen.scale1to1")}
                 </label>
               </div>
               <div className="popover-row">
-                <span>Миша</span>
+                <span>{t("screen.mouse")}</span>
                 <select
                   className="select"
                   value={mouseMode}
                   onChange={(e) => setMouseMode(e.target.value as "auto" | "abs" | "rel")}
                 >
-                  <option value="auto">Авто</option>
-                  <option value="abs">Абсолютна</option>
-                  <option value="rel">Гра (Raw)</option>
+                  <option value="auto">{t("screen.mouseAuto")}</option>
+                  <option value="abs">{t("screen.mouseAbs")}</option>
+                  <option value="rel">{t("screen.mouseRel")}</option>
                 </select>
               </div>
               <div className="popover-row">
-                <span>Вихід</span>
+                <span>{t("screen.escape")}</span>
                 <select
                   className="select"
                   value={escapeMode}
                   onChange={(e) => setEscapeMode(e.target.value as EscapeMode)}
                 >
-                  <option value="right_ctrl">Правий Ctrl</option>
+                  <option value="right_ctrl">{t("screen.rightCtrl")}</option>
                   <option value="ctrl_alt_shift_z">Ctrl+Alt+Shift+Z</option>
                 </select>
               </div>
               <div className="popover-row">
-                <span>Панель</span>
+                <span>{t("screen.panel")}</span>
                 <select
                   className="select"
                   value={topBarMode}
                   onChange={(e) => setTopBarMode(e.target.value as TopBarMode)}
                 >
-                  <option value="hover_delay">Утримання зверху</option>
-                  <option value="always">Постійна</option>
-                  <option value="hidden">Прихована</option>
+                  <option value="hover_delay">{t("screen.panelHover")}</option>
+                  <option value="always">{t("screen.panelAlways")}</option>
+                  <option value="hidden">{t("screen.panelHidden")}</option>
                 </select>
               </div>
               <div className="popover-row">
-                <span>Транспорт звуку</span>
+                <span>{t("screen.audioTransport")}</span>
                 <select
                   className="select"
                   value={audioTransport}
                   onChange={(e) => setAudioTransport(e.target.value as "auto" | "datagram" | "stream")}
                 >
-                  <option value="auto">Авто (Datagram / Stream)</option>
-                  <option value="datagram">Швидкий (Datagram / UDP)</option>
-                  <option value="stream">Надійний (Stream)</option>
+                  <option value="auto">{t("screen.audioAuto")}</option>
+                  <option value="datagram">{t("screen.audioDatagram")}</option>
+                  <option value="stream">{t("screen.audioStream")}</option>
                 </select>
               </div>
               <div className="popover-row">
-                <span>Звук</span>
+                <span>{t("screen.audio")}</span>
                 <label className="check">
                   <input type="checkbox" checked={audioEnabled} onChange={(e) => setAudioEnabled(e.target.checked)} />
                   {audioEnabled ? <IconVolume size={14} /> : <IconVolumeMuted size={14} />}
-                  {audioEnabled ? "Увімкнено" : "Вимкнено"}
+                  {audioEnabled ? t("screen.enabled") : t("screen.disabled")}
                 </label>
               </div>
               {audioEnabled && <div className="popover-row audio-settings-row">
-                <span>Гучність</span>
+                <span>{t("screen.volume")}</span>
                 <label className="audio-settings-range">
                   <input type="range" min={0} max={1} step={0.05} value={audioVolume}
                     aria-label="Remote audio volume" onChange={(e) => setAudioVolume(Number(e.target.value))} />
@@ -1044,11 +1046,11 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
                 className="popover-row"
                 title={
                   sources?.virtual_display_available
-                    ? `Драйвер: ${sources.virtual_display_driver ?? "IddCx"}`
-                    : "Потрібен драйвер Parsec VDD (IddCx) на хості"
+                    ? `Driver: ${sources.virtual_display_driver ?? "IddCx"}`
+                    : t("screen.virtMissingTitle")
                 }
               >
-                <span>Вірт. екран</span>
+                <span>{t("screen.virtScreen")}</span>
                 {sources?.virtual_display_available ? (
                   <label className="check">
                     <input
@@ -1056,7 +1058,7 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
                       checked={useVirtualDisplay}
                       onChange={(e) => setUseVirtualDisplay(e.target.checked)}
                     />
-                    Тимчасовий
+                    {t("screen.virtTemp")}
                   </label>
                 ) : (
                   <button
@@ -1075,20 +1077,20 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
                       }
                     }}
                   >
-                    {installingRemoteVdd ? "Встановлення..." : "Встановити"}
+                    {installingRemoteVdd ? t("screen.virtInstalling") : t("screen.virtInstall")}
                   </button>
                 )}
               </div>
               {useVirtualDisplay && (
                 <div className="popover-row">
-                  <span>Основний</span>
+                  <span>{t("screen.virtPrimary")}</span>
                   <label className="check">
                     <input
                       type="checkbox"
                       checked={virtualMakePrimary}
                       onChange={(e) => setVirtualMakePrimary(e.target.checked)}
                     />
-                    Тимчасово основний
+                    {t("screen.virtTempPrimary")}
                   </label>
                 </div>
               )}
@@ -1098,7 +1100,7 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
 
         <button
           className="btn icon"
-          title="На весь екран"
+          title={t("screen.fullscreen")}
           onMouseDown={(e) => e.preventDefault()}
           onClick={() => {
             setOpenMenu(null);
@@ -1125,14 +1127,17 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
               className="audio-volume-trigger"
               type="button"
               onClick={() => setAudioEnabled((enabled) => !enabled)}
-              title={`${audioEnabled ? "Вимкнути" : "Увімкнути"} звук. Гучність: ${Math.round(audioVolume * 100)}%. Колесо змінює гучність`}
+              title={t("screen.audioToggleTitle", {
+                action: audioEnabled ? t("screen.disableAction") : t("screen.enableAction"),
+                pct: Math.round(audioVolume * 100),
+              })}
               aria-label={`${audioEnabled ? "Disable" : "Enable"} remote audio`}
               aria-pressed={audioEnabled}
             >
               {!audioEnabled || audioVolume === 0 ? <IconVolumeMuted size={15} /> : <IconVolume size={15} />}
             </button>
             <div className="audio-volume-popover">
-              <span>Гучність</span>
+              <span>{t("screen.volume")}</span>
               <input
                 type="range"
                 min={0}
@@ -1149,7 +1154,7 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
         <span className="status-text">
           {session
             ? `${resLabel} · ${fps} FPS · ${bitrateKbps >= 1000 ? `${(bitrateKbps / 1000).toFixed(1)} Mbps` : `${bitrateKbps} kbps`}`
-            : "очікування"}
+            : t("screen.waiting")}
         </span>
       </div>
 
@@ -1161,7 +1166,7 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
         {error && (
           <div className="error-banner floating">
             <span>{error}</span>
-            <button className="banner-close" title="Закрити" onClick={() => setError(null)}>
+            <button className="banner-close" title={t("screen.close")} onClick={() => setError(null)}>
               ×
             </button>
           </div>
@@ -1189,7 +1194,7 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
           >
             <span
               className="overlay-drag-handle"
-              title="Перетягніть панель уздовж верхнього краю"
+              title={t("screen.dragBarTitle")}
               onMouseDown={startTopBarDrag}
             >
               ⋮⋮
@@ -1206,18 +1211,18 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
               </button>
             ))}
             <span className="status-text">
-              {resLabel} · {fps} FPS · Вихід: {escapeLabel}
+              {resLabel} · {fps} FPS · {t("screen.escape")}: {escapeLabel}
             </span>
             <button className="btn danger" onClick={exitCaptureAndFullscreen}>
               <IconLogOut size={12} />
-              Вийти
+              {t("screen.escape")}
             </button>
           </div>
         )}
         {!session && (
           <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 8, color: "var(--muted)", fontSize: 13 }}>
             <IconMonitor size={32} style={{ opacity: 0.45 }} />
-            <span>Натисніть «Підключити» або оберіть монітор вище</span>
+            <span>{t("screen.emptyHint")}</span>
           </div>
         )}
         <canvas

@@ -512,7 +512,8 @@ pub fn install_virtual_display_driver() -> Result<VirtualDisplayProbe, String> {
             "$ErrorActionPreference = 'Stop'; \
              [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
              $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/nomi-san/parsec-vdd/releases/latest' -Headers @{{ 'User-Agent' = 'natmux' }}; \
-             $asset = $rel.assets | Where-Object {{ $_.name -match '^parsec-vdd-.*\\.exe$' }} | Select-Object -First 1; \
+             $asset = $rel.assets | Where-Object {{ $_.name -match '-setup\\.exe$' }} | Select-Object -First 1; \
+             if (-not $asset) {{ $asset = $rel.assets | Where-Object {{ $_.name -match '\\.exe$' }} | Select-Object -First 1 }}; \
              if (-not $asset) {{ throw 'Could not find parsec-vdd installer in GitHub releases' }}; \
              $dst = '{installer_escaped}'; \
              Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $dst; \
