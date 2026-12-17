@@ -472,6 +472,7 @@ async fn e2e_v03_live_remote_clipboard_key_latency_and_bitrate() {
             mode: ScreenMode::Smooth as i32,
             viewport_width: 3840,
             viewport_height: 2160,
+            ..Default::default()
         })),
     };
     let (opened, screen_stream) = client

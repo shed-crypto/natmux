@@ -1,6 +1,7 @@
 //! Unidirectional `Input` stream wire messages (`client -> host`).
 
 use bytes::{Bytes, BytesMut};
+use prost::Message;
 
 use crate::constants::MAX_CONTROL_FRAME;
 use crate::error::ProtoError;
@@ -17,6 +18,48 @@ const TAG_LOCK_STATE: u8 = 0x06;
 const TAG_RELEASE_ALL: u8 = 0x07;
 const TAG_CLOSE: u8 = 0x08;
 const TAG_MOUSE_REL: u8 = 0x09;
+
+/// Datagram discriminator byte identifying a [`MouseRelDatagram`] payload (`v0.5`).
+pub const INPUT_DATAGRAM_TAG: u8 = 0xB1;
+
+/// Compact relative mouse movement datagram (`client -> host`) bypassing stream head-of-line blocking (`v0.5`).
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct MouseRelDatagram {
+    /// Active screen `session_id` returned by `ScreenAccepted`.
+    #[prost(string, tag = "1")]
+    pub session_id: String,
+    /// Relative horizontal delta.
+    #[prost(sint32, tag = "2")]
+    pub dx: i32,
+    /// Relative vertical delta.
+    #[prost(sint32, tag = "3")]
+    pub dy: i32,
+}
+
+impl MouseRelDatagram {
+    /// Encodes this message as a QUIC datagram prefixed with [`INPUT_DATAGRAM_TAG`].
+    #[must_use]
+    pub fn encode_datagram(&self) -> Bytes {
+        let mut buf = BytesMut::with_capacity(1 + self.encoded_len());
+        buf.extend_from_slice(&[INPUT_DATAGRAM_TAG]);
+        let _ = self.encode(&mut buf);
+        buf.freeze()
+    }
+
+    /// Decodes a QUIC datagram payload prefixed with [`INPUT_DATAGRAM_TAG`].
+    pub fn decode_datagram(raw: &[u8]) -> Result<Self, ProtoError> {
+        let Some((&tag, rest)) = raw.split_first() else {
+            return Err(ProtoError::Incomplete { needed: 1 });
+        };
+        if tag != INPUT_DATAGRAM_TAG {
+            return Err(ProtoError::UnknownFrameTag {
+                stream: StreamType::Input,
+                tag,
+            });
+        }
+        Self::decode(rest).map_err(ProtoError::from)
+    }
+}
 
 /// Initial binding frame sent by the client on a unidirectional `Input` stream.
 #[derive(Clone, PartialEq, Eq, prost::Message)]

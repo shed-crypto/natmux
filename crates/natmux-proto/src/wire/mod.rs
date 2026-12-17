@@ -35,8 +35,8 @@ pub use fs::{
     FsStatRequest, FsStatResponse, fs_open,
 };
 pub use input::{
-    InputFrame, InputStreamHeader, KeyEvent, LockStateEvent, MouseAbsEvent, MouseButtonEvent,
-    MouseRelEvent, MouseWheelEvent,
+    INPUT_DATAGRAM_TAG, InputFrame, InputStreamHeader, KeyEvent, LockStateEvent, MouseAbsEvent,
+    MouseButtonEvent, MouseRelDatagram, MouseRelEvent, MouseWheelEvent,
 };
 pub use local_ipc::{
     AccountInitRequest, AccountLoginRequest, AccountLogoutRequest, AccountStatusRequest,

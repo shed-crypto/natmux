@@ -440,6 +440,27 @@ impl ScreenSubsystem {
         injector.release_all();
         Ok(())
     }
+
+    /// Applies an unreliable `MouseRel` QUIC datagram when bound to the active controllable session.
+    pub fn handle_mouse_rel_datagram(&self, session_id: &str, dx: i32, dy: i32) {
+        let active_rect = {
+            let guard = self
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard
+                .as_ref()
+                .filter(|s| s.session_id == session_id && s.allow_control)
+                .map(|s| s.monitor_rect)
+        };
+        if let Some(monitor_rect) = active_rect {
+            let mut injector = InputInjector::new();
+            injector.apply(
+                InputFrame::MouseRel(natmux_proto::wire::input::MouseRelEvent { dx, dy }),
+                monitor_rect,
+            );
+        }
+    }
 }
 
 /// Sends a typed `ScreenFrame::Rejected` frame.

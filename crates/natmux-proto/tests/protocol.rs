@@ -1407,4 +1407,16 @@ fn audio_frames_and_datagram_roundtrip() {
     assert_eq!(decoded, packet);
     assert!(AudioPacket::decode_datagram(&[]).is_err());
     assert!(AudioPacket::decode_datagram(&[0x01]).is_err());
+
+    let mouse_dgram = natmux_proto::wire::MouseRelDatagram {
+        session_id: "scr-1".to_owned(),
+        dx: -14,
+        dy: 27,
+    };
+    let encoded_m = mouse_dgram.encode_datagram();
+    assert_eq!(
+        natmux_proto::wire::MouseRelDatagram::decode_datagram(&encoded_m).unwrap(),
+        mouse_dgram
+    );
+    assert!(natmux_proto::wire::MouseRelDatagram::decode_datagram(&[]).is_err());
 }

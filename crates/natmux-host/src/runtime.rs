@@ -526,6 +526,18 @@ async fn serve_authenticated_peer(peer: AuthenticatedPeer, ctx: DispatcherContex
                     let _ = uni.stop(ErrorCode::Unsupported);
                 }
             }
+            res = conn.read_datagram() => {
+                if let Ok(raw) = res
+                    && raw.first() == Some(&natmux_proto::wire::INPUT_DATAGRAM_TAG)
+                    && let Ok(pkt) = natmux_proto::wire::MouseRelDatagram::decode_datagram(&raw)
+                    && lookup_peer_capability(&ctx.acl, &peer_key, Capability::ScreenControl)
+                        .await
+                        .is_ok()
+                {
+                    ctx.screen
+                        .handle_mouse_rel_datagram(&pkt.session_id, pkt.dx, pkt.dy);
+                }
+            }
             res = conn.inner().accept_bi() => {
                 let (send, mut recv) = match res {
                     Ok(pair) => pair,
