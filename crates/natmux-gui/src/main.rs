@@ -143,6 +143,18 @@ fn main() {
             commands::local_pty_resize,
             commands::local_pty_detach,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running natmux GUI");
+        .build(tauri::generate_context!())
+        .expect("error while building natmux GUI")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                let client = app_handle.state::<state::GuiState>().client.clone();
+                tauri::async_runtime::block_on(async move {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(800),
+                        client.shutdown(),
+                    )
+                    .await;
+                });
+            }
+        });
 }
