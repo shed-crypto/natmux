@@ -49,6 +49,7 @@ struct ActiveScreenSession {
 /// Host screen subsystem enforcing a single active screen session per host.
 #[derive(Clone)]
 pub struct ScreenSubsystem {
+    #[cfg_attr(not(windows), allow(dead_code))]
     config: ScreenConfig,
     audit: Option<AuditLogger>,
     active: Arc<Mutex<Option<ActiveScreenSession>>>,
@@ -343,7 +344,7 @@ impl ScreenSubsystem {
                 recv,
                 shutdown,
                 stop_rx,
-                keyframe_notify,
+                keyframe_requested,
             );
             send_screen_rejected(
                 send,
@@ -351,7 +352,7 @@ impl ScreenSubsystem {
                 "live screen streaming is only supported on Windows hosts in v0.3",
             )
             .await?;
-            return Ok(());
+            Ok(())
         }
 
         #[cfg(windows)]

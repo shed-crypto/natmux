@@ -1424,6 +1424,7 @@ mod win {
 }
 
 #[cfg(not(windows))]
+#[allow(missing_docs)]
 mod stub {
     use natmux_proto::ErrorCode;
     use natmux_proto::wire::screen::{ScreenSnapshot, ScreenSourceRef, ScreenSourcesList};
