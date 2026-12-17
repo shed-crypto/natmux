@@ -113,7 +113,9 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
   });
   const [audioVolume, setAudioVolume] = useState<number>(() => {
     try {
-      const v = Number(localStorage.getItem("natmux_audio_vol"));
+      const raw = localStorage.getItem("natmux_audio_vol_v2");
+      if (raw === null || raw.trim() === "") return 0.8;
+      const v = Number(raw);
       return Number.isFinite(v) && v >= 0 && v <= 1 ? v : 0.8;
     } catch {
       return 0.8;
@@ -427,7 +429,7 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
   useEffect(() => {
     try {
       localStorage.setItem("natmux_audio_enabled", audioEnabled ? "1" : "0");
-      localStorage.setItem("natmux_audio_vol", String(audioVolume));
+      localStorage.setItem("natmux_audio_vol_v2", String(audioVolume));
     } catch {
       // ignore storage errors
     }
@@ -832,6 +834,28 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
           );
         })}
         <button
+          className={`btn ${useVirtualDisplay ? "primary" : ""}`}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => {
+            if (!sources.virtual_display_available) {
+              setError("Віртуальний монітор потребує драйвера Parsec VDD (IddCx) на віддаленому ПК");
+              return;
+            }
+            const next = !useVirtualDisplay;
+            setUseVirtualDisplay(next);
+            if (next) {
+              void startSessionFor(selectedSource);
+            }
+          }}
+          title={
+            sources.virtual_display_available
+              ? `Створити тимчасовий віртуальний монітор (${sources.virtual_display_driver ?? "IddCx"})`
+              : "Віртуальний монітор (потрібен драйвер Parsec VDD на хості)"
+          }
+        >
+          + Вірт
+        </button>
+        <button
           className="btn icon"
           onClick={refreshSources}
           disabled={!!session}
@@ -882,6 +906,18 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
           />
           Звук
         </label>
+        {audioEnabled && (
+          <input
+            type="range"
+            min={0}
+            max={1}
+            step={0.05}
+            value={audioVolume}
+            onChange={(e) => setAudioVolume(Number(e.target.value))}
+            title={`Гучність: ${Math.round(audioVolume * 100)}%`}
+            style={{ width: 64, accentColor: "var(--accent)", cursor: "pointer" }}
+          />
+        )}
         <label className="check" title="Піксель-у-піксель без масштабування">
           <input
             type="checkbox"
