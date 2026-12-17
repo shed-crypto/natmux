@@ -500,6 +500,7 @@ async fn e2e_v02_pty_detach_sessions_reattach_and_host_attach() {
         env: BTreeMap::new(),
         attach_session_id: None,
         read_only: false,
+        visible_on_host: false,
     };
     let (_, ipc_stream) = daemon
         .open_stream("pty-box", StreamType::Pty, open.encode_to_vec())
