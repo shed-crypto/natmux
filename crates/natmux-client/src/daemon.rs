@@ -550,6 +550,17 @@ impl DaemonCore {
         Ok(pooled.subscribe_video(session_id).await)
     }
 
+    pub(crate) async fn subscribe_audio(
+        &self,
+        target_host: &str,
+        session_id: &str,
+    ) -> Result<tokio::sync::mpsc::Receiver<natmux_proto::wire::audio::AudioPacket>, ClientError>
+    {
+        let (_, peer) = self.pool.resolve_target(target_host).await?;
+        let pooled = self.pool.get_or_connect(&peer).await?;
+        Ok(pooled.subscribe_audio(session_id).await)
+    }
+
     pub(crate) async fn open_input_stream(
         &self,
         target_host: &str,

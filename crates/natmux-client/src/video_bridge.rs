@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use futures_util::SinkExt;
+use natmux_proto::wire::audio::AudioPacket;
 use natmux_proto::wire::local_ipc::VideoBridgeResponse;
 use natmux_proto::wire::video::{VideoFrameChunk, VideoTileFrame};
 use rand::RngCore;
@@ -30,15 +31,89 @@ pub enum BridgedVideoFrame {
 /// Binds a one-time localhost WebSocket endpoint forwarding `rx` frames to the first
 /// authenticated GUI client presenting `?token=<token>`.
 pub async fn spawn_video_bridge(
-    mut rx: mpsc::Receiver<BridgedVideoFrame>,
-    mut shutdown: watch::Receiver<bool>,
+    rx: mpsc::Receiver<BridgedVideoFrame>,
+    shutdown: watch::Receiver<bool>,
 ) -> Result<VideoBridgeResponse, ClientError> {
+    spawn_ws_bridge(rx, shutdown, |item| match item {
+        BridgedVideoFrame::H264(chunk) => {
+            let mut packet = Vec::with_capacity(17 + chunk.annex_b.len());
+            packet.extend_from_slice(&chunk.pts_us.to_le_bytes());
+            packet.extend_from_slice(&chunk.width.to_le_bytes());
+            packet.extend_from_slice(&chunk.height.to_le_bytes());
+            packet.push(u8::from(chunk.is_keyframe));
+            packet.extend_from_slice(&chunk.annex_b);
+            packet
+        }
+        BridgedVideoFrame::Tiles(tf) => {
+            let mut packet = Vec::with_capacity(21 + tf.tiles.len() * 64 * 64 * 4);
+            packet.extend_from_slice(&tf.pts_us.to_le_bytes());
+            packet.extend_from_slice(&tf.frame_width.to_le_bytes());
+            packet.extend_from_slice(&tf.frame_height.to_le_bytes());
+            let mut flags = 0x02u8;
+            if tf.is_full_frame {
+                flags |= 0x01;
+            }
+            packet.push(flags);
+            let mut valid_tiles: Vec<(u32, u32, u32, u32, Vec<u8>)> =
+                Vec::with_capacity(tf.tiles.len());
+            for t in tf.tiles {
+                let expected = (t.width as usize)
+                    .saturating_mul(t.height as usize)
+                    .saturating_mul(4);
+                if expected == 0 {
+                    continue;
+                }
+                if let Ok(raw) = zstd::bulk::decompress(&t.zstd_rgba, expected)
+                    && raw.len() == expected
+                {
+                    valid_tiles.push((t.x, t.y, t.width, t.height, raw));
+                }
+            }
+            packet.extend_from_slice(&(valid_tiles.len() as u32).to_le_bytes());
+            for (x, y, tw, th, raw) in valid_tiles {
+                packet.extend_from_slice(&x.to_le_bytes());
+                packet.extend_from_slice(&y.to_le_bytes());
+                packet.extend_from_slice(&tw.to_le_bytes());
+                packet.extend_from_slice(&th.to_le_bytes());
+                packet.extend_from_slice(&raw);
+            }
+            packet
+        }
+    })
+    .await
+}
+
+/// Binds a one-time localhost WebSocket endpoint forwarding [`AudioPacket`] PCM payloads
+/// (`[pts_us: u64 LE][seq: u32 LE][pcm_i16...]`) to `natmux-gui`.
+pub async fn spawn_audio_bridge(
+    rx: mpsc::Receiver<AudioPacket>,
+    shutdown: watch::Receiver<bool>,
+) -> Result<VideoBridgeResponse, ClientError> {
+    spawn_ws_bridge(rx, shutdown, |pkt| {
+        let mut frame = Vec::with_capacity(12 + pkt.payload.len());
+        frame.extend_from_slice(&pkt.pts_us.to_le_bytes());
+        frame.extend_from_slice(&pkt.seq.to_le_bytes());
+        frame.extend_from_slice(&pkt.payload);
+        frame
+    })
+    .await
+}
+
+async fn spawn_ws_bridge<T, F>(
+    mut rx: mpsc::Receiver<T>,
+    mut shutdown: watch::Receiver<bool>,
+    mut encode_fn: F,
+) -> Result<VideoBridgeResponse, ClientError>
+where
+    T: Send + 'static,
+    F: FnMut(T) -> Vec<u8> + Send + 'static,
+{
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
-        .map_err(|e| ClientError::io("bind localhost video WebSocket bridge", e))?;
+        .map_err(|e| ClientError::io("bind localhost media WebSocket bridge", e))?;
     let addr = listener
         .local_addr()
-        .map_err(|e| ClientError::io("read localhost video WebSocket address", e))?;
+        .map_err(|e| ClientError::io("read localhost media WebSocket address", e))?;
 
     let mut raw_tok = [0u8; 16];
     rand::rngs::OsRng.fill_bytes(&mut raw_tok);
@@ -75,7 +150,7 @@ pub async fn spawn_video_bridge(
                     Ok(resp)
                 } else {
                     let mut err =
-                        ErrorResponse::new(Some("unauthorized video bridge token".to_owned()));
+                        ErrorResponse::new(Some("unauthorized media bridge token".to_owned()));
                     *err.status_mut() =
                         tokio_tungstenite::tungstenite::http::StatusCode::UNAUTHORIZED;
                     Err(err)
@@ -86,7 +161,7 @@ pub async fn spawn_video_bridge(
             match ws_res {
                 Ok(ws) => break ws,
                 Err(_) => {
-                    debug!("video bridge rejected unauthorized or failed WebSocket handshake");
+                    debug!("media bridge rejected unauthorized or failed WebSocket handshake");
                 }
             }
         };
@@ -103,52 +178,7 @@ pub async fn spawn_video_bridge(
                     let Some(item) = item else {
                         break;
                     };
-                    let packet = match item {
-                        BridgedVideoFrame::H264(chunk) => {
-                            let mut packet = Vec::with_capacity(17 + chunk.annex_b.len());
-                            packet.extend_from_slice(&chunk.pts_us.to_le_bytes());
-                            packet.extend_from_slice(&chunk.width.to_le_bytes());
-                            packet.extend_from_slice(&chunk.height.to_le_bytes());
-                            packet.push(u8::from(chunk.is_keyframe));
-                            packet.extend_from_slice(&chunk.annex_b);
-                            packet
-                        }
-                        BridgedVideoFrame::Tiles(tf) => {
-                            let mut packet = Vec::with_capacity(21 + tf.tiles.len() * 64 * 64 * 4);
-                            packet.extend_from_slice(&tf.pts_us.to_le_bytes());
-                            packet.extend_from_slice(&tf.frame_width.to_le_bytes());
-                            packet.extend_from_slice(&tf.frame_height.to_le_bytes());
-                            let mut flags = 0x02u8;
-                            if tf.is_full_frame {
-                                flags |= 0x01;
-                            }
-                            packet.push(flags);
-                            let mut valid_tiles: Vec<(u32, u32, u32, u32, Vec<u8>)> =
-                                Vec::with_capacity(tf.tiles.len());
-                            for t in tf.tiles {
-                                let expected = (t.width as usize)
-                                    .saturating_mul(t.height as usize)
-                                    .saturating_mul(4);
-                                if expected == 0 {
-                                    continue;
-                                }
-                                if let Ok(raw) = zstd::bulk::decompress(&t.zstd_rgba, expected)
-                                    && raw.len() == expected
-                                {
-                                    valid_tiles.push((t.x, t.y, t.width, t.height, raw));
-                                }
-                            }
-                            packet.extend_from_slice(&(valid_tiles.len() as u32).to_le_bytes());
-                            for (x, y, tw, th, raw) in valid_tiles {
-                                packet.extend_from_slice(&x.to_le_bytes());
-                                packet.extend_from_slice(&y.to_le_bytes());
-                                packet.extend_from_slice(&tw.to_le_bytes());
-                                packet.extend_from_slice(&th.to_le_bytes());
-                                packet.extend_from_slice(&raw);
-                            }
-                            packet
-                        }
-                    };
+                    let packet = encode_fn(item);
                     if ws.send(Message::Binary(packet.into())).await.is_err() {
                         break;
                     }

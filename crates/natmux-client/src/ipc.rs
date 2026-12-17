@@ -169,6 +169,16 @@ async fn execute_management_rpc(
                 bridge,
             )))
         }
+        local_request::Kind::SubscribeAudio(req) => {
+            let rx = core
+                .subscribe_audio(&req.target_host, &req.session_id)
+                .await?;
+            let bridge =
+                crate::video_bridge::spawn_audio_bridge(rx, core.subscribe_shutdown()).await?;
+            Ok(LocalResponse::new(local_response::Kind::VideoBridge(
+                bridge,
+            )))
+        }
         local_request::Kind::UpgradeHost(req) => {
             let resp = core.upgrade_host(&req).await?;
             Ok(LocalResponse::new(local_response::Kind::UpgradeHost(resp)))
@@ -397,6 +407,7 @@ const fn is_bidirectional_proxy_stream(stream_type: StreamType) -> bool {
             | StreamType::Screen
             | StreamType::Clipboard
             | StreamType::Upgrade
+            | StreamType::Audio
     )
 }
 

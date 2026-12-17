@@ -1294,3 +1294,77 @@ async fn uni_directional_video_and_input_streams_roundtrip_on_loopback() {
     client_ep.close().await;
     host_ep.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quic_datagram_roundtrip_on_loopback() {
+    let host_dir = NodeDir::new("dgram-host");
+    let client_dir = NodeDir::new("dgram-client");
+    let host_paths = ConfigPaths::from_dir(host_dir.path());
+    let client_paths = ConfigPaths::from_dir(client_dir.path());
+
+    let host_state = init_host_state(&host_paths).unwrap();
+    let client_state = init_client_state(&client_paths).unwrap();
+
+    let host_ep = NatmuxEndpoint::bind(EndpointConfig::loopback(host_state.secret_key))
+        .await
+        .unwrap();
+    let client_ep = NatmuxEndpoint::bind(EndpointConfig::loopback(client_state.secret_key))
+        .await
+        .unwrap();
+
+    let shared_acl = Arc::new(RwLock::new(host_state.acl));
+    let pairing = Arc::new(PairingManager::new());
+    let ticket = pairing.create_ticket(Role::Admin, None);
+    let gate = HostHandshakeGate::from_host_config(
+        &host_state.config,
+        Arc::clone(&shared_acl),
+        Some(host_paths.acl()),
+        Arc::clone(&pairing),
+    );
+
+    let g1 = gate.clone();
+    let h1 = host_ep.clone();
+    let host_task = tokio::spawn(async move {
+        let conn = h1.accept_connection(TEST_TIMEOUT).await?.unwrap();
+        let peer = host_handshake(conn.clone(), &g1).await?;
+        assert!(conn.max_datagram_size().unwrap_or(0) >= 512);
+        conn.send_datagram(bytes::Bytes::from_static(b"audio-dgram-ok"))?;
+        let echo = tokio::time::timeout(TEST_TIMEOUT, conn.read_datagram())
+            .await
+            .expect("datagram echo timeout")?;
+        assert_eq!(echo.as_ref(), b"mouse-dgram-ok");
+        drop(peer);
+        Ok::<(), natmux_net::NetError>(())
+    });
+
+    let conn = client_ep
+        .connect(host_ep.addr(), TEST_TIMEOUT)
+        .await
+        .unwrap();
+    let _outcome = client_handshake_with_options(
+        &conn,
+        "dgram-client",
+        vec![],
+        ClientHandshakeOptions {
+            pair_secret: Some(ticket.secret),
+            ..Default::default()
+        },
+        TEST_TIMEOUT,
+    )
+    .await
+    .unwrap();
+
+    assert!(conn.max_datagram_size().unwrap_or(0) >= 512);
+    let msg = tokio::time::timeout(TEST_TIMEOUT, conn.read_datagram())
+        .await
+        .expect("read_datagram timeout")
+        .unwrap();
+    assert_eq!(msg.as_ref(), b"audio-dgram-ok");
+    conn.send_datagram(bytes::Bytes::from_static(b"mouse-dgram-ok"))
+        .unwrap();
+
+    host_task.await.unwrap().unwrap();
+    conn.close(b"done");
+    client_ep.close().await;
+    host_ep.close().await;
+}

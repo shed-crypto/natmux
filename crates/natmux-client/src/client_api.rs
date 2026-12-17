@@ -235,6 +235,22 @@ impl DaemonClient {
         }
     }
 
+    /// Subscribes to a local WebSocket audio bridge for an active `aud-*` session.
+    pub async fn subscribe_audio(
+        &self,
+        target_host: &str,
+        session_id: &str,
+    ) -> Result<VideoBridgeResponse, ClientError> {
+        let req = LocalRequest::new(local_request::Kind::SubscribeAudio(SubscribeVideoRequest {
+            target_host: target_host.to_owned(),
+            session_id: session_id.to_owned(),
+        }));
+        match self.rpc(req).await? {
+            local_response::Kind::VideoBridge(resp) => Ok(resp),
+            other => Err(unexpected_kind("VideoBridge", &other)),
+        }
+    }
+
     /// Performs a staged remote self-upgrade of `target_host` with automatic rollback.
     pub async fn upgrade_host(
         &self,

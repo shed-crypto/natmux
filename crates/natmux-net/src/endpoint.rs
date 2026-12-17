@@ -501,6 +501,25 @@ impl NatmuxConnection {
         Ok(FramedRecvStream::new(recv, stream_type))
     }
 
+    /// Returns the maximum payload size in bytes for unreliable QUIC datagrams on this connection,
+    /// or `None` if datagrams are disabled by the peer.
+    #[must_use]
+    pub fn max_datagram_size(&self) -> Option<usize> {
+        self.conn.max_datagram_size()
+    }
+
+    /// Sends an unreliable QUIC datagram without retransmission or head-of-line blocking.
+    pub fn send_datagram(&self, payload: bytes::Bytes) -> Result<(), NetError> {
+        self.conn.send_datagram(payload)?;
+        Ok(())
+    }
+
+    /// Waits for and returns the next incoming unreliable QUIC datagram.
+    pub async fn read_datagram(&self) -> Result<bytes::Bytes, NetError> {
+        let data = self.conn.read_datagram().await?;
+        Ok(data)
+    }
+
     /// Returns path, RTT, and bandwidth diagnostics suitable for `natmux status`.
     #[must_use]
     pub fn stats_summary(&self) -> ConnectionStatsSummary {

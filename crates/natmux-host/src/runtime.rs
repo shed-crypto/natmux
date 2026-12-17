@@ -23,6 +23,7 @@ use natmux_proto::{Capability, ErrorCode, ProtoError, RawFrame, Role, StreamType
 use tokio::sync::{RwLock, watch};
 use tracing::{debug, info, warn};
 
+use crate::audio::AudioSubsystem;
 use crate::audit::{AuditEventKind, AuditLogger};
 use crate::clipboard::ClipboardSubsystem;
 use crate::confirm::{ApprovalRejectReason, ConfirmationGate, DEFAULT_APPROVAL_TIMEOUT};
@@ -69,6 +70,7 @@ pub struct HostRuntime {
     exec: ExecSubsystem,
     fs: FsSubsystem,
     screen: ScreenSubsystem,
+    audio: AudioSubsystem,
     clipboard: ClipboardSubsystem,
     upgrade: UpgradeManager,
     audit: AuditLogger,
@@ -137,6 +139,7 @@ impl HostRuntime {
         let exec = ExecSubsystem::new(state.config.shells.clone());
         let fs = FsSubsystem::new(state.config.fs.clone()).with_audit(audit.clone());
         let screen = ScreenSubsystem::new(state.config.screen.clone()).with_audit(audit.clone());
+        let audio = AudioSubsystem::new().with_audit(audit.clone());
         let clipboard = ClipboardSubsystem::new();
         let target_binary = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("natmux"));
         cleanup_upgrade_artifacts(&target_binary);
@@ -186,6 +189,7 @@ impl HostRuntime {
             exec,
             fs,
             screen,
+            audio,
             clipboard,
             upgrade,
             audit,
@@ -344,6 +348,7 @@ impl HostRuntime {
                         exec: self.exec.clone(),
                         fs: self.fs.clone(),
                         screen: self.screen.clone(),
+                        audio: self.audio.clone(),
                         clipboard: self.clipboard.clone(),
                         upgrade: self.upgrade.clone(),
                         shared_config: Arc::clone(&self.shared_config),
@@ -438,6 +443,7 @@ struct DispatcherContext {
     exec: ExecSubsystem,
     fs: FsSubsystem,
     screen: ScreenSubsystem,
+    audio: AudioSubsystem,
     clipboard: ClipboardSubsystem,
     upgrade: UpgradeManager,
     shared_config: Arc<RwLock<HostConfig>>,
@@ -683,6 +689,44 @@ async fn serve_authenticated_peer(peer: AuthenticatedPeer, ctx: DispatcherContex
                                 .await
                             {
                                 debug!(peer = %peer_name, error = %err, "Clipboard stream ended");
+                            }
+                        }));
+                    }
+                    StreamType::Audio => {
+                        let ctx = ctx.clone();
+                        let cancel_rx = conn_cancel_rx.clone();
+                        let peer_name = peer_name.clone();
+                        let conn_clone = conn.clone();
+                        stream_tasks.push(tokio::spawn(async move {
+                            let mut ctrl_send = framed_send;
+                            let peer_ctx = match lookup_peer_capability(
+                                &ctx.acl,
+                                &peer_key,
+                                Capability::Audio,
+                            )
+                            .await
+                            {
+                                Ok(p) => p,
+                                Err((code, msg)) => {
+                                    let _ = send_control_rejected(&mut ctrl_send, code, msg).await;
+                                    return;
+                                }
+                            };
+                            let stream_id = ctx.next_stream_id.fetch_add(1, Ordering::Relaxed);
+                            if let Err(err) = ctx
+                                .audio
+                                .handle_audio_stream(
+                                    stream_id,
+                                    &peer_ctx.id,
+                                    &peer_ctx.name,
+                                    conn_clone,
+                                    ctrl_send,
+                                    framed_recv,
+                                    cancel_rx,
+                                )
+                                .await
+                            {
+                                debug!(peer = %peer_name, error = %err, "Audio stream ended");
                             }
                         }));
                     }
