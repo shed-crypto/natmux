@@ -482,6 +482,68 @@ mod win_vdd {
     }
 }
 
+/// Downloads and installs the signed Parsec VDD (`IddCx`) driver on Windows (with UAC prompt).
+pub fn install_virtual_display_driver() -> Result<VirtualDisplayProbe, String> {
+    let current = probe_virtual_display();
+    if current.available {
+        return Ok(current);
+    }
+
+    #[cfg(not(windows))]
+    {
+        Err("Automatic Parsec VDD installation is only supported on Windows".to_owned())
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::path::PathBuf;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let local_app_data = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let driver_dir = local_app_data.join("natmux").join("drivers");
+        std::fs::create_dir_all(&driver_dir).map_err(|e| e.to_string())?;
+        let installer_path = driver_dir.join("parsec-vdd-setup.exe");
+        let installer_escaped = installer_path.display().to_string().replace('\'', "''");
+
+        let ps_script = format!(
+            "$ErrorActionPreference = 'Stop'; \
+             [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
+             $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/nomi-san/parsec-vdd/releases/latest' -Headers @{{ 'User-Agent' = 'natmux' }}; \
+             $asset = $rel.assets | Where-Object {{ $_.name -match '^parsec-vdd-.*\\.exe$' }} | Select-Object -First 1; \
+             if (-not $asset) {{ throw 'Could not find parsec-vdd installer in GitHub releases' }}; \
+             $dst = '{installer_escaped}'; \
+             Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $dst; \
+             $p = Start-Process -FilePath $dst -ArgumentList '/S' -Verb RunAs -Wait -PassThru; \
+             if ($p.ExitCode -ne 0) {{ throw ('Installer exited with code ' + $p.ExitCode) }}"
+        );
+
+        let out = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            let msg = if !stderr.is_empty() { stderr } else { stdout };
+            return Err(if msg.is_empty() {
+                "Failed to install Parsec VDD driver".to_owned()
+            } else {
+                msg
+            });
+        }
+
+        let after = probe_virtual_display();
+        if !after.available {
+            return Err("Installer finished, but Parsec VDD driver is not yet detected (a reboot may be required)".to_owned());
+        }
+        Ok(after)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
