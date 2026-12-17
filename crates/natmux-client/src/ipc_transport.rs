@@ -1,6 +1,8 @@
 //! Platform-specific local IPC listener and connector derived from `ConfigPaths`.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::PathBuf;
+#[cfg(windows)]
+use std::path::{Component, Path};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 

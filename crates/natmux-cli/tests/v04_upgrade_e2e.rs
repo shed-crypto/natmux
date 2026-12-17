@@ -23,10 +23,17 @@ impl TempWorkspace {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
-            "natmux_{prefix}_{}_{}",
+        // Keep path short so Unix domain sockets (`daemon.sock`) stay well below `SUN_LEN` (108 bytes).
+        let base_tmp = if cfg!(unix) {
+            std::env::temp_dir()
+        } else {
+            PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        };
+        let _ = prefix;
+        let path = base_tmp.join(format!(
+            "nm_{}_{}",
             std::process::id(),
-            nanos
+            nanos % 1_000_000_000
         ));
         fs::create_dir_all(&path).unwrap();
         Self { path }
@@ -45,6 +52,7 @@ fn natmux_bin() -> PathBuf {
 
 fn start_isolated_host(bin: &Path, cfg_dir: &Path) {
     let out = Command::new(bin)
+        .env("NATMUX_LOOPBACK", "1")
         .arg("--config-dir")
         .arg(cfg_dir)
         .arg("host")
@@ -61,6 +69,7 @@ fn start_isolated_host(bin: &Path, cfg_dir: &Path) {
 
 fn stop_isolated_host(bin: &Path, cfg_dir: &Path) {
     let _ = Command::new(bin)
+        .env("NATMUX_LOOPBACK", "1")
         .arg("--config-dir")
         .arg(cfg_dir)
         .arg("host")
@@ -90,6 +99,10 @@ async fn wait_for_host_ipc_version(cfg_dir: &Path, timeout: Duration) -> Option<
 
 #[tokio::test]
 async fn v04_apply_upgrade_rolls_back_on_crash_and_missing_confirm_and_succeeds() {
+    // Ensure spawned host/daemon processes stay on loopback in CI without public relay access.
+    unsafe {
+        std::env::set_var("NATMUX_LOOPBACK", "1");
+    }
     let ws = TempWorkspace::new("v04_upgrade_e2e");
     let host_cfg = ws.path.join("host_cfg");
     let client_cfg = ws.path.join("client_cfg");
@@ -196,6 +209,7 @@ async fn v04_apply_upgrade_rolls_back_on_crash_and_missing_confirm_and_succeeds(
 
     // Also verify ACL + OS mismatch + UpgradeConfirm over real QUIC via daemon + pair!
     let pair_out = Command::new(&target_exe)
+        .env("NATMUX_LOOPBACK", "1")
         .arg("--config-dir")
         .arg(&host_cfg)
         .arg("--json")
@@ -210,19 +224,23 @@ async fn v04_apply_upgrade_rolls_back_on_crash_and_missing_confirm_and_succeeds(
     let pair_json: serde_json::Value = serde_json::from_slice(&pair_out.stdout).unwrap();
     let ticket = pair_json["ticket"].as_str().unwrap();
 
-    let cli_pair = Command::new(natmux_bin())
-        .arg("--config-dir")
-        .arg(&client_cfg)
-        .arg("pair")
-        .arg(ticket)
-        .arg("--name")
-        .arg("h1")
-        .output()
-        .unwrap();
-    assert!(cli_pair.status.success());
+    // Use in-process ClientDaemon with loopback=true so Linux CI never blocks on background stdout pipes
+    // or external iroh relays.
+    let client_paths = ConfigPaths::from_dir(&client_cfg);
+    let mut daemon = natmux_client::ClientDaemon::start_with_options(
+        client_paths.clone(),
+        natmux_client::DaemonOptions {
+            idle_timeout: Some(Duration::from_secs(30)),
+            loopback: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let client = natmux_client::DaemonClient::new(client_paths);
+    client.pair(ticket, Some("h1")).await.unwrap();
 
     // Viewer role must be rejected with Forbidden on Upgrade stream.
-    let client = natmux_client::DaemonClient::new(ConfigPaths::from_dir(&client_cfg));
     let bad_open = UpgradeOpen {
         target_version: initial_ver.clone(),
         target_os: host_os().to_owned(),
@@ -253,5 +271,6 @@ async fn v04_apply_upgrade_rolls_back_on_crash_and_missing_confirm_and_succeeds(
     .unwrap();
 
     let _ = client.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), daemon.wait()).await;
     stop_isolated_host(&target_exe, &host_cfg);
 }

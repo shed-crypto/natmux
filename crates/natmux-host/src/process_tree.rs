@@ -214,6 +214,15 @@ mod unix {
         if raw_pid <= 0 {
             return false;
         }
+        // Reap exited direct children so a zombie is not reported as alive by `kill(pid, 0)`.
+        let mut status: libc::c_int = 0;
+        let waited = unsafe { libc::waitpid(raw_pid, &raw mut status, libc::WNOHANG) };
+        if waited == raw_pid {
+            return false;
+        }
+        if waited == 0 {
+            return true;
+        }
         // Signal 0 checks existence without sending an actual signal.
         let rc = unsafe { libc::kill(raw_pid, 0) };
         if rc == 0 {

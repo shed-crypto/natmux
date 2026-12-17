@@ -1,5 +1,6 @@
 //! Typed Protobuf wire messages and framed stream envelopes.
 
+pub mod audio;
 pub mod clipboard;
 pub mod control;
 pub mod exec;
@@ -18,6 +19,10 @@ use crate::constants::FRAME_HEADER_LEN;
 use crate::error::ProtoError;
 use crate::framing::validate_payload_len;
 
+pub use audio::{
+    AUDIO_DATAGRAM_TAG, AudioAccepted, AudioCodec, AudioFrame, AudioMute, AudioPacket, AudioStart,
+    AudioStop, AudioTransport,
+};
 pub use clipboard::{ClipboardFrame, ClipboardText};
 pub use control::{
     AccountPeerRecord, AccountProof, ConnError, ControlFrame, Hello, OpenAccepted, OpenRejected,
@@ -30,8 +35,8 @@ pub use fs::{
     FsStatRequest, FsStatResponse, fs_open,
 };
 pub use input::{
-    InputFrame, InputStreamHeader, KeyEvent, LockStateEvent, MouseAbsEvent, MouseButtonEvent,
-    MouseRelEvent, MouseWheelEvent,
+    INPUT_DATAGRAM_TAG, InputFrame, InputStreamHeader, KeyEvent, LockStateEvent, MouseAbsEvent,
+    MouseButtonEvent, MouseRelDatagram, MouseRelEvent, MouseWheelEvent,
 };
 pub use local_ipc::{
     AccountInitRequest, AccountLoginRequest, AccountLogoutRequest, AccountStatusRequest,

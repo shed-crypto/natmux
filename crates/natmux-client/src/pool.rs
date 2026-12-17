@@ -10,6 +10,7 @@ use natmux_net::{
     FramedSendStream, NatmuxConnection, NatmuxEndpoint, PairingTicket, PersonalAccount, SavedPeer,
     client_handshake_with_options, merge_account_peers,
 };
+use natmux_proto::wire::audio::{AUDIO_DATAGRAM_TAG, AudioPacket};
 use natmux_proto::wire::control::{AccountPeerRecord, OpenAccepted, OpenRejected, Welcome};
 use natmux_proto::wire::input::{InputFrame, InputStreamHeader};
 use natmux_proto::wire::local_ipc::{PairByPasswordRequest, PairResponse};
@@ -37,6 +38,7 @@ pub struct PooledHostConn {
     _control_stream: Mutex<FramedBiStream>,
     video_routes: Arc<Mutex<HashMap<String, mpsc::Sender<BridgedVideoFrame>>>>,
     video_routes_notify: Arc<Notify>,
+    audio_routes: Arc<Mutex<HashMap<String, mpsc::Sender<AudioPacket>>>>,
 }
 
 impl PooledHostConn {
@@ -47,6 +49,7 @@ impl PooledHostConn {
             _control_stream: Mutex::new(control_stream),
             video_routes: Arc::new(Mutex::new(HashMap::new())),
             video_routes_notify: Arc::new(Notify::new()),
+            audio_routes: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -58,6 +61,16 @@ impl PooledHostConn {
             guard.insert(session_id.to_owned(), tx);
         }
         self.video_routes_notify.notify_waiters();
+        rx
+    }
+
+    /// Registers a bounded (`capacity = 32`) receiver for inbound `Audio` datagrams of `session_id`.
+    pub async fn subscribe_audio(&self, session_id: &str) -> mpsc::Receiver<AudioPacket> {
+        let (tx, rx) = mpsc::channel(32);
+        self.audio_routes
+            .lock()
+            .await
+            .insert(session_id.to_owned(), tx);
         rx
     }
 
@@ -588,9 +601,14 @@ impl ConnectionPool {
         let pooled = Arc::new(PooledHostConn::new(conn.clone(), welcome, control_stream));
         let video_routes = Arc::clone(&pooled.video_routes);
         let video_notify = Arc::clone(&pooled.video_routes_notify);
+        let audio_routes = Arc::clone(&pooled.audio_routes);
         let uni_conn = conn.clone();
         tokio::spawn(async move {
             pump_inbound_uni_streams(uni_conn, video_routes, video_notify).await;
+        });
+        let dgram_conn = conn.clone();
+        tokio::spawn(async move {
+            pump_inbound_datagrams(dgram_conn, audio_routes).await;
         });
 
         let previous = {
@@ -783,6 +801,29 @@ async fn open_and_await_accept(
             stream: stream_type,
             tag: other,
         })),
+    }
+}
+
+async fn pump_inbound_datagrams(
+    conn: NatmuxConnection,
+    audio_routes: Arc<Mutex<HashMap<String, mpsc::Sender<AudioPacket>>>>,
+) {
+    while let Ok(raw) = conn.read_datagram().await {
+        if raw.first() != Some(&AUDIO_DATAGRAM_TAG) {
+            continue;
+        }
+        let Ok(pkt) = AudioPacket::decode_datagram(&raw) else {
+            continue;
+        };
+        let tx = {
+            let guard = audio_routes.lock().await;
+            guard.get(&pkt.session_id).cloned()
+        };
+        if let Some(tx) = tx
+            && matches!(tx.try_send(pkt), Err(mpsc::error::TrySendError::Closed(_)))
+        {
+            audio_routes.lock().await.retain(|_, v| !v.is_closed());
+        }
     }
 }
 

@@ -625,13 +625,56 @@ async fn execute_list(
     policy: &FsPeerPolicy,
     send: &mut FramedSendStream,
 ) -> Result<(String, String, String, u64), FsOpError> {
-    let target = resolve_target_path(&req.path, policy)
-        .map_err(|(c, m)| FsOpError::new(c, m, "list", &req.path))?;
     let limit = req
         .limit
         .map(|l| usize::try_from(l).unwrap_or(MCP_MAX_LIST_ENTRIES))
         .unwrap_or(MCP_MAX_LIST_ENTRIES)
         .clamp(1, MCP_MAX_LIST_ENTRIES);
+
+    #[cfg(windows)]
+    if req.path == "/" && resolve_policy_roots(policy).0 {
+        let cursor = req.cursor.clone();
+        let mut collected = Vec::new();
+        for letter in b'A'..=b'Z' {
+            let name = format!("{}:", letter as char);
+            if let Some(after) = cursor.as_deref()
+                && name.as_str() <= after
+            {
+                continue;
+            }
+            if Path::new(&format!("{name}\\")).exists() {
+                collected.push(FsEntry {
+                    name,
+                    is_dir: true,
+                    is_symlink: false,
+                    size: 0,
+                    mtime_unix_secs: None,
+                    unix_mode: None,
+                });
+            }
+        }
+        let next_cursor = if collected.len() > limit {
+            collected.truncate(limit);
+            collected.last().map(|e| e.name.clone())
+        } else {
+            None
+        };
+        let count = u64::try_from(collected.len()).unwrap_or(0);
+        send_accepted(stream_id, "list", &req.path, send).await?;
+        let resp = encode_checked(
+            &FsFrame::ListResp(FsListResponse {
+                entries: collected,
+                next_cursor,
+            }),
+            "list",
+            &req.path,
+        )?;
+        send_frame_checked(send, &resp, "list", &req.path).await?;
+        return Ok(("list".to_owned(), req.path, "metadata".to_owned(), count));
+    }
+
+    let target = resolve_target_path(&req.path, policy)
+        .map_err(|(c, m)| FsOpError::new(c, m, "list", &req.path))?;
     let cursor = req.cursor.clone();
 
     let (entries, next_cursor) = join_blocking(

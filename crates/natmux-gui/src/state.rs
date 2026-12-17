@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use natmux_client::{ClientIpcSend, DaemonClient, ensure_daemon_running};
 use natmux_net::{ConfigPaths, resolve_config_dir};
+use natmux_proto::wire::audio::AudioFrame;
 use natmux_proto::wire::pty::PtyFrame;
 use tokio::sync::{Mutex, mpsc};
 
@@ -40,6 +41,8 @@ pub struct GuiState {
     pub local_ptys: Mutex<HashMap<String, mpsc::Sender<PtyFrame>>>,
     /// Active remote screen control + input streams.
     pub active_screen: Mutex<Option<ActiveGuiScreen>>,
+    /// Active remote audio control channel.
+    pub active_audio: Mutex<Option<mpsc::Sender<AudioFrame>>>,
     /// Active clipboard synchronization stream.
     pub active_clipboard: Mutex<Option<ActiveClipboardSync>>,
     /// Last clipboard hash received from the remote host (echo suppression).
@@ -88,6 +91,7 @@ impl GuiState {
             remote_ptys: Mutex::new(HashMap::new()),
             local_ptys: Mutex::new(HashMap::new()),
             active_screen: Mutex::new(None),
+            active_audio: Mutex::new(None),
             active_clipboard: Mutex::new(None),
             last_remote_clip_hash: StdMutex::new(None),
             clipboard_gen: AtomicU64::new(0),

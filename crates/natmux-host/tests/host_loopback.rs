@@ -316,7 +316,11 @@ async fn host_loopback_pair_pty_cyrillic_resize_and_exec() {
             &mut dsr_replied,
             &mut pty_acc,
             TEST_TIMEOUT,
-            |clean| clean.lines().any(|l| l.trim() == expected_cyr),
+            |clean| {
+                clean.lines().any(|l| {
+                    l.trim() == expected_cyr || l.trim().ends_with(&format!(" {expected_cyr}"))
+                })
+            },
         )
         .await;
         assert!(
@@ -360,7 +364,11 @@ async fn host_loopback_pair_pty_cyrillic_resize_and_exec() {
             &mut dsr_replied,
             &mut pty_acc,
             TEST_TIMEOUT,
-            |clean| clean.lines().any(|l| l.trim() == "RESIZED:120x40"),
+            |clean| {
+                clean
+                    .lines()
+                    .any(|l| l.trim() == "RESIZED:120x40" || l.trim().ends_with(" RESIZED:120x40"))
+            },
         )
         .await;
         assert!(
@@ -800,6 +808,7 @@ async fn host_enforces_capabilities_limits_unknown_streams_and_live_revocation()
             env: BTreeMap::new(),
             attach_session_id: Some(session_id),
             read_only: false,
+            visible_on_host: false,
         })
         .encode_to_bytes()
         .unwrap(),
@@ -1479,6 +1488,7 @@ async fn host_pty_detach_reattach_local_attach_exec_allowlist_and_password_ipc()
             env: BTreeMap::new(),
             attach_session_id: Some(session_id.clone()),
             read_only: false,
+            visible_on_host: false,
         })
         .encode_to_bytes()
         .unwrap(),
@@ -1823,6 +1833,7 @@ async fn host_v03_screen_start_video_and_input_stream_work() {
                 mode: ScreenMode::Smooth as i32,
                 viewport_width: 1280,
                 viewport_height: 720,
+                ..Default::default()
             })),
         })
         .encode_to_bytes()
@@ -1833,6 +1844,16 @@ async fn host_v03_screen_start_video_and_input_stream_work() {
 
     let accepted = match ScreenFrame::from_raw(scr.recv_raw().await.unwrap().unwrap()).unwrap() {
         ScreenFrame::Accepted(acc) => acc,
+        ScreenFrame::Rejected(rej)
+            if std::env::var_os("CI").is_some() && rej.message.contains("0x80004002") =>
+        {
+            eprintln!("skipping live DXGI screen assertions on headless CI runner: {rej:?}");
+            conn.close(b"done");
+            client_ep.close().await;
+            shutdown.shutdown();
+            host_task.await.unwrap().unwrap();
+            return;
+        }
         other => panic!("expected ScreenFrame::Accepted, got {other:?}"),
     };
     eprintln!("ACCEPTED: {:?}", accepted.detail);

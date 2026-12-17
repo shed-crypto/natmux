@@ -385,10 +385,7 @@ mod imp {
             return true;
         }
         let root: HWND = unsafe { GetAncestor(fg, GA_ROOTOWNER) };
-        if !root.is_null() && root != fg && hwnd_is_ours(root) {
-            return true;
-        }
-        false
+        !root.is_null() && root != fg && hwnd_is_ours(root)
     }
 
     unsafe extern "system" fn ll_keyboard_proc(
@@ -494,6 +491,20 @@ mod imp {
             0xA1 => Some(0xE5),                               // RShift
             0xA5 => Some(0xE6),                               // RAlt
             0x5C => Some(0xE7),                               // RWin
+            0xAD => Some(0x7F),                               // VK_VOLUME_MUTE
+            0xAF => Some(0x80),                               // VK_VOLUME_UP
+            0xAE => Some(0x81),                               // VK_VOLUME_DOWN
+            0xB0 => Some(0x100),                              // VK_MEDIA_NEXT_TRACK
+            0xB1 => Some(0x101),                              // VK_MEDIA_PREV_TRACK
+            0xB2 => Some(0x102),                              // VK_MEDIA_STOP
+            0xB3 => Some(0x103),                              // VK_MEDIA_PLAY_PAUSE
+            0xA6 => Some(0x104),                              // VK_BROWSER_BACK
+            0xA7 => Some(0x105),                              // VK_BROWSER_FORWARD
+            0xA8 => Some(0x106),                              // VK_BROWSER_REFRESH
+            0xAC => Some(0x107),                              // VK_BROWSER_HOME
+            0xB4 => Some(0x108),                              // VK_LAUNCH_MAIL
+            0xB7 => Some(0x109),                              // VK_LAUNCH_APP2 (Calculator)
+            0xB5 => Some(0x10A),                              // VK_LAUNCH_MEDIA_SELECT
             _ => None,
         }
     }

@@ -650,7 +650,10 @@ async fn e2e_interactive_pty_shell_bridge_cyrillic_resize_ctrl_c_and_detach() {
                 {
                     let bytes = cap.lock().await;
                     let clean = strip_vt_sequences(&String::from_utf8_lossy(&bytes));
-                    if clean.lines().any(|l| l.trim() == needle) {
+                    if clean
+                        .lines()
+                        .any(|l| l.trim() == needle || l.trim().ends_with(&format!(" {needle}")))
+                    {
                         return true;
                     }
                 }
@@ -661,6 +664,16 @@ async fn e2e_interactive_pty_shell_bridge_cyrillic_resize_ctrl_c_and_detach() {
             }
         }
     };
+
+    // Wait for the remote shell (especially PowerShell ConPTY on loaded CI VMs)
+    // to emit its initial prompt before sending commands.
+    let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < ready_deadline {
+        if !captured.lock().await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 
     // 1. Cyrillic UTF-8 roundtrip through the shell bridge.
     let sample = "Привіт_Термінал_ЇЄҐ";

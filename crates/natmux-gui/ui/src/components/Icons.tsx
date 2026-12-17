@@ -195,6 +195,25 @@ export function IconSliders(props: IconProps) {
   );
 }
 
+export function IconVolume(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <polygon points="11 5 6 9 3 9 3 15 6 15 11 19 11 5" />
+      <path d="M15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14" />
+    </Svg>
+  );
+}
+
+export function IconVolumeMuted(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <polygon points="11 5 6 9 3 9 3 15 6 15 11 19 11 5" />
+      <line x1="16" y1="9" x2="22" y2="15" />
+      <line x1="22" y1="9" x2="16" y2="15" />
+    </Svg>
+  );
+}
+
 export function IconZap(props: IconProps) {
   return (
     <Svg {...props}>

@@ -122,6 +122,10 @@ pub enum NetError {
     #[error("stream closed unexpectedly: {0}")]
     StreamClosed(#[from] iroh::endpoint::ClosedStream),
 
+    /// Unreliable QUIC datagram send failed.
+    #[error("datagram send failed: {0}")]
+    DatagramSend(#[from] iroh::endpoint::SendDatagramError),
+
     /// Stream ended cleanly before a complete frame or handshake message arrived.
     #[error("unexpected end of stream")]
     UnexpectedEof,

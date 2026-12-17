@@ -234,6 +234,8 @@ fn e2e_v02_password_pairing_rotation_and_clear_revocation() {
         "--json",
         "exec",
         "pw-box",
+        "--shell",
+        "none",
         "--",
         if cfg!(windows) { "cmd" } else { "sh" },
         if cfg!(windows) { "/C" } else { "-c" },
@@ -377,6 +379,8 @@ fn e2e_v02_account_init_login_and_cross_device_peer_sync() {
         "--json",
         "exec",
         "alpha",
+        "--shell",
+        "none",
         "--",
         if cfg!(windows) { "cmd" } else { "sh" },
         if cfg!(windows) { "/C" } else { "-c" },
@@ -394,6 +398,8 @@ fn e2e_v02_account_init_login_and_cross_device_peer_sync() {
         "--json",
         "exec",
         "beta",
+        "--shell",
+        "none",
         "--",
         if cfg!(windows) { "cmd" } else { "sh" },
         if cfg!(windows) { "/C" } else { "-c" },
@@ -500,6 +506,7 @@ async fn e2e_v02_pty_detach_sessions_reattach_and_host_attach() {
         env: BTreeMap::new(),
         attach_session_id: None,
         read_only: false,
+        visible_on_host: false,
     };
     let (_, ipc_stream) = daemon
         .open_stream("pty-box", StreamType::Pty, open.encode_to_vec())
@@ -848,6 +855,8 @@ fn e2e_v02_exec_exits_with_open_stdin_pipe_and_host_pair_qr_flags() {
             "--json",
             "exec",
             "open-stdin-box",
+            "--shell",
+            "none",
             "--",
             if cfg!(windows) { "cmd" } else { "sh" },
             if cfg!(windows) { "/C" } else { "-c" },

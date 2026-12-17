@@ -121,6 +121,12 @@ pub struct ScreenSourcesList {
     /// Available top-level windows.
     #[prost(message, repeated, tag = "2")]
     pub windows: Vec<WindowInfo>,
+    /// Whether a supported signed IddCx virtual display driver is installed on the host (`v0.5`).
+    #[prost(bool, tag = "3")]
+    pub virtual_display_available: bool,
+    /// Detected virtual display driver name when available (`v0.5`).
+    #[prost(string, optional, tag = "4")]
+    pub virtual_display_driver: Option<String>,
 }
 
 /// Request to start an active screen streaming session.
@@ -138,6 +144,15 @@ pub struct ScreenStartRequest {
     /// Initial client viewport height in physical pixels.
     #[prost(uint32, tag = "4")]
     pub viewport_height: u32,
+    /// Create a temporary virtual display sized to `viewport_width x viewport_height` (`v0.5`).
+    #[prost(bool, tag = "5")]
+    pub use_virtual_display: bool,
+    /// Temporarily set the created virtual display as the Windows primary monitor (`v0.5`).
+    #[prost(bool, tag = "6")]
+    pub virtual_make_primary: bool,
+    /// Requested refresh rate in Hz for the virtual display (`60` when `0`, `v0.5`).
+    #[prost(uint32, tag = "7")]
+    pub virtual_fps: u32,
 }
 
 /// Request to capture a single PNG screenshot of a monitor or window.

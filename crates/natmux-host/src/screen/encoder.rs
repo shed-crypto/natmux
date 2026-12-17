@@ -122,6 +122,7 @@ impl BitrateController {
 pub use win::H264Encoder;
 
 #[cfg(not(windows))]
+/// Non-Windows stub H.264 encoder.
 pub struct H264Encoder;
 
 #[cfg(not(windows))]

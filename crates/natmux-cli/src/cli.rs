@@ -119,6 +119,8 @@ pub enum HostCommand {
     Peers(HostPeersArgs),
     /// Install, uninstall, or inspect the system-level background service.
     Service(HostServiceArgs),
+    /// Download and install the signed Parsec VDD virtual display driver (Windows).
+    InstallVdd,
     /// Internal detached helper used during staged remote host self-upgrade.
     #[command(hide = true)]
     ApplyUpgrade(HostApplyUpgradeArgs),

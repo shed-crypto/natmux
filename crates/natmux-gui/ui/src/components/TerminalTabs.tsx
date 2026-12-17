@@ -3,6 +3,7 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { api, type PtyOutputEvent, type RemoteSession } from "../api/tauri";
+import { useI18n } from "../i18n";
 
 interface Props {
   targetHost: string;
@@ -31,9 +32,11 @@ function decodeBase64Bytes(b64: string): Uint8Array {
 }
 
 export function TerminalTabs({ targetHost }: Props) {
+  const { t: tr } = useI18n();
   const [tabs, setTabs] = useState<TabEntry[]>([]);
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
   const [shell, setShell] = useState("powershell");
+  const [visibleOnHost, setVisibleOnHost] = useState(false);
   const [detached, setDetached] = useState<RemoteSession[]>([]);
   const [error, setError] = useState<string | null>(null);
 
@@ -121,6 +124,7 @@ export function TerminalTabs({ targetHost }: Props) {
         100,
         30,
         attachId,
+        attachId ? false : visibleOnHost,
       );
       term.onData((data) => {
         void api.ptyWrite(opened.tab_id, encodeBase64Utf8(data));
@@ -162,6 +166,22 @@ export function TerminalTabs({ targetHost }: Props) {
     await refreshSessions();
   };
 
+  const popoutTab = async (tabId: string, sessionId: string) => {
+    try {
+      setError(null);
+      await api.ptyDetach(tabId);
+      setTabs((prev) => {
+        const next = prev.filter((t) => t.tabId !== tabId);
+        if (activeTabId === tabId) setActiveTabId(next[0]?.tabId ?? null);
+        return next;
+      });
+      await api.openExternalTerminal(targetHost, sessionId);
+      await refreshSessions();
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
   const closeTab = async (tabId: string) => {
     await api.ptyClose(tabId);
     setTabs((prev) => {
@@ -183,14 +203,22 @@ export function TerminalTabs({ targetHost }: Props) {
           <option value="sh">sh</option>
         </select>
         <button className="btn primary" onClick={() => void openTab()}>
-          + Новий термінал
+          {tr("term.new")}
         </button>
+        <label className="check" title={tr("term.showOnHostTitle")}>
+          <input
+            type="checkbox"
+            checked={visibleOnHost}
+            onChange={(e) => setVisibleOnHost(e.target.checked)}
+          />
+          {tr("term.showOnHost")}
+        </label>
         <button className="btn" onClick={() => void refreshSessions()}>
-          Оновити сесії ({detached.length})
+          {tr("term.refreshSessions", { count: detached.length })}
         </button>
         {detached.map((s) => (
           <button key={s.session_id} className="btn" onClick={() => void openTab(s.session_id)}>
-            Підключити {s.session_id} ({s.profile})
+            {tr("term.attachSession", { id: s.session_id, profile: s.profile })}
           </button>
         ))}
       </div>
@@ -208,7 +236,18 @@ export function TerminalTabs({ targetHost }: Props) {
               <button
                 className="btn"
                 style={{ padding: "1px 6px" }}
-                title="Detach (залишити на хості)"
+                title={tr("term.popoutTitle")}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void popoutTab(t.tabId, t.sessionId);
+                }}
+              >
+                ↗
+              </button>
+              <button
+                className="btn"
+                style={{ padding: "1px 6px" }}
+                title={tr("term.detachTitle")}
                 onClick={(e) => {
                   e.stopPropagation();
                   void detachTab(t.tabId);
@@ -219,7 +258,7 @@ export function TerminalTabs({ targetHost }: Props) {
               <button
                 className="btn danger"
                 style={{ padding: "1px 6px" }}
-                title="Закрити сесію"
+                title={tr("term.closeTitle")}
                 onClick={(e) => {
                   e.stopPropagation();
                   void closeTab(t.tabId);

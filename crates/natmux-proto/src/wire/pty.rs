@@ -47,6 +47,9 @@ pub struct PtyOpen {
     /// Whether the attaching subscriber is read-only (v0.2).
     #[prost(bool, tag = "7")]
     pub read_only: bool,
+    /// When `true`, the host also opens a visible local terminal window attached to the session (v0.5).
+    #[prost(bool, tag = "8")]
+    pub visible_on_host: bool,
 }
 
 /// Terminal screen state snapshot sent by the host upon attaching to an existing session.

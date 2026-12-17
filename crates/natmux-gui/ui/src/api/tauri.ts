@@ -41,10 +41,13 @@ export interface AccountStatus {
 export interface MonitorInfo {
   id: string;
   name: string;
+  x?: number;
+  y?: number;
   width: number;
   height: number;
   scale_milli: number;
   is_primary: boolean;
+  is_virtual?: boolean;
 }
 
 export interface WindowInfo {
@@ -59,6 +62,9 @@ export interface WindowInfo {
 export interface ScreenSources {
   monitors: MonitorInfo[];
   windows: WindowInfo[];
+  virtual_display_available: boolean;
+  virtual_display_supported?: boolean;
+  virtual_display_driver: string | null;
 }
 
 export interface ScreenSession {
@@ -103,6 +109,22 @@ export interface RemoteSession {
   rows: number;
   attached_clients: number;
   detached_since_unix_ms: number | null;
+}
+
+export interface StartedAudio {
+  session_id: string;
+  ws_url: string | null;
+  token: string | null;
+  sample_rate: number;
+  channels: number;
+  frame_ms: number;
+  transport: string;
+}
+
+export interface AudioPacketEvent {
+  pts_us: number;
+  seq: number;
+  pcm_base64: string;
 }
 
 export interface FsEntry {
@@ -182,6 +204,8 @@ export const api = {
     viewportWidth: number,
     viewportHeight: number,
     mode?: "auto" | "crisp" | "smooth",
+    useVirtualDisplay?: boolean,
+    virtualMakePrimary?: boolean,
   ) =>
     invoke<ScreenSession>("start_screen_session", {
       targetHost,
@@ -190,8 +214,12 @@ export const api = {
       viewportWidth,
       viewportHeight,
       mode: mode ?? "auto",
+      useVirtualDisplay: useVirtualDisplay ?? false,
+      virtualMakePrimary: virtualMakePrimary ?? false,
+      virtualFps: 60,
     }),
-  stopScreenSession: () => invoke<void>("stop_screen_session"),
+  stopScreenSession: (keepVdd?: boolean) =>
+    invoke<void>("stop_screen_session", { keepVdd: keepVdd ?? false }),
   screenViewportUpdate: (width: number, height: number, mode?: "auto" | "crisp" | "smooth") =>
     invoke<void>("screen_viewport_update", { width, height, mode: mode ?? null }),
   screenRequestKeyframe: () => invoke<void>("screen_request_keyframe"),
@@ -217,6 +245,10 @@ export const api = {
     invoke<void>("start_clipboard_sync", { targetHost }),
   stopClipboardSync: () => invoke<void>("stop_clipboard_sync"),
   sendClipboardText: (text: string) => invoke<void>("send_clipboard_text", { text }),
+  startAudioSession: (targetHost: string, transport?: string) =>
+    invoke<StartedAudio>("start_audio_session", { targetHost, transport: transport ?? null }),
+  stopAudioSession: () => invoke<void>("stop_audio_session"),
+  setAudioMuted: (muted: boolean) => invoke<void>("set_audio_muted", { muted }),
 
   openRemotePty: (
     targetHost: string,
@@ -224,6 +256,7 @@ export const api = {
     cols: number,
     rows: number,
     attachSessionId?: string,
+    visibleOnHost?: boolean,
   ) =>
     invoke<OpenedPty>("open_remote_pty", {
       targetHost,
@@ -231,6 +264,7 @@ export const api = {
       cols,
       rows,
       attachSessionId: attachSessionId || null,
+      visibleOnHost: visibleOnHost ?? false,
     }),
   ptyWrite: (tabId: string, dataBase64: string) =>
     invoke<void>("pty_write", { tabId, dataBase64 }),
@@ -238,6 +272,8 @@ export const api = {
     invoke<void>("pty_resize", { tabId, cols, rows }),
   ptyDetach: (tabId: string) => invoke<void>("pty_detach", { tabId }),
   ptyClose: (tabId: string) => invoke<void>("pty_close", { tabId }),
+  openExternalTerminal: (targetHost: string, sessionId: string) =>
+    invoke<void>("open_external_terminal", { targetHost, sessionId }),
   listRemoteSessions: (targetHost: string) =>
     invoke<RemoteSession[]>("list_remote_sessions", { targetHost }),
 
@@ -254,6 +290,16 @@ export const api = {
     invoke<void>("remote_remove_cmd", { targetHost, path, recursive }),
   remoteRename: (targetHost: string, fromPath: string, toPath: string) =>
     invoke<void>("remote_rename_cmd", { targetHost, fromPath, toPath }),
+  probeVirtualDisplay: () =>
+    invoke<{ supported: boolean; available: boolean; driver_name: string | null }>(
+      "probe_virtual_display",
+    ),
+  installVirtualDisplayDriver: () =>
+    invoke<{ supported: boolean; available: boolean; driver_name: string | null }>(
+      "install_virtual_display_driver",
+    ),
+  installRemoteVirtualDisplay: (targetHost: string) =>
+    invoke<string>("install_remote_virtual_display", { targetHost }),
   upgradeHost: (host: string, binaryPath?: string) =>
     invoke<{ previous_version: string; new_version: string; rolled_back: boolean; detail: string }>(
       "upgrade_host",
@@ -296,6 +342,8 @@ export const api = {
     listen<string>("clipboard-text", (e) => cb(e.payload)),
   onKeyboardCaptureReleased: (cb: () => void): Promise<UnlistenFn> =>
     listen<void>("keyboard-capture-released", () => cb()),
+  onAudioPacket: (cb: (ev: AudioPacketEvent) => void): Promise<UnlistenFn> =>
+    listen<AudioPacketEvent>("audio-packet", (e) => cb(e.payload)),
 };
 
 /** Maps W3C `KeyboardEvent.code` to USB HID Keyboard/Keypad usage (0x07). */
@@ -323,4 +371,18 @@ export const CODE_TO_HID: Record<string, number> = {
   NumpadDecimal: 0x63, IntlBackslash: 0x64, ContextMenu: 0x65,
   ControlLeft: 0xe0, ShiftLeft: 0xe1, AltLeft: 0xe2, MetaLeft: 0xe3,
   ControlRight: 0xe4, ShiftRight: 0xe5, AltRight: 0xe6, MetaRight: 0xe7,
+  AudioVolumeMute: 0x7f, VolumeMute: 0x7f,
+  AudioVolumeUp: 0x80, VolumeUp: 0x80,
+  AudioVolumeDown: 0x81, VolumeDown: 0x81,
+  MediaTrackNext: 0x100,
+  MediaTrackPrevious: 0x101,
+  MediaStop: 0x102,
+  MediaPlayPause: 0x103,
+  BrowserBack: 0x104,
+  BrowserForward: 0x105,
+  BrowserRefresh: 0x106,
+  BrowserHome: 0x107,
+  LaunchMail: 0x108,
+  LaunchApp2: 0x109,
+  LaunchMediaPlayer: 0x10a,
 };

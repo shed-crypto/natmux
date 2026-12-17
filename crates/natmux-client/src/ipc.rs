@@ -169,6 +169,16 @@ async fn execute_management_rpc(
                 bridge,
             )))
         }
+        local_request::Kind::SubscribeAudio(req) => {
+            let rx = core
+                .subscribe_audio(&req.target_host, &req.session_id)
+                .await?;
+            let bridge =
+                crate::video_bridge::spawn_audio_bridge(rx, core.subscribe_shutdown()).await?;
+            Ok(LocalResponse::new(local_response::Kind::VideoBridge(
+                bridge,
+            )))
+        }
         local_request::Kind::UpgradeHost(req) => {
             let resp = core.upgrade_host(&req).await?;
             Ok(LocalResponse::new(local_response::Kind::UpgradeHost(resp)))
@@ -367,8 +377,9 @@ async fn proxy_bidirectional_stream(
             res = &mut ipc_to_quic, if !ipc_done => {
                 ipc_done = true;
                 if let Err(err) = res {
+                    // Do not abort `quic_to_ipc`: the host may have closed its recv half
+                    // (e.g. fast `exec` exit) while `Exit`/output frames are still in flight.
                     debug!(%stream_type, error = %err, "ipc-to-quic proxy ended with error");
-                    break;
                 }
             }
             res = &mut quic_to_ipc => {
@@ -397,6 +408,7 @@ const fn is_bidirectional_proxy_stream(stream_type: StreamType) -> bool {
             | StreamType::Screen
             | StreamType::Clipboard
             | StreamType::Upgrade
+            | StreamType::Audio
     )
 }
 

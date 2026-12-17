@@ -17,7 +17,11 @@ use natmux_host::{
 };
 use natmux_proto::Role;
 use natmux_proto::StreamType;
+use natmux_proto::wire::audio::{
+    AudioCodec, AudioFrame, AudioMute, AudioStart, AudioStop, AudioTransport,
+};
 use natmux_proto::wire::clipboard::{ClipboardFrame, ClipboardText};
+use natmux_proto::wire::exec::{ExecFrame, ExecOpen, ExecShell};
 use natmux_proto::wire::input::{
     InputFrame, KeyEvent, LockStateEvent, MouseAbsEvent, MouseButtonEvent, MouseWheelEvent,
 };
@@ -79,10 +83,13 @@ pub struct AccountStatusDto {
 pub struct MonitorDto {
     pub id: String,
     pub name: String,
+    pub x: i32,
+    pub y: i32,
     pub width: u32,
     pub height: u32,
     pub scale_milli: u32,
     pub is_primary: bool,
+    pub is_virtual: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -99,6 +106,9 @@ pub struct WindowDto {
 pub struct ScreenSourcesDto {
     pub monitors: Vec<MonitorDto>,
     pub windows: Vec<WindowDto>,
+    pub virtual_display_available: bool,
+    pub virtual_display_driver: Option<String>,
+    pub virtual_display_supported: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -389,17 +399,25 @@ pub async fn list_screen_sources(
         .list_screen_sources(&target_host)
         .await
         .map_err(err_str)?;
+    let virtual_display_supported = list.virtual_display_available
+        || list
+            .monitors
+            .iter()
+            .any(|m| m.name.starts_with(r"\\.\DISPLAY"));
     Ok(ScreenSourcesDto {
         monitors: list
             .monitors
             .into_iter()
             .map(|m| MonitorDto {
                 id: m.id,
-                name: m.name,
+                name: m.name.trim_end_matches(" [VDD]").to_owned(),
+                x: m.x,
+                y: m.y,
                 width: m.width,
                 height: m.height,
                 scale_milli: m.scale_milli,
                 is_primary: m.is_primary,
+                is_virtual: m.name.contains("[VDD]"),
             })
             .collect(),
         windows: list
@@ -414,6 +432,9 @@ pub async fn list_screen_sources(
                 is_minimized: w.is_minimized,
             })
             .collect(),
+        virtual_display_available: list.virtual_display_available,
+        virtual_display_supported,
+        virtual_display_driver: list.virtual_display_driver,
     })
 }
 
@@ -428,8 +449,11 @@ pub async fn start_screen_session(
     viewport_width: u32,
     viewport_height: u32,
     mode: Option<String>,
+    use_virtual_display: Option<bool>,
+    virtual_make_primary: Option<bool>,
+    virtual_fps: Option<u32>,
 ) -> Result<ScreenSessionDto, String> {
-    stop_screen_session_inner(&state).await;
+    stop_screen_session_inner(&state, true).await;
     let client = state.ensure_daemon().await?;
     let kind = if source_kind == "window" {
         ScreenSourceKind::Window
@@ -446,6 +470,9 @@ pub async fn start_screen_session(
             mode: screen_mode as i32,
             viewport_width,
             viewport_height,
+            use_virtual_display: use_virtual_display.unwrap_or(false),
+            virtual_make_primary: virtual_make_primary.unwrap_or(false),
+            virtual_fps: virtual_fps.unwrap_or(60),
         })),
     };
     let (opened, screen_stream) = client
@@ -584,12 +611,15 @@ pub async fn start_screen_session(
 }
 
 #[tauri::command]
-pub async fn stop_screen_session(state: State<'_, GuiState>) -> Result<(), String> {
-    stop_screen_session_inner(&state).await;
+pub async fn stop_screen_session(
+    state: State<'_, GuiState>,
+    keep_vdd: Option<bool>,
+) -> Result<(), String> {
+    stop_screen_session_inner(&state, keep_vdd.unwrap_or(false)).await;
     Ok(())
 }
 
-async fn stop_screen_session_inner(state: &GuiState) {
+pub(crate) async fn stop_screen_session_inner(state: &GuiState, keep_vdd: bool) {
     state
         .screen_gen
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -607,7 +637,11 @@ async fn stop_screen_session_inner(state: &GuiState) {
             let _ = inp.finish().await;
         }
         if let Ok(bytes) = ScreenFrame::Stop(ScreenStop {
-            reason: "client closed".to_owned(),
+            reason: if keep_vdd {
+                "switch".to_owned()
+            } else {
+                "client closed".to_owned()
+            },
         })
         .encode_to_bytes()
         {
@@ -932,7 +966,172 @@ pub async fn send_clipboard_text(state: State<'_, GuiState>, text: String) -> Re
     send_clipboard_text_inner(&state, text).await
 }
 
+#[derive(Debug, Serialize)]
+pub struct StartedAudioDto {
+    pub session_id: String,
+    pub ws_url: Option<String>,
+    pub token: Option<String>,
+    pub sample_rate: u32,
+    pub channels: u32,
+    pub frame_ms: u32,
+    pub transport: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AudioPacketPayload {
+    pub pts_us: u64,
+    pub seq: u32,
+    pub pcm_base64: String,
+}
+
 #[tauri::command]
+pub async fn start_audio_session(
+    app: AppHandle,
+    state: State<'_, GuiState>,
+    target_host: String,
+    transport: Option<String>,
+) -> Result<StartedAudioDto, String> {
+    stop_audio_session_inner(&state).await;
+    let client = state.ensure_daemon().await?;
+    let req_transport = match transport.as_deref() {
+        Some("datagram") => AudioTransport::Datagram,
+        Some("stream") => AudioTransport::Stream,
+        _ => AudioTransport::Auto,
+    };
+    let start = AudioStart {
+        session_id: String::new(),
+        sample_rate: 48_000,
+        channels: 2,
+        frame_ms: 10,
+        codec: AudioCodec::PcmI16 as i32,
+        transport: req_transport as i32,
+    };
+
+    let (accepted, stream) = client
+        .open_stream(&target_host, StreamType::Audio, start.encode_to_vec())
+        .await
+        .map_err(err_str)?;
+
+    let mut parts = accepted.detail.split(':');
+    let session_id = parts.next().unwrap_or("aud-1").to_owned();
+    let sample_rate = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(48_000);
+    let channels = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(2);
+    let frame_ms = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(10);
+    let transport_str = parts.next().unwrap_or("stream").to_owned();
+    let active_transport = if transport_str == "datagram" {
+        AudioTransport::Datagram
+    } else {
+        AudioTransport::Stream
+    };
+    let (ws_url, token) = if active_transport == AudioTransport::Datagram {
+        let bridge = client
+            .subscribe_audio(&target_host, &session_id)
+            .await
+            .map_err(err_str)?;
+        (Some(bridge.ws_url), Some(bridge.token))
+    } else {
+        (None, None)
+    };
+
+    let (mut send, mut recv) = stream.into_split();
+    let (tx, mut rx) = mpsc::channel::<AudioFrame>(16);
+    *state.active_audio.lock().await = Some(tx);
+
+    let app_ev = app.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                maybe_out = rx.recv() => {
+                    let Some(frame) = maybe_out else {
+                        break;
+                    };
+                    let is_stop = matches!(frame, AudioFrame::Stop(_) | AudioFrame::Close);
+                    if let Ok(encoded) = frame.encode_to_bytes() {
+                        let _ = send.send_encoded(&encoded).await;
+                    }
+                    if is_stop {
+                        let _ = send.finish().await;
+                        break;
+                    }
+                }
+                recv_res = recv.recv_raw() => {
+                    match recv_res {
+                        Ok(Some(raw)) => {
+                            let Ok(frame) = AudioFrame::from_raw(raw) else {
+                                break;
+                            };
+                            match frame {
+                                AudioFrame::Packet(pkt) => {
+                                    let _ = app_ev.emit(
+                                        "audio-packet",
+                                        AudioPacketPayload {
+                                            pts_us: pkt.pts_us,
+                                            seq: pkt.seq,
+                                            pcm_base64: STANDARD.encode(&pkt.payload),
+                                        },
+                                    );
+                                }
+                                AudioFrame::Stop(_) | AudioFrame::Close => break,
+                                _ => {}
+                            }
+                        }
+                        Ok(None) | Err(_) => break,
+                    }
+                }
+            }
+        }
+    });
+
+    Ok(StartedAudioDto {
+        session_id,
+        ws_url,
+        token,
+        sample_rate,
+        channels,
+        frame_ms,
+        transport: transport_str,
+    })
+}
+
+async fn stop_audio_session_inner(state: &GuiState) {
+    if let Some(tx) = state.active_audio.lock().await.take() {
+        let _ = tx
+            .send(AudioFrame::Stop(AudioStop {
+                reason: "client stopped audio".to_owned(),
+            }))
+            .await;
+    }
+}
+
+#[tauri::command]
+pub async fn stop_audio_session(state: State<'_, GuiState>) -> Result<(), String> {
+    stop_audio_session_inner(&state).await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn set_audio_muted(state: State<'_, GuiState>, muted: bool) -> Result<(), String> {
+    let tx = state.active_audio.lock().await.clone();
+    if let Some(tx) = tx {
+        tx.send(AudioFrame::Mute(AudioMute { muted }))
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn open_remote_pty(
     app: AppHandle,
     state: State<'_, GuiState>,
@@ -941,6 +1140,7 @@ pub async fn open_remote_pty(
     cols: u32,
     rows: u32,
     attach_session_id: Option<String>,
+    visible_on_host: Option<bool>,
 ) -> Result<OpenedPtyDto, String> {
     let client = state.ensure_daemon().await?;
     let open = PtyOpen {
@@ -951,6 +1151,7 @@ pub async fn open_remote_pty(
         env: BTreeMap::new(),
         attach_session_id: attach_session_id.filter(|s| !s.trim().is_empty()),
         read_only: false,
+        visible_on_host: visible_on_host.unwrap_or(false),
     };
     let (accepted, mut stream) = client
         .open_stream(&target_host, StreamType::Pty, open.encode_to_vec())
@@ -1130,6 +1331,30 @@ pub async fn pty_close(state: State<'_, GuiState>, tab_id: String) -> Result<(),
 }
 
 #[tauri::command]
+pub async fn open_external_terminal(
+    state: State<'_, GuiState>,
+    target_host: String,
+    session_id: String,
+) -> Result<(), String> {
+    let _ = state.ensure_daemon().await?;
+    let mut cmd = std::process::Command::new(&state.daemon_bin);
+    cmd.arg("--config-dir")
+        .arg(state.paths.dir())
+        .arg("shell")
+        .arg(&target_host)
+        .arg("--attach")
+        .arg(&session_id);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        cmd.creation_flags(CREATE_NEW_CONSOLE);
+    }
+    cmd.spawn().map_err(err_str)?;
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn list_remote_sessions(
     state: State<'_, GuiState>,
     target_host: String,
@@ -1155,7 +1380,28 @@ pub async fn list_remote_sessions(
 
 #[tauri::command]
 pub async fn list_local_dir(path: Option<String>) -> Result<LocalDirDto, String> {
-    let target = match path.filter(|p| !p.trim().is_empty()) {
+    let trimmed = path.as_deref().map(str::trim).filter(|p| !p.is_empty());
+    #[cfg(windows)]
+    if matches!(trimmed, Some("/") | Some("\\")) {
+        let mut entries = Vec::new();
+        for letter in b'A'..=b'Z' {
+            let drive = format!("{}:", letter as char);
+            if std::path::Path::new(&format!("{drive}\\")).exists() {
+                entries.push(FsEntryDto {
+                    name: drive,
+                    is_dir: true,
+                    is_symlink: false,
+                    size: 0,
+                });
+            }
+        }
+        return Ok(LocalDirDto {
+            path: "/".to_owned(),
+            entries,
+        });
+    }
+
+    let target = match trimmed {
         Some(p) => PathBuf::from(p),
         None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
     };
@@ -1176,8 +1422,13 @@ pub async fn list_local_dir(path: Option<String>) -> Result<LocalDirDto, String>
         });
     }
     entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+    let display_path = canon.display().to_string();
+    let clean_path = display_path
+        .strip_prefix(r"\\?\")
+        .map(str::to_owned)
+        .unwrap_or(display_path);
     Ok(LocalDirDto {
-        path: canon.display().to_string(),
+        path: clean_path,
         entries,
     })
 }
@@ -1754,4 +2005,92 @@ pub async fn upgrade_host(
         rolled_back: resp.rolled_back,
         detail: resp.detail,
     })
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VirtualDisplayStatusDto {
+    pub supported: bool,
+    pub available: bool,
+    pub driver_name: Option<String>,
+}
+
+#[tauri::command]
+pub async fn probe_virtual_display() -> Result<VirtualDisplayStatusDto, String> {
+    let cap = natmux_host::screen::virtual_display::probe_virtual_display();
+    Ok(VirtualDisplayStatusDto {
+        supported: cfg!(windows),
+        available: cap.available,
+        driver_name: cap.driver_name,
+    })
+}
+
+#[tauri::command]
+pub async fn install_virtual_display_driver() -> Result<VirtualDisplayStatusDto, String> {
+    let cap = tokio::task::spawn_blocking(
+        natmux_host::screen::virtual_display::install_virtual_display_driver,
+    )
+    .await
+    .map_err(err_str)??;
+    Ok(VirtualDisplayStatusDto {
+        supported: cfg!(windows),
+        available: cap.available,
+        driver_name: cap.driver_name,
+    })
+}
+
+#[tauri::command]
+pub async fn install_remote_virtual_display(
+    state: State<'_, GuiState>,
+    target_host: String,
+) -> Result<String, String> {
+    let client = state.ensure_daemon().await?;
+    let open = ExecOpen {
+        command: Some(
+            "$exe = (Get-Process natmux -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Path); \
+             if (-not $exe) { $exe = 'natmux' }; \
+             & $exe host install-vdd"
+                .to_owned(),
+        ),
+        argv: Vec::new(),
+        shell: ExecShell::PowerShell as i32,
+        cwd: None,
+        env: BTreeMap::new(),
+        timeout_ms: Some(180_000),
+        max_output_bytes: Some(64 * 1024),
+        stdin: None,
+        stream_stdin: false,
+    };
+    let (_accepted, mut stream) = client
+        .open_stream(&target_host, StreamType::Exec, open.encode_to_vec())
+        .await
+        .map_err(err_str)?;
+
+    let mut out = String::new();
+    let mut err_out = String::new();
+    let mut exit_code: Option<i32> = None;
+    while let Some(raw) = stream.recv_raw().await.map_err(err_str)? {
+        match ExecFrame::from_raw(raw).map_err(err_str)? {
+            ExecFrame::Stdout(b) => out.push_str(&String::from_utf8_lossy(&b)),
+            ExecFrame::Stderr(b) => err_out.push_str(&String::from_utf8_lossy(&b)),
+            ExecFrame::Exit(ex) => {
+                exit_code = Some(ex.code);
+                break;
+            }
+            ExecFrame::Rejected(rej) => return Err(rej.message),
+            _ => {}
+        }
+    }
+    if exit_code.unwrap_or(-1) != 0 {
+        let msg = if !err_out.trim().is_empty() {
+            err_out.trim().to_owned()
+        } else {
+            out.trim().to_owned()
+        };
+        return Err(if msg.is_empty() {
+            "Помилка встановлення драйвера на віддаленому ПК".to_owned()
+        } else {
+            msg
+        });
+    }
+    Ok(out.trim().to_owned())
 }

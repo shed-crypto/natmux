@@ -1226,7 +1226,7 @@ mod win {
 #[cfg(unix)]
 mod unix {
     use std::os::unix::fs::PermissionsExt;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use tokio::net::{UnixListener, UnixStream};
 

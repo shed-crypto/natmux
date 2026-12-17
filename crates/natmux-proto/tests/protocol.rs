@@ -788,6 +788,7 @@ fn v01_and_v02_control_and_pty_backward_compatibility() {
         env: BTreeMap::new(),
         attach_session_id: Some("sess-01".to_owned()),
         read_only: true,
+        visible_on_host: false,
     };
     let legacy_decoded_pty = V01PtyOpen::decode(v02_pty_open.encode_to_vec().as_slice()).unwrap();
     assert_eq!(legacy_decoded_pty.cols, 120);
@@ -805,6 +806,7 @@ fn pty_v02_fs_and_local_ipc_v02_roundtrips() {
             env: BTreeMap::new(),
             attach_session_id: Some("sess-42".to_owned()),
             read_only: true,
+            visible_on_host: true,
         }),
         PtyFrame::Detach,
         PtyFrame::Snapshot(PtySnapshot {
@@ -1014,6 +1016,9 @@ fn screen_video_input_clipboard_and_v03_local_ipc_roundtrips() {
                 mode: ScreenMode::Smooth as i32,
                 viewport_width: 1920,
                 viewport_height: 1080,
+                use_virtual_display: true,
+                virtual_make_primary: true,
+                virtual_fps: 60,
             })),
         }),
         ScreenFrame::Open(ScreenOpen {
@@ -1043,6 +1048,8 @@ fn screen_video_input_clipboard_and_v03_local_ipc_roundtrips() {
                 height: 800,
                 is_minimized: false,
             }],
+            virtual_display_available: true,
+            virtual_display_driver: Some("ParsecVdd".to_owned()),
         }),
         ScreenFrame::Snapshot(ScreenSnapshot {
             width: 1280,
@@ -1323,6 +1330,12 @@ fn upgrade_and_v04_local_ipc_roundtrips() {
                 arch: "x86_64".to_owned(),
             },
         ))),
+        LocalIpcFrame::Request(LocalRequest::new(local_request::Kind::SubscribeAudio(
+            SubscribeVideoRequest {
+                target_host: "remote-personal".to_owned(),
+                session_id: "aud-1".to_owned(),
+            },
+        ))),
     ];
     let mut ipc_buf = BytesMut::new();
     for frame in &ipc_frames {
@@ -1335,4 +1348,75 @@ fn upgrade_and_v04_local_ipc_roundtrips() {
         );
     }
     assert!(LocalIpcFrame::decode(&mut ipc_buf).unwrap().is_none());
+}
+
+#[test]
+fn audio_frames_and_datagram_roundtrip() {
+    use natmux_proto::wire::{
+        AudioCodec, AudioFrame, AudioMute, AudioPacket, AudioStart, AudioStop, AudioTransport,
+        OpenAccepted, OpenRejected,
+    };
+
+    let packet = AudioPacket {
+        session_id: "aud-1".to_owned(),
+        seq: 42,
+        pts_us: 420_000,
+        codec: AudioCodec::Opus as i32,
+        payload: vec![1, 2, 3, 4, 5],
+    };
+
+    let frames = vec![
+        AudioFrame::Start(AudioStart {
+            session_id: "scr-1".to_owned(),
+            sample_rate: 48_000,
+            channels: 2,
+            frame_ms: 10,
+            codec: AudioCodec::Opus as i32,
+            transport: AudioTransport::Auto as i32,
+        }),
+        AudioFrame::Accepted(OpenAccepted {
+            stream_id: 1,
+            detail: "aud-1:48000:2:5:datagram".to_owned(),
+        }),
+        AudioFrame::Rejected(OpenRejected {
+            code: ErrorCode::Busy as u32,
+            message: "audio already active".to_owned(),
+        }),
+        AudioFrame::Packet(packet.clone()),
+        AudioFrame::Mute(AudioMute { muted: true }),
+        AudioFrame::Stop(AudioStop {
+            reason: "client stopped".to_owned(),
+        }),
+        AudioFrame::Close,
+    ];
+
+    let mut buf = BytesMut::new();
+    for f in &frames {
+        f.encode(&mut buf).unwrap();
+    }
+    for expected in &frames {
+        assert_eq!(
+            &AudioFrame::decode_from(&mut buf).unwrap().unwrap(),
+            expected
+        );
+    }
+    assert!(AudioFrame::decode_from(&mut buf).unwrap().is_none());
+
+    let dgram = packet.encode_datagram();
+    let decoded = AudioPacket::decode_datagram(&dgram).unwrap();
+    assert_eq!(decoded, packet);
+    assert!(AudioPacket::decode_datagram(&[]).is_err());
+    assert!(AudioPacket::decode_datagram(&[0x01]).is_err());
+
+    let mouse_dgram = natmux_proto::wire::MouseRelDatagram {
+        session_id: "scr-1".to_owned(),
+        dx: -14,
+        dy: 27,
+    };
+    let encoded_m = mouse_dgram.encode_datagram();
+    assert_eq!(
+        natmux_proto::wire::MouseRelDatagram::decode_datagram(&encoded_m).unwrap(),
+        mouse_dgram
+    );
+    assert!(natmux_proto::wire::MouseRelDatagram::decode_datagram(&[]).is_err());
 }

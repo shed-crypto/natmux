@@ -1,0 +1,638 @@
+//! Windows IddCx virtual display driver discovery, lifecycle, and primary-monitor restoration (`v0.5`).
+
+/// Result of probing the host for a supported signed IddCx virtual display driver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VirtualDisplayProbe {
+    /// Whether a supported virtual display driver interface is active on this host.
+    pub available: bool,
+    /// Human-readable driver name (for example, `"ParsecVdd"`), if detected.
+    pub driver_name: Option<String>,
+}
+
+/// Probes whether a supported IddCx virtual display driver is available on the host.
+#[must_use]
+pub fn probe_virtual_display() -> VirtualDisplayProbe {
+    #[cfg(windows)]
+    {
+        win_vdd::probe()
+    }
+    #[cfg(not(windows))]
+    {
+        VirtualDisplayProbe {
+            available: false,
+            driver_name: None,
+        }
+    }
+}
+
+/// RAII guard for a temporarily created virtual display that restores the previous primary monitor
+/// and removes the virtual display when dropped.
+pub struct VirtualDisplayGuard {
+    #[cfg(windows)]
+    inner: Option<win_vdd::ActiveVirtualDisplay>,
+    /// Monitor device name (e.g. `\\.\DISPLAY3`) assigned to the virtual display.
+    pub monitor_name: String,
+}
+
+impl VirtualDisplayGuard {
+    /// Creates a temporary virtual display sized to `width x height @ fps` Hz.
+    pub fn create(
+        width: u32,
+        height: u32,
+        fps: u32,
+        make_primary: bool,
+    ) -> Result<Self, (natmux_proto::ErrorCode, String)> {
+        #[cfg(windows)]
+        {
+            let active = win_vdd::create_display(width, height, fps, make_primary)?;
+            let monitor_name = active.monitor_name.clone();
+            Ok(Self {
+                inner: Some(active),
+                monitor_name,
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (width, height, fps, make_primary);
+            Err((
+                natmux_proto::ErrorCode::Unsupported,
+                "virtual display is only supported on Windows hosts".to_owned(),
+            ))
+        }
+    }
+}
+
+impl Drop for VirtualDisplayGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if let Some(active) = self.inner.take() {
+            win_vdd::destroy_display(active);
+        }
+    }
+}
+
+#[cfg(windows)]
+mod win_vdd {
+    use std::collections::HashSet;
+    use std::ffi::OsStr;
+    use std::mem::{size_of, zeroed};
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+    use std::time::{Duration, Instant};
+
+    use natmux_proto::ErrorCode;
+    use tracing::{info, warn};
+    use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
+        DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA,
+        SP_DEVICE_INTERFACE_DETAIL_DATA_W, SetupDiDestroyDeviceInfoList,
+        SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
+    };
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Graphics::Gdi::{
+        CDS_NORESET, CDS_SET_PRIMARY, CDS_UPDATEREGISTRY, ChangeDisplaySettingsExW, DEVMODEW,
+        DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICE_PRIMARY_DEVICE, DISPLAY_DEVICEW, DM_DISPLAYFREQUENCY,
+        DM_PELSHEIGHT, DM_PELSWIDTH, DM_POSITION, ENUM_CURRENT_SETTINGS, EnumDisplayDevicesW,
+        EnumDisplaySettingsW,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::core::GUID;
+
+    use super::VirtualDisplayProbe;
+
+    // Parsec Virtual Display Adapter device interface GUID: {00b41627-04c4-429e-a26e-0265cf50c8fa}
+    const PARSEC_VDD_GUID: GUID = GUID {
+        data1: 0x00b4_1627,
+        data2: 0x04c4,
+        data3: 0x429e,
+        data4: [0xa2, 0x6e, 0x02, 0x65, 0xcf, 0x50, 0xc8, 0xfa],
+    };
+
+    const IOCTL_VDD_ADD: u32 = 0x0022_e004;
+    const IOCTL_VDD_REMOVE: u32 = 0x0022_a008;
+    const IOCTL_VDD_UPDATE: u32 = 0x0022_a00c;
+
+    pub struct ActiveVirtualDisplay {
+        handle: HANDLE,
+        display_index: u32,
+        pub monitor_name: String,
+        prev_primary: Option<String>,
+        stop_ping: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    // SAFETY: HANDLE is an OS kernel object handle safe to transfer across threads.
+    unsafe impl Send for ActiveVirtualDisplay {}
+
+    pub fn probe() -> VirtualDisplayProbe {
+        match find_device_interface(&PARSEC_VDD_GUID) {
+            Some(_) => VirtualDisplayProbe {
+                available: true,
+                driver_name: Some("ParsecVdd".to_owned()),
+            },
+            None => VirtualDisplayProbe {
+                available: false,
+                driver_name: None,
+            },
+        }
+    }
+
+    pub fn create_display(
+        width: u32,
+        height: u32,
+        fps: u32,
+        make_primary: bool,
+    ) -> Result<ActiveVirtualDisplay, (ErrorCode, String)> {
+        let Some(dev_path) = find_device_interface(&PARSEC_VDD_GUID) else {
+            return Err((
+                ErrorCode::Unsupported,
+                "virtual display driver (Parsec VDD IddCx) is not installed on this host"
+                    .to_owned(),
+            ));
+        };
+
+        let wide: Vec<u16> = OsStr::new(&dev_path).encode_wide().chain(Some(0)).collect();
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            return Err((
+                ErrorCode::Internal,
+                format!("failed to open Parsec VDD device `{dev_path}`"),
+            ));
+        }
+
+        let before_monitors = snapshot_active_monitors();
+        let prev_primary = if make_primary {
+            before_monitors
+                .iter()
+                .find(|m| m.is_primary)
+                .map(|m| m.name.clone())
+        } else {
+            None
+        };
+
+        let mut in_buf = [0u8; 32];
+        let mut out_idx = [0u8; 4];
+        let mut bytes_ret = 0u32;
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_VDD_ADD,
+                in_buf.as_mut_ptr().cast(),
+                in_buf.len() as u32,
+                out_idx.as_mut_ptr().cast(),
+                out_idx.len() as u32,
+                &mut bytes_ret,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            unsafe { CloseHandle(handle) };
+            return Err((
+                ErrorCode::Internal,
+                "Parsec VDD failed to add virtual display".to_owned(),
+            ));
+        }
+        let display_index = u32::from_le_bytes(out_idx);
+
+        // Keep the virtual display alive with periodic IOCTL_VDD_UPDATE pings.
+        let stop_ping = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_ping_bg = std::sync::Arc::clone(&stop_ping);
+        let ping_handle = handle as usize;
+        std::thread::Builder::new()
+            .name("natmux-vdd-ping".to_owned())
+            .spawn(move || {
+                let mut buf = [0u8; 32];
+                let mut ret = 0u32;
+                while !stop_ping_bg.load(std::sync::atomic::Ordering::Acquire) {
+                    unsafe {
+                        DeviceIoControl(
+                            ping_handle as HANDLE,
+                            IOCTL_VDD_UPDATE,
+                            buf.as_mut_ptr().cast(),
+                            buf.len() as u32,
+                            ptr::null_mut(),
+                            0,
+                            &mut ret,
+                            ptr::null_mut(),
+                        );
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            })
+            .ok();
+
+        let before_names: HashSet<String> = before_monitors.into_iter().map(|m| m.name).collect();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let new_monitor = loop {
+            if let Some(found) = snapshot_active_monitors()
+                .into_iter()
+                .find(|m| !before_names.contains(&m.name))
+            {
+                break Some(found.name);
+            }
+            if Instant::now() >= deadline {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+
+        let Some(monitor_name) = new_monitor else {
+            stop_ping.store(true, std::sync::atomic::Ordering::Release);
+            remove_vdd_index(handle, display_index);
+            unsafe { CloseHandle(handle) };
+            return Err((
+                ErrorCode::Internal,
+                "timed out waiting for Windows to attach virtual display".to_owned(),
+            ));
+        };
+
+        let target_w = width.clamp(640, 3840);
+        let target_h = height.clamp(480, 2160);
+        let target_fps = if fps == 0 { 60 } else { fps.clamp(30, 120) };
+        apply_display_mode(&monitor_name, target_w, target_h, target_fps, make_primary);
+        // Give Windows DWM/DXGI a moment to finish attaching and switching primary before capture starts.
+        std::thread::sleep(Duration::from_millis(300));
+
+        info!(
+            monitor = %monitor_name,
+            display_index,
+            width = target_w,
+            height = target_h,
+            fps = target_fps,
+            make_primary,
+            "virtual display created"
+        );
+
+        Ok(ActiveVirtualDisplay {
+            handle,
+            display_index,
+            monitor_name,
+            prev_primary,
+            stop_ping,
+        })
+    }
+
+    pub fn destroy_display(active: ActiveVirtualDisplay) {
+        active
+            .stop_ping
+            .store(true, std::sync::atomic::Ordering::Release);
+        if let Some(prev) = &active.prev_primary {
+            set_primary_monitor(prev);
+        }
+        remove_vdd_index(active.handle, active.display_index);
+        unsafe { CloseHandle(active.handle) };
+        info!(
+            monitor = %active.monitor_name,
+            display_index = active.display_index,
+            "virtual display removed"
+        );
+    }
+
+    fn remove_vdd_index(handle: HANDLE, index: u32) {
+        let mut buf = [0u8; 32];
+        buf[0..4].copy_from_slice(&index.to_le_bytes());
+        let mut ret = 0u32;
+        unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_VDD_REMOVE,
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+                ptr::null_mut(),
+                0,
+                &mut ret,
+                ptr::null_mut(),
+            );
+        }
+    }
+
+    struct ActiveMon {
+        name: String,
+        is_primary: bool,
+    }
+
+    fn snapshot_active_monitors() -> Vec<ActiveMon> {
+        let mut out = Vec::new();
+        let mut idx = 0u32;
+        loop {
+            let mut dd: DISPLAY_DEVICEW = unsafe { zeroed() };
+            dd.cb = size_of::<DISPLAY_DEVICEW>() as u32;
+            if unsafe { EnumDisplayDevicesW(ptr::null(), idx, &mut dd, 0) } == 0 {
+                break;
+            }
+            idx += 1;
+            if (dd.StateFlags & DISPLAY_DEVICE_ACTIVE) == 0 {
+                continue;
+            }
+            let len = dd
+                .DeviceName
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(dd.DeviceName.len());
+            let name = String::from_utf16_lossy(&dd.DeviceName[..len]);
+            out.push(ActiveMon {
+                name,
+                is_primary: (dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) != 0,
+            });
+        }
+        out
+    }
+
+    pub fn is_parsec_device(device_name: &str) -> bool {
+        let mut idx = 0u32;
+        loop {
+            let mut enum_dd: DISPLAY_DEVICEW = unsafe { zeroed() };
+            enum_dd.cb = size_of::<DISPLAY_DEVICEW>() as u32;
+            if unsafe { EnumDisplayDevicesW(ptr::null(), idx, &mut enum_dd, 0) } == 0 {
+                return false;
+            }
+            idx += 1;
+            let end = enum_dd
+                .DeviceName
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(enum_dd.DeviceName.len());
+            if String::from_utf16_lossy(&enum_dd.DeviceName[..end]) == device_name {
+                let s_end = enum_dd
+                    .DeviceString
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(enum_dd.DeviceString.len());
+                return String::from_utf16_lossy(&enum_dd.DeviceString[..s_end])
+                    .to_ascii_lowercase()
+                    .contains("parsec");
+            }
+        }
+    }
+
+    fn apply_display_mode(
+        monitor_name: &str,
+        width: u32,
+        height: u32,
+        fps: u32,
+        make_primary: bool,
+    ) {
+        let wide: Vec<u16> = OsStr::new(monitor_name)
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        let mut dm: DEVMODEW = unsafe { zeroed() };
+        dm.dmSize = size_of::<DEVMODEW>() as u16;
+        if unsafe { EnumDisplaySettingsW(wide.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm) } == 0 {
+            return;
+        }
+        dm.dmPelsWidth = width;
+        dm.dmPelsHeight = height;
+        dm.dmDisplayFrequency = fps;
+        dm.dmFields |= DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+        let rc = unsafe {
+            ChangeDisplaySettingsExW(
+                wide.as_ptr(),
+                &dm,
+                ptr::null_mut(),
+                CDS_UPDATEREGISTRY | CDS_NORESET,
+                ptr::null(),
+            )
+        };
+        if rc != 0 {
+            warn!(monitor = %monitor_name, rc, "ChangeDisplaySettingsExW mode update returned non-zero");
+        }
+        unsafe {
+            ChangeDisplaySettingsExW(ptr::null(), ptr::null(), ptr::null_mut(), 0, ptr::null())
+        };
+        if make_primary {
+            set_primary_monitor(monitor_name);
+        }
+    }
+
+    fn set_primary_monitor(monitor_name: &str) {
+        let wide: Vec<u16> = OsStr::new(monitor_name)
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        let mut dm: DEVMODEW = unsafe { zeroed() };
+        dm.dmSize = size_of::<DEVMODEW>() as u16;
+        if unsafe { EnumDisplaySettingsW(wide.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm) } == 0 {
+            return;
+        }
+        let shift_x = dm.dmPelsWidth as i32;
+        let others: Vec<String> = snapshot_active_monitors()
+            .into_iter()
+            .filter(|m| m.name != monitor_name)
+            .map(|m| m.name)
+            .collect();
+        unsafe {
+            for other in others {
+                let other_wide: Vec<u16> =
+                    OsStr::new(&other).encode_wide().chain(Some(0)).collect();
+                let mut other_dm: DEVMODEW = zeroed();
+                other_dm.dmSize = size_of::<DEVMODEW>() as u16;
+                if EnumDisplaySettingsW(other_wide.as_ptr(), ENUM_CURRENT_SETTINGS, &mut other_dm)
+                    != 0
+                    && other_dm.Anonymous1.Anonymous2.dmPosition.x >= 0
+                {
+                    other_dm.Anonymous1.Anonymous2.dmPosition.x += shift_x;
+                    other_dm.dmFields |= DM_POSITION;
+                    ChangeDisplaySettingsExW(
+                        other_wide.as_ptr(),
+                        &other_dm,
+                        ptr::null_mut(),
+                        CDS_UPDATEREGISTRY | CDS_NORESET,
+                        ptr::null(),
+                    );
+                }
+            }
+            dm.Anonymous1.Anonymous2.dmPosition.x = 0;
+            dm.Anonymous1.Anonymous2.dmPosition.y = 0;
+            dm.dmFields |= DM_POSITION;
+            let rc = ChangeDisplaySettingsExW(
+                wide.as_ptr(),
+                &dm,
+                ptr::null_mut(),
+                CDS_UPDATEREGISTRY | CDS_SET_PRIMARY | CDS_NORESET,
+                ptr::null(),
+            );
+            if rc != 0 {
+                warn!(monitor = %monitor_name, rc, "CDS_SET_PRIMARY returned non-zero");
+            }
+            ChangeDisplaySettingsExW(ptr::null(), ptr::null(), ptr::null_mut(), 0, ptr::null());
+        }
+    }
+
+    fn find_device_interface(guid: &GUID) -> Option<String> {
+        let dev_info = unsafe {
+            SetupDiGetClassDevsW(
+                guid,
+                ptr::null(),
+                ptr::null_mut(),
+                DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+            )
+        };
+        if dev_info == INVALID_HANDLE_VALUE as isize || dev_info == 0 {
+            return None;
+        }
+
+        let mut iface_data: SP_DEVICE_INTERFACE_DATA = unsafe { zeroed() };
+        iface_data.cbSize = size_of::<SP_DEVICE_INTERFACE_DATA>() as u32;
+        let ok =
+            unsafe { SetupDiEnumDeviceInterfaces(dev_info, ptr::null(), guid, 0, &mut iface_data) };
+        if ok == 0 {
+            unsafe { SetupDiDestroyDeviceInfoList(dev_info) };
+            return None;
+        }
+
+        let mut req_size = 0u32;
+        unsafe {
+            SetupDiGetDeviceInterfaceDetailW(
+                dev_info,
+                &iface_data,
+                ptr::null_mut(),
+                0,
+                &mut req_size,
+                ptr::null_mut(),
+            );
+        }
+        if req_size < 8 {
+            unsafe { SetupDiDestroyDeviceInfoList(dev_info) };
+            return None;
+        }
+
+        let mut buf = vec![0u8; req_size as usize];
+        let detail = buf.as_mut_ptr().cast::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>();
+        unsafe {
+            (*detail).cbSize = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+        }
+        let ok2 = unsafe {
+            SetupDiGetDeviceInterfaceDetailW(
+                dev_info,
+                &iface_data,
+                detail,
+                req_size,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        unsafe { SetupDiDestroyDeviceInfoList(dev_info) };
+        if ok2 == 0 {
+            return None;
+        }
+
+        let path_ptr = unsafe { (*detail).DevicePath.as_ptr() };
+        let mut len = 0usize;
+        unsafe {
+            while *path_ptr.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(path_ptr, len);
+            Some(String::from_utf16_lossy(slice))
+        }
+    }
+}
+
+/// Returns `true` if `device_name` (e.g. `\\.\DISPLAY5`) belongs to the Parsec virtual display adapter.
+#[must_use]
+pub fn is_virtual_monitor_device(device_name: &str) -> bool {
+    #[cfg(windows)]
+    {
+        win_vdd::is_parsec_device(device_name)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = device_name;
+        false
+    }
+}
+
+/// Downloads and installs the signed Parsec VDD (`IddCx`) driver on Windows (with UAC prompt).
+pub fn install_virtual_display_driver() -> Result<VirtualDisplayProbe, String> {
+    let current = probe_virtual_display();
+    if current.available {
+        return Ok(current);
+    }
+
+    #[cfg(not(windows))]
+    {
+        Err("Automatic Parsec VDD installation is only supported on Windows".to_owned())
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::path::PathBuf;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let local_app_data = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let driver_dir = local_app_data.join("natmux").join("drivers");
+        std::fs::create_dir_all(&driver_dir).map_err(|e| e.to_string())?;
+        let installer_path = driver_dir.join("parsec-vdd-setup.exe");
+        let installer_escaped = installer_path.display().to_string().replace('\'', "''");
+
+        let ps_script = format!(
+            "$ErrorActionPreference = 'Stop'; \
+             [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
+             $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/nomi-san/parsec-vdd/releases/latest' -Headers @{{ 'User-Agent' = 'natmux' }}; \
+             $asset = $rel.assets | Where-Object {{ $_.name -match '-setup\\.exe$' }} | Select-Object -First 1; \
+             if (-not $asset) {{ $asset = $rel.assets | Where-Object {{ $_.name -match '\\.exe$' }} | Select-Object -First 1 }}; \
+             if (-not $asset) {{ throw 'Could not find parsec-vdd installer in GitHub releases' }}; \
+             $dst = '{installer_escaped}'; \
+             Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $dst; \
+             $p = Start-Process -FilePath $dst -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Verb RunAs -Wait -PassThru; \
+             if ($p.ExitCode -eq 2) {{ throw 'Installation cancelled by user' }}; \
+             if ($p.ExitCode -ne 0) {{ throw ('Installer exited with code ' + $p.ExitCode) }}"
+        );
+
+        let out = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            let msg = if !stderr.is_empty() { stderr } else { stdout };
+            return Err(if msg.is_empty() {
+                "Failed to install Parsec VDD driver".to_owned()
+            } else {
+                msg
+            });
+        }
+
+        let after = probe_virtual_display();
+        if !after.available {
+            return Err("Installer finished, but Parsec VDD driver is not yet detected (a reboot may be required)".to_owned());
+        }
+        Ok(after)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_virtual_display_is_safe_without_driver() {
+        let probe = probe_virtual_display();
+        if !probe.available {
+            assert!(probe.driver_name.is_none());
+            let err = VirtualDisplayGuard::create(1920, 1080, 60, false)
+                .err()
+                .expect("should return Unsupported when driver is absent");
+            assert_eq!(err.0, natmux_proto::ErrorCode::Unsupported);
+        }
+    }
+}

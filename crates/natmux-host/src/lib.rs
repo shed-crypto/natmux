@@ -2,6 +2,7 @@
 
 //! Host runtime, stream dispatcher, PTY/exec subsystems, local IPC, and autostart for `natmux`.
 
+pub mod audio;
 pub mod audit;
 pub mod autostart;
 pub mod clipboard;
@@ -18,6 +19,7 @@ pub mod service;
 pub mod tray;
 pub mod upgrade;
 
+pub use audio::AudioSubsystem;
 pub use audit::{AuditEvent, AuditEventKind, AuditLogger};
 pub use autostart::{
     AutostartSpec, AutostartTarget, BackgroundSpawnSpec, disable_autostart, enable_autostart,

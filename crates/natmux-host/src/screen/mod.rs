@@ -4,6 +4,7 @@ pub mod capture;
 pub mod crisp;
 pub mod encoder;
 pub mod input;
+pub mod virtual_display;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -48,10 +49,12 @@ struct ActiveScreenSession {
 /// Host screen subsystem enforcing a single active screen session per host.
 #[derive(Clone)]
 pub struct ScreenSubsystem {
+    #[cfg_attr(not(windows), allow(dead_code))]
     config: ScreenConfig,
     audit: Option<AuditLogger>,
     active: Arc<Mutex<Option<ActiveScreenSession>>>,
     active_label: Arc<Mutex<Option<String>>>,
+    active_vdd: Arc<Mutex<Option<virtual_display::VirtualDisplayGuard>>>,
     next_session_seq: Arc<AtomicU64>,
 }
 
@@ -64,6 +67,7 @@ impl ScreenSubsystem {
             audit: None,
             active: Arc::new(Mutex::new(None)),
             active_label: Arc::new(Mutex::new(None)),
+            active_vdd: Arc::new(Mutex::new(None)),
             next_session_seq: Arc::new(AtomicU64::new(1)),
         }
     }
@@ -93,6 +97,16 @@ impl ScreenSubsystem {
         if let Some(tx) = stop_tx {
             let _ = tx.send(true);
         }
+        self.clear_virtual_display();
+    }
+
+    /// Destroys any active virtual display held by this subsystem.
+    pub fn clear_virtual_display(&self) {
+        let mut slot = self
+            .active_vdd
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *slot = None;
     }
 
     /// Enumerates monitors and windows on the host.
@@ -330,7 +344,7 @@ impl ScreenSubsystem {
                 recv,
                 shutdown,
                 stop_rx,
-                keyframe_notify,
+                keyframe_requested,
             );
             send_screen_rejected(
                 send,
@@ -338,7 +352,7 @@ impl ScreenSubsystem {
                 "live screen streaming is only supported on Windows hosts in v0.3",
             )
             .await?;
-            return Ok(());
+            Ok(())
         }
 
         #[cfg(windows)]
@@ -438,6 +452,27 @@ impl ScreenSubsystem {
         }
         injector.release_all();
         Ok(())
+    }
+
+    /// Applies an unreliable `MouseRel` QUIC datagram when bound to the active controllable session.
+    pub fn handle_mouse_rel_datagram(&self, session_id: &str, dx: i32, dy: i32) {
+        let active_rect = {
+            let guard = self
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard
+                .as_ref()
+                .filter(|s| s.session_id == session_id && s.allow_control)
+                .map(|s| s.monitor_rect)
+        };
+        if let Some(monitor_rect) = active_rect {
+            let mut injector = InputInjector::new();
+            injector.apply(
+                InputFrame::MouseRel(natmux_proto::wire::input::MouseRelEvent { dx, dy }),
+                monitor_rect,
+            );
+        }
     }
 }
 
@@ -552,7 +587,59 @@ mod win_session {
         let (video_tx, mut video_rx) = mpsc::channel::<OutgoingVideo>(6);
         let (init_tx, init_rx) = tokio::sync::oneshot::channel::<CaptureInitResult>();
 
-        let source_ref = start_req.source.clone();
+        let vdd_monitor_name = if start_req.use_virtual_display {
+            let res: Result<Option<String>, (ErrorCode, String)> = {
+                let mut vdd_slot = subsystem
+                    .active_vdd
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if vdd_slot.is_none() {
+                    match super::virtual_display::VirtualDisplayGuard::create(
+                        start_req.viewport_width,
+                        start_req.viewport_height,
+                        start_req.virtual_fps,
+                        start_req.virtual_make_primary,
+                    ) {
+                        Ok(guard) => {
+                            *vdd_slot = Some(guard);
+                            Ok(vdd_slot.as_ref().map(|g| g.monitor_name.clone()))
+                        }
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    Ok(vdd_slot.as_ref().map(|g| g.monitor_name.clone()))
+                }
+            };
+            match res {
+                Ok(name) => name,
+                Err((code, msg)) => {
+                    send_screen_rejected(send, code, msg).await?;
+                    return Ok(());
+                }
+            }
+        } else {
+            None
+        };
+
+        let source_ref = if let Some(ref mon_name) = vdd_monitor_name {
+            let resolved_id = super::list_sources()
+                .ok()
+                .and_then(|s| {
+                    s.monitors
+                        .into_iter()
+                        .find(|m| {
+                            m.name == *mon_name || m.name.starts_with(&format!("{mon_name} "))
+                        })
+                        .map(|m| m.id)
+                })
+                .unwrap_or_else(|| "monitor:0".to_owned());
+            Some(super::ScreenSourceRef {
+                kind: natmux_proto::wire::screen::ScreenSourceKind::Monitor as i32,
+                id: resolved_id,
+            })
+        } else {
+            start_req.source.clone()
+        };
         let session_id_bg = session_id.to_owned();
         let stop_tx_bg = stop_tx.clone();
         let kf_bg = Arc::clone(&keyframe_requested);
@@ -724,7 +811,15 @@ mod win_session {
                                         let _ = crate::service::send_sas();
                                     }
                                 }
-                                ScreenFrame::Stop(_) | ScreenFrame::Close => {
+                                ScreenFrame::Stop(stop) => {
+                                    if stop.reason != "switch" {
+                                        subsystem.clear_virtual_display();
+                                    }
+                                    let _ = stop_tx.send(true);
+                                    break;
+                                }
+                                ScreenFrame::Close => {
+                                    subsystem.clear_virtual_display();
                                     let _ = stop_tx.send(true);
                                     break;
                                 }
@@ -732,11 +827,13 @@ mod win_session {
                             }
                         }
                         Ok(None) => {
+                            subsystem.clear_virtual_display();
                             let _ = stop_tx.send(true);
                             break;
                         }
                         Err(err) => {
                             warn!(error = %err, "Screen control stream error");
+                            subsystem.clear_virtual_display();
                             let _ = stop_tx.send(true);
                             break;
                         }

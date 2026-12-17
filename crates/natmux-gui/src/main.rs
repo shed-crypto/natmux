@@ -106,11 +106,15 @@ fn main() {
             commands::start_clipboard_sync,
             commands::stop_clipboard_sync,
             commands::send_clipboard_text,
+            commands::start_audio_session,
+            commands::stop_audio_session,
+            commands::set_audio_muted,
             commands::open_remote_pty,
             commands::pty_write,
             commands::pty_resize,
             commands::pty_detach,
             commands::pty_close,
+            commands::open_external_terminal,
             commands::list_remote_sessions,
             commands::list_local_dir,
             commands::list_remote_dir,
@@ -119,6 +123,9 @@ fn main() {
             commands::remote_mkdir_cmd,
             commands::remote_remove_cmd,
             commands::remote_rename_cmd,
+            commands::probe_virtual_display,
+            commands::install_virtual_display_driver,
+            commands::install_remote_virtual_display,
             commands::host_overview,
             commands::host_start_cmd,
             commands::host_stop_cmd,
@@ -136,6 +143,35 @@ fn main() {
             commands::local_pty_resize,
             commands::local_pty_detach,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running natmux GUI");
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::Destroyed = event
+                && window.label() == "session"
+            {
+                let app = window.app_handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let state = app.state::<state::GuiState>();
+                    commands::stop_screen_session_inner(&state, false).await;
+                });
+            }
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building natmux GUI")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                let state = app_handle.state::<state::GuiState>();
+                let client = state.client.clone();
+                tauri::async_runtime::block_on(async move {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(500),
+                        commands::stop_screen_session_inner(&state, false),
+                    )
+                    .await;
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(800),
+                        client.shutdown(),
+                    )
+                    .await;
+                });
+            }
+        });
 }

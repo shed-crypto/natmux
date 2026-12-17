@@ -308,7 +308,7 @@ pub struct LocalRequest {
     /// Concrete RPC payload.
     #[prost(
         oneof = "local_request::Kind",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30"
     )]
     pub kind: Option<local_request::Kind>,
 }
@@ -407,6 +407,9 @@ pub mod local_request {
         /// Query local host version and pending upgrade confirmation state over host IPC.
         #[prost(message, tag = "29")]
         HostUpgradeStatus(HostUpgradeStatusRequest),
+        /// Subscribe GUI to a local WebSocket audio bridge for an active audio session.
+        #[prost(message, tag = "30")]
+        SubscribeAudio(SubscribeVideoRequest),
     }
 }
 

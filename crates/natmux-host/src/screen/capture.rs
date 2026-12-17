@@ -128,7 +128,13 @@ mod win {
     pub fn list_sources() -> Result<ScreenSourcesList, (ErrorCode, String)> {
         let monitors = enumerate_monitors().map_err(|e| (ErrorCode::Internal, e.to_string()))?;
         let windows = enumerate_windows();
-        Ok(ScreenSourcesList { monitors, windows })
+        let vdd = crate::screen::virtual_display::probe_virtual_display();
+        Ok(ScreenSourcesList {
+            monitors,
+            windows,
+            virtual_display_available: vdd.available,
+            virtual_display_driver: vdd.driver_name,
+        })
     }
 
     fn enumerate_monitors() -> windows::core::Result<Vec<MonitorInfo>> {
@@ -153,7 +159,10 @@ mod win {
                     .iter()
                     .position(|&c| c == 0)
                     .unwrap_or(desc.DeviceName.len());
-                let name = String::from_utf16_lossy(&desc.DeviceName[..end]);
+                let mut name = String::from_utf16_lossy(&desc.DeviceName[..end]);
+                if crate::screen::virtual_display::is_virtual_monitor_device(&name) {
+                    name.push_str(" [VDD]");
+                }
 
                 let mut is_primary = rect.left == 0 && rect.top == 0;
                 let mut mi = MONITORINFO {
@@ -1415,6 +1424,7 @@ mod win {
 }
 
 #[cfg(not(windows))]
+#[allow(missing_docs)]
 mod stub {
     use natmux_proto::ErrorCode;
     use natmux_proto::wire::screen::{ScreenSnapshot, ScreenSourceRef, ScreenSourcesList};
