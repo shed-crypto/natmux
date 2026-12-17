@@ -902,23 +902,23 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
           <IconClipboard size={13} />
           Буфер
         </label>
-        <label className="check" title="Звук з віддаленого ПК">
-          <input
-            type="checkbox"
-            checked={audioEnabled}
-            onChange={(e) => setAudioEnabled(e.target.checked)}
-          />
-          Звук
-        </label>
-        {audioEnabled && (
-          <div className="audio-volume-control" onWheel={(e) => {
+        <div className="audio-control-group" onWheel={(e) => {
             e.preventDefault();
             adjustAudioVolume(e.deltaY < 0 ? 0.05 : -0.05);
           }}>
+          <label className="check" title="Звук з віддаленого ПК">
+            <input
+              type="checkbox"
+              checked={audioEnabled}
+              onChange={(e) => setAudioEnabled(e.target.checked)}
+            />
+            Звук
+          </label>
+          <div className="audio-volume-control">
             <button className="audio-volume-trigger" type="button"
               title={`Гучність: ${Math.round(audioVolume * 100)}%. Колесо миші змінює гучність`}
               aria-label={`Remote audio volume ${Math.round(audioVolume * 100)} percent`}>
-              {audioVolume === 0 ? <IconVolumeMuted size={15} /> : <IconVolume size={15} />}
+              {!audioEnabled || audioVolume === 0 ? <IconVolumeMuted size={15} /> : <IconVolume size={15} />}
             </button>
             <div className="audio-volume-popover">
               <span>Гучність</span>
@@ -927,7 +927,7 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
               <output>{Math.round(audioVolume * 100)}%</output>
             </div>
           </div>
-        )}
+        </div>
         <label className="check" title="Піксель-у-піксель без масштабування">
           <input
             type="checkbox"
