@@ -512,11 +512,13 @@ body,
   display: flex;
   align-items: center;
   gap: 6px;
-  background: rgba(32, 32, 32, 0.94);
+  background: var(--panel);
+  color: var(--text);
   border: 1px solid var(--border);
   border-top: none;
   border-radius: 0 0 4px 4px;
   padding: 4px 10px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.22);
 }
 
 .overlay-drag-handle {
@@ -538,7 +540,8 @@ body,
   transform: translateX(-50%);
   width: 44px;
   height: 4px;
-  background: rgba(255, 255, 255, 0.28);
+  background: var(--muted);
+  opacity: 0.45;
   border-radius: 0 0 3px 3px;
   z-index: 19;
   pointer-events: none;

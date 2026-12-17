@@ -676,7 +676,7 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
   };
 
   const handleStageMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
-    if ((!isFullscreen && !captureKeys) || topBarMode !== "hover_delay") return;
+    if (!isFullscreen || topBarMode !== "hover_delay") return;
     const rect = stageRef.current?.getBoundingClientRect();
     if (!rect) return;
     const relX = e.clientX - rect.left;
@@ -764,7 +764,7 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
   const mapButton = (btn: number) => (btn === 0 ? 1 : btn === 2 ? 2 : btn === 1 ? 3 : btn + 1);
 
   const showOverlayTopBar =
-    (isFullscreen || captureKeys) &&
+    isFullscreen &&
     (topBarMode === "always" || (topBarMode === "hover_delay" && topBarVisible));
 
   const dpr = window.devicePixelRatio || 1;
@@ -1126,7 +1126,7 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
             </button>
           </div>
         )}
-        {(isFullscreen || captureKeys) && topBarMode === "hover_delay" && !showOverlayTopBar && (
+        {isFullscreen && topBarMode === "hover_delay" && !showOverlayTopBar && (
           <div className="overlay-notch" style={{ left: `${topBarX}%` }} />
         )}
         {showOverlayTopBar && (
