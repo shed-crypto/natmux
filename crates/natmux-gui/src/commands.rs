@@ -1359,7 +1359,28 @@ pub async fn list_remote_sessions(
 
 #[tauri::command]
 pub async fn list_local_dir(path: Option<String>) -> Result<LocalDirDto, String> {
-    let target = match path.filter(|p| !p.trim().is_empty()) {
+    let trimmed = path.as_deref().map(str::trim).filter(|p| !p.is_empty());
+    #[cfg(windows)]
+    if matches!(trimmed, Some("/") | Some("\\")) {
+        let mut entries = Vec::new();
+        for letter in b'A'..=b'Z' {
+            let drive = format!("{}:", letter as char);
+            if std::path::Path::new(&format!("{drive}\\")).exists() {
+                entries.push(FsEntryDto {
+                    name: drive,
+                    is_dir: true,
+                    is_symlink: false,
+                    size: 0,
+                });
+            }
+        }
+        return Ok(LocalDirDto {
+            path: "/".to_owned(),
+            entries,
+        });
+    }
+
+    let target = match trimmed {
         Some(p) => PathBuf::from(p),
         None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
     };
@@ -1380,8 +1401,13 @@ pub async fn list_local_dir(path: Option<String>) -> Result<LocalDirDto, String>
         });
     }
     entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+    let display_path = canon.display().to_string();
+    let clean_path = display_path
+        .strip_prefix(r"\\?\")
+        .map(str::to_owned)
+        .unwrap_or(display_path);
     Ok(LocalDirDto {
-        path: canon.display().to_string(),
+        path: clean_path,
         entries,
     })
 }

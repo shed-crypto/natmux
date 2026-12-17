@@ -24,6 +24,8 @@ export function FileManager({ targetHost }: Props) {
 
   const [status, setStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [creatingDir, setCreatingDir] = useState(false);
+  const [newDirName, setNewDirName] = useState("");
 
   const loadLocal = async (path?: string) => {
     try {
@@ -64,12 +66,36 @@ export function FileManager({ targetHost }: Props) {
     void loadRemote(remotePath, true);
   }, [targetHost]);
 
-  const joinPath = (base: string, name: string, sep: string) =>
-    base.endsWith(sep) ? `${base}${name}` : `${base}${sep}${name}`;
+  const submitNewDir = async () => {
+    const trimmed = newDirName.trim();
+    if (!trimmed) return;
+    try {
+      setError(null);
+      await api.remoteMkdir(targetHost, joinPath(remotePath, trimmed, "/"));
+      setCreatingDir(false);
+      setNewDirName("");
+      await loadRemote(remotePath);
+    } catch (err) {
+      setError(String(err));
+    }
+  };
+
+  const joinPath = (base: string, name: string, sep: string) => {
+    if (base === "/" && /^[A-Za-z]:$/.test(name)) {
+      return `${name}${sep}`;
+    }
+    return base.endsWith(sep) ? `${base}${name}` : `${base}${sep}${name}`;
+  };
 
   const parentPath = (p: string, sep: string) => {
-    const idx = p.lastIndexOf(sep);
-    return idx > 0 ? p.slice(0, idx) : p;
+    if (p === "/") return "/";
+    if (/^[A-Za-z]:[/\\]?$/.test(p)) return "/";
+    const trimmed = p.length > 3 && p.endsWith(sep) ? p.slice(0, -1) : p;
+    const idx = trimmed.lastIndexOf(sep);
+    if (idx === 2 && /^[A-Za-z]:/.test(trimmed)) return trimmed.slice(0, 3);
+    if (idx > 0) return trimmed.slice(0, idx);
+    if (idx === 0) return "/";
+    return trimmed;
   };
 
   const handleUpload = async (localFilePath?: string) => {
@@ -140,6 +166,13 @@ export function FileManager({ targetHost }: Props) {
           <div className="row">
             <button
               className="btn icon"
+              title="Усі диски"
+              onClick={() => void loadLocal("/")}
+            >
+              Диски
+            </button>
+            <button
+              className="btn icon"
               title="Домашня папка"
               onClick={() => void loadLocal()}
             >
@@ -167,6 +200,43 @@ export function FileManager({ targetHost }: Props) {
               <IconRefresh size={13} />
             </button>
           </div>
+          {creatingDir && (
+            <div className="row" style={{ gap: 4 }}>
+              <input
+                className="input"
+                autoFocus
+                placeholder="Назва нової папки..."
+                style={{ flex: 1, minWidth: 0 }}
+                value={newDirName}
+                onChange={(e) => setNewDirName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    setCreatingDir(false);
+                    setNewDirName("");
+                  } else if (e.key === "Enter") {
+                    void submitNewDir();
+                  }
+                }}
+              />
+              <button
+                className="btn primary"
+                disabled={!newDirName.trim()}
+                onClick={() => void submitNewDir()}
+              >
+                OK
+              </button>
+              <button
+                className="btn icon"
+                title="Скасувати"
+                onClick={() => {
+                  setCreatingDir(false);
+                  setNewDirName("");
+                }}
+              >
+                ×
+              </button>
+            </div>
+          )}
           <div className="file-list">
             {localEntries.map((e) => (
               <div
@@ -212,16 +282,10 @@ export function FileManager({ targetHost }: Props) {
               <button
                 className="btn icon"
                 title="Створити папку"
-                onClick={async () => {
-                  const name = window.prompt("Назва нової папки:");
-                  if (!name?.trim()) return;
-                  try {
-                    setError(null);
-                    await api.remoteMkdir(targetHost, joinPath(remotePath, name.trim(), "/"));
-                    await loadRemote(remotePath);
-                  } catch (err) {
-                    setError(String(err));
-                  }
+                disabled={remotePath === "/"}
+                onClick={() => {
+                  setCreatingDir((v) => !v);
+                  setNewDirName("");
                 }}
               >
                 <IconPlus size={13} />
@@ -246,6 +310,13 @@ export function FileManager({ targetHost }: Props) {
             </div>
           </div>
           <div className="row">
+            <button
+              className="btn icon"
+              title="Усі диски (/)"
+              onClick={() => void loadRemote("/")}
+            >
+              Диски
+            </button>
             <button
               className="btn icon"
               title="Домашня папка (~)"
@@ -275,6 +346,43 @@ export function FileManager({ targetHost }: Props) {
               <IconRefresh size={13} />
             </button>
           </div>
+          {creatingDir && (
+            <div className="row" style={{ gap: 4 }}>
+              <input
+                className="input"
+                autoFocus
+                placeholder="Назва нової папки..."
+                style={{ flex: 1, minWidth: 0 }}
+                value={newDirName}
+                onChange={(e) => setNewDirName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    setCreatingDir(false);
+                    setNewDirName("");
+                  } else if (e.key === "Enter") {
+                    void submitNewDir();
+                  }
+                }}
+              />
+              <button
+                className="btn primary"
+                disabled={!newDirName.trim()}
+                onClick={() => void submitNewDir()}
+              >
+                OK
+              </button>
+              <button
+                className="btn icon"
+                title="Скасувати"
+                onClick={() => {
+                  setCreatingDir(false);
+                  setNewDirName("");
+                }}
+              >
+                ×
+              </button>
+            </div>
+          )}
           <div className="file-list">
             {remoteEntries.map((e) => (
               <div
