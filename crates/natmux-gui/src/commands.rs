@@ -1100,6 +1100,7 @@ pub async fn set_audio_muted(state: State<'_, GuiState>, muted: bool) -> Result<
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn open_remote_pty(
     app: AppHandle,
     state: State<'_, GuiState>,
@@ -1108,6 +1109,7 @@ pub async fn open_remote_pty(
     cols: u32,
     rows: u32,
     attach_session_id: Option<String>,
+    visible_on_host: Option<bool>,
 ) -> Result<OpenedPtyDto, String> {
     let client = state.ensure_daemon().await?;
     let open = PtyOpen {
@@ -1118,6 +1120,7 @@ pub async fn open_remote_pty(
         env: BTreeMap::new(),
         attach_session_id: attach_session_id.filter(|s| !s.trim().is_empty()),
         read_only: false,
+        visible_on_host: visible_on_host.unwrap_or(false),
     };
     let (accepted, mut stream) = client
         .open_stream(&target_host, StreamType::Pty, open.encode_to_vec())
@@ -1293,6 +1296,30 @@ pub async fn pty_close(state: State<'_, GuiState>, tab_id: String) -> Result<(),
     if let Some(tx) = state.remote_ptys.lock().await.remove(&tab_id) {
         let _ = tx.send(PtyFrame::Close).await;
     }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn open_external_terminal(
+    state: State<'_, GuiState>,
+    target_host: String,
+    session_id: String,
+) -> Result<(), String> {
+    let _ = state.ensure_daemon().await?;
+    let mut cmd = std::process::Command::new(&state.daemon_bin);
+    cmd.arg("--config-dir")
+        .arg(state.paths.dir())
+        .arg("shell")
+        .arg(&target_host)
+        .arg("--attach")
+        .arg(&session_id);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        cmd.creation_flags(CREATE_NEW_CONSOLE);
+    }
+    cmd.spawn().map_err(err_str)?;
     Ok(())
 }
 

@@ -114,6 +114,7 @@ fn main() {
             commands::pty_resize,
             commands::pty_detach,
             commands::pty_close,
+            commands::open_external_terminal,
             commands::list_remote_sessions,
             commands::list_local_dir,
             commands::list_remote_dir,

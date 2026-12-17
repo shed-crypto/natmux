@@ -593,6 +593,7 @@ impl PtySessionRegistry {
 pub struct PtySubsystem {
     shells: Arc<ShellsConfig>,
     registry: Arc<PtySessionRegistry>,
+    config_dir: Option<std::path::PathBuf>,
 }
 
 impl PtySubsystem {
@@ -613,7 +614,15 @@ impl PtySubsystem {
         Self {
             shells: Arc::new(shells),
             registry,
+            config_dir: None,
         }
+    }
+
+    /// Sets the host configuration directory passed to spawned `host attach` windows.
+    #[must_use]
+    pub fn with_config_dir(mut self, config_dir: std::path::PathBuf) -> Self {
+        self.config_dir = Some(config_dir);
+        self
     }
 
     /// Returns the shared [`PtySessionRegistry`] tracking active and detached sessions.
@@ -767,6 +776,10 @@ impl PtySubsystem {
         })
         .encode_to_bytes()?;
         send.send_encoded(&accepted).await?;
+
+        if open.visible_on_host {
+            spawn_visible_host_console(&session.session_id, self.config_dir.as_deref());
+        }
 
         bridge_subscriber(
             &self.registry,
@@ -1306,6 +1319,30 @@ async fn drain_raw_to_session(
     let deadline = tokio::time::Instant::now() + timeout;
     while let Ok(Some(chunk)) = tokio::time::timeout_at(deadline, out_rx.recv()).await {
         session.process_output_chunk(chunk);
+    }
+}
+
+fn spawn_visible_host_console(session_id: &str, config_dir: Option<&std::path::Path>) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let mut cmd = std::process::Command::new(&exe);
+    if let Some(dir) = config_dir {
+        cmd.arg("--config-dir").arg(dir);
+    }
+    cmd.args(["host", "attach", session_id]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        cmd.creation_flags(CREATE_NEW_CONSOLE);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (session_id, config_dir);
+    }
+    if let Err(err) = cmd.spawn() {
+        warn!(session_id = %session_id, error = %err, "failed to spawn visible host console");
     }
 }
 

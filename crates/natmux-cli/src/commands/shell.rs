@@ -146,6 +146,7 @@ pub async fn run(ctx: &Context, args: ShellArgs) -> Result<i32, CliError> {
         env: BTreeMap::new(),
         attach_session_id: args.attach,
         read_only: args.read_only,
+        visible_on_host: false,
     };
 
     let client = ctx.daemon().await?;

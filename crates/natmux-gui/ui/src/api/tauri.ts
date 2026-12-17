@@ -244,6 +244,7 @@ export const api = {
     cols: number,
     rows: number,
     attachSessionId?: string,
+    visibleOnHost?: boolean,
   ) =>
     invoke<OpenedPty>("open_remote_pty", {
       targetHost,
@@ -251,6 +252,7 @@ export const api = {
       cols,
       rows,
       attachSessionId: attachSessionId || null,
+      visibleOnHost: visibleOnHost ?? false,
     }),
   ptyWrite: (tabId: string, dataBase64: string) =>
     invoke<void>("pty_write", { tabId, dataBase64 }),
@@ -258,6 +260,8 @@ export const api = {
     invoke<void>("pty_resize", { tabId, cols, rows }),
   ptyDetach: (tabId: string) => invoke<void>("pty_detach", { tabId }),
   ptyClose: (tabId: string) => invoke<void>("pty_close", { tabId }),
+  openExternalTerminal: (targetHost: string, sessionId: string) =>
+    invoke<void>("open_external_terminal", { targetHost, sessionId }),
   listRemoteSessions: (targetHost: string) =>
     invoke<RemoteSession[]>("list_remote_sessions", { targetHost }),
 

@@ -135,7 +135,8 @@ impl HostRuntime {
             state.config.limits.max_exec_per_peer,
         ));
         let pty_registry = Arc::new(PtySessionRegistry::new(detach_grace));
-        let pty = PtySubsystem::with_registry(state.config.shells.clone(), pty_registry);
+        let pty = PtySubsystem::with_registry(state.config.shells.clone(), pty_registry)
+            .with_config_dir(state.paths.dir().to_path_buf());
         let exec = ExecSubsystem::new(state.config.shells.clone());
         let fs = FsSubsystem::new(state.config.fs.clone()).with_audit(audit.clone());
         let screen = ScreenSubsystem::new(state.config.screen.clone()).with_audit(audit.clone());
