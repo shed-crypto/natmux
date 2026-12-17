@@ -13,6 +13,46 @@ pub struct MappedScanCode {
     pub extended: bool,
 }
 
+/// Mapped Windows input key: either a Set-1 hardware scan code or an extended virtual key (media/service keys).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MappedKey {
+    /// Hardware scan code passed to `KEYBDINPUT::wScan`.
+    ScanCode(MappedScanCode),
+    /// Virtual-key code passed to `KEYBDINPUT::wVk` (used for media/volume/browser keys).
+    VirtualKey {
+        /// Windows virtual-key code (`VK_*`).
+        vk: u16,
+        /// Whether `KEYEVENTF_EXTENDEDKEY` must be set.
+        extended: bool,
+    },
+}
+
+/// Maps a USB HID usage (or natmux extended media usage) to a [`MappedKey`].
+#[must_use]
+pub const fn hid_usage_to_mapped_key(hid_usage: u32) -> Option<MappedKey> {
+    if let Some(sc) = hid_usage_to_scancode(hid_usage) {
+        return Some(MappedKey::ScanCode(sc));
+    }
+    let vk = match hid_usage {
+        0x7F => 0xAD,  // VK_VOLUME_MUTE
+        0x80 => 0xAF,  // VK_VOLUME_UP
+        0x81 => 0xAE,  // VK_VOLUME_DOWN
+        0x100 => 0xB0, // VK_MEDIA_NEXT_TRACK
+        0x101 => 0xB1, // VK_MEDIA_PREV_TRACK
+        0x102 => 0xB2, // VK_MEDIA_STOP
+        0x103 => 0xB3, // VK_MEDIA_PLAY_PAUSE
+        0x104 => 0xA6, // VK_BROWSER_BACK
+        0x105 => 0xA7, // VK_BROWSER_FORWARD
+        0x106 => 0xA8, // VK_BROWSER_REFRESH
+        0x107 => 0xAC, // VK_BROWSER_HOME
+        0x108 => 0xB4, // VK_LAUNCH_MAIL
+        0x109 => 0xB7, // VK_LAUNCH_APP2
+        0x10A => 0xB5, // VK_LAUNCH_MEDIA_SELECT
+        _ => return None,
+    };
+    Some(MappedKey::VirtualKey { vk, extended: true })
+}
+
 /// Maps a USB HID Keyboard/Keypad page (0x07) usage code to a Windows Set-1 scan code.
 #[must_use]
 pub const fn hid_usage_to_scancode(hid_usage: u32) -> Option<MappedScanCode> {
@@ -164,8 +204,8 @@ impl InputInjector {
     /// Releases every currently held key and mouse button tracked by this injector.
     pub fn release_all(&mut self) {
         for hid in self.pressed_keys.drain() {
-            if let Some(sc) = hid_usage_to_scancode(hid) {
-                platform::send_key_scancode(sc, false);
+            if let Some(mapped) = hid_usage_to_mapped_key(hid) {
+                platform::send_mapped_key(mapped, false);
             }
         }
         for button in self.pressed_buttons.drain() {
@@ -174,7 +214,7 @@ impl InputInjector {
     }
 
     fn inject_key(&mut self, ev: KeyEvent) {
-        let Some(sc) = hid_usage_to_scancode(ev.hid_usage) else {
+        let Some(mapped) = hid_usage_to_mapped_key(ev.hid_usage) else {
             return;
         };
         if ev.pressed {
@@ -182,7 +222,7 @@ impl InputInjector {
         } else {
             self.pressed_keys.remove(&ev.hid_usage);
         }
-        platform::send_key_scancode(sc, ev.pressed);
+        platform::send_mapped_key(mapped, ev.pressed);
     }
 
     fn inject_mouse_abs(&mut self, ev: MouseAbsEvent, monitor_rect: (i32, i32, u32, u32)) {
@@ -226,7 +266,39 @@ mod platform {
         SM_YVIRTUALSCREEN,
     };
 
-    use super::MappedScanCode;
+    use super::{MappedKey, MappedScanCode};
+
+    pub fn send_mapped_key(key: MappedKey, pressed: bool) {
+        match key {
+            MappedKey::ScanCode(sc) => send_key_scancode(sc, pressed),
+            MappedKey::VirtualKey { vk, extended } => {
+                let mut flags = Default::default();
+                if extended {
+                    flags |= KEYEVENTF_EXTENDEDKEY;
+                }
+                if !pressed {
+                    flags |= KEYEVENTF_KEYUP;
+                }
+                let input = INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: windows_sys::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY::from(
+                                vk,
+                            ),
+                            wScan: 0,
+                            dwFlags: flags,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                };
+                unsafe {
+                    SendInput(1, &input, size_of::<INPUT>() as i32);
+                }
+            }
+        }
+    }
 
     pub fn send_key_scancode(sc: MappedScanCode, pressed: bool) {
         let mut flags = KEYEVENTF_SCANCODE;
@@ -409,6 +481,9 @@ mod platform {
 
     use super::MappedScanCode;
 
+    use super::{MappedKey, MappedScanCode};
+
+    pub fn send_mapped_key(_key: MappedKey, _pressed: bool) {}
     pub fn send_key_scancode(_sc: MappedScanCode, _pressed: bool) {}
     pub fn send_mouse_abs(_x_norm: u32, _y_norm: u32, _monitor_rect: (i32, i32, u32, u32)) {}
     pub fn send_mouse_rel(_dx: i32, _dy: i32) {}
@@ -452,5 +527,37 @@ mod tests {
             })
         );
         assert_eq!(hid_usage_to_scancode(0xFFFF), None);
+    }
+
+    #[test]
+    fn hid_mapping_supports_volume_and_media_keys() {
+        assert_eq!(
+            hid_usage_to_mapped_key(0x7F),
+            Some(MappedKey::VirtualKey {
+                vk: 0xAD,
+                extended: true
+            })
+        );
+        assert_eq!(
+            hid_usage_to_mapped_key(0x80),
+            Some(MappedKey::VirtualKey {
+                vk: 0xAF,
+                extended: true
+            })
+        );
+        assert_eq!(
+            hid_usage_to_mapped_key(0x81),
+            Some(MappedKey::VirtualKey {
+                vk: 0xAE,
+                extended: true
+            })
+        );
+        assert_eq!(
+            hid_usage_to_mapped_key(0x103),
+            Some(MappedKey::VirtualKey {
+                vk: 0xB3,
+                extended: true
+            })
+        );
     }
 }
