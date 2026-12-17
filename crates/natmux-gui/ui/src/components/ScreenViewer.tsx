@@ -108,7 +108,7 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
   const [clipboardSync, setClipboardSync] = useState(true);
   const [audioEnabled, setAudioEnabled] = useState<boolean>(() => {
     try {
-      const saved = localStorage.getItem("natmux_audio_enabled");
+      const saved = localStorage.getItem("natmux_audio_enabled_v2");
       return saved === null ? true : saved === "1";
     } catch {
       return true;
@@ -166,6 +166,10 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
     keyChainRef.current = keyChainRef.current
       .then(() => api.sendInputKey(hid, pressed))
       .catch(() => {});
+  };
+
+  const adjustAudioVolume = (delta: number) => {
+    setAudioVolume((volume) => Math.min(1, Math.max(0, Math.round((volume + delta) * 20) / 20)));
   };
 
   const syncLockStateIfPending = (e: {
@@ -431,7 +435,7 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
 
   useEffect(() => {
     try {
-      localStorage.setItem("natmux_audio_enabled", audioEnabled ? "1" : "0");
+      localStorage.setItem("natmux_audio_enabled_v2", audioEnabled ? "1" : "0");
       localStorage.setItem("natmux_audio_vol_v2", String(audioVolume));
     } catch {
       // ignore storage errors
@@ -898,22 +902,31 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
           <IconClipboard size={13} />
           Буфер
         </label>
-        <label className="check audio-toggle" title="Звук з віддаленого ПК">
+        <label className="check" title="Звук з віддаленого ПК">
           <input
             type="checkbox"
             checked={audioEnabled}
             onChange={(e) => setAudioEnabled(e.target.checked)}
           />
-          {audioEnabled ? <IconVolume size={15} /> : <IconVolumeMuted size={15} />}
           Звук
         </label>
         {audioEnabled && (
-          <label className="audio-volume" title={`Гучність: ${Math.round(audioVolume * 100)}%`}>
-            <IconVolume size={14} />
-            <input type="range" min={0} max={1} step={0.05} value={audioVolume}
-              aria-label="Remote audio volume" onChange={(e) => setAudioVolume(Number(e.target.value))} />
-            <output>{Math.round(audioVolume * 100)}%</output>
-          </label>
+          <div className="audio-volume-control" onWheel={(e) => {
+            e.preventDefault();
+            adjustAudioVolume(e.deltaY < 0 ? 0.05 : -0.05);
+          }}>
+            <button className="audio-volume-trigger" type="button"
+              title={`Гучність: ${Math.round(audioVolume * 100)}%. Колесо миші змінює гучність`}
+              aria-label={`Remote audio volume ${Math.round(audioVolume * 100)} percent`}>
+              {audioVolume === 0 ? <IconVolumeMuted size={15} /> : <IconVolume size={15} />}
+            </button>
+            <div className="audio-volume-popover">
+              <span>Гучність</span>
+              <input type="range" min={0} max={1} step={0.05} value={audioVolume}
+                aria-label="Remote audio volume" onChange={(e) => setAudioVolume(Number(e.target.value))} />
+              <output>{Math.round(audioVolume * 100)}%</output>
+            </div>
+          </div>
         )}
         <label className="check" title="Піксель-у-піксель без масштабування">
           <input
@@ -1080,8 +1093,7 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
               </div>
               {audioEnabled && <div className="popover-row audio-settings-row">
                 <span>Гучність</span>
-                <label className="audio-volume settings-volume">
-                  <IconVolume size={14} />
+                <label className="audio-settings-range">
                   <input type="range" min={0} max={1} step={0.05} value={audioVolume}
                     aria-label="Remote audio volume" onChange={(e) => setAudioVolume(Number(e.target.value))} />
                   <output>{Math.round(audioVolume * 100)}%</output>

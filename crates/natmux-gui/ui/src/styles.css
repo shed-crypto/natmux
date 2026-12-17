@@ -281,50 +281,91 @@ body,
   cursor: pointer;
 }
 
-.audio-toggle,
-.audio-volume {
-  min-height: 28px;
-  padding: 3px 7px;
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  background: var(--panel);
-}
-
-.audio-toggle {
-  gap: 6px;
-}
-
-.audio-volume {
+.audio-volume-control {
+  position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  color: var(--text);
-  font-size: 11px;
-  white-space: nowrap;
+  flex: 0 0 auto;
 }
 
-.audio-volume input[type="range"] {
-  width: 88px;
+.audio-volume-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  gap: 7px;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.audio-volume-trigger:hover,
+.audio-volume-trigger:focus-visible {
+  border-color: var(--border);
+  background: var(--panel);
+  outline: none;
+}
+
+.audio-volume-popover {
+  position: absolute;
+  right: 0;
+  bottom: 100%;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 210px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--popover-bg);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+  color: var(--text);
+  font-size: 12px;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity 100ms ease;
+}
+
+.audio-volume-control:hover .audio-volume-popover,
+.audio-volume-control:focus-within .audio-volume-popover {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+}
+
+.audio-volume-popover input[type="range"] {
+  flex: 1;
+  min-width: 70px;
   margin: 0;
   accent-color: var(--accent);
   cursor: pointer;
 }
 
-.audio-volume output {
+.audio-volume-popover output {
   min-width: 31px;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
   text-align: right;
 }
 
-.settings-volume {
+.audio-settings-range {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
   flex: 1;
-  justify-content: flex-end;
+  min-width: 120px;
 }
 
-.settings-volume input[type="range"] {
+.audio-settings-range input[type="range"] {
   flex: 1;
   min-width: 70px;
+  accent-color: var(--accent);
 }
 
 .status-text {
