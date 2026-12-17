@@ -517,7 +517,8 @@ pub fn install_virtual_display_driver() -> Result<VirtualDisplayProbe, String> {
              if (-not $asset) {{ throw 'Could not find parsec-vdd installer in GitHub releases' }}; \
              $dst = '{installer_escaped}'; \
              Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $dst; \
-             $p = Start-Process -FilePath $dst -ArgumentList '/S' -Verb RunAs -Wait -PassThru; \
+             $p = Start-Process -FilePath $dst -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Verb RunAs -Wait -PassThru; \
+             if ($p.ExitCode -eq 2) {{ throw 'Installation cancelled by user' }}; \
              if ($p.ExitCode -ne 0) {{ throw ('Installer exited with code ' + $p.ExitCode) }}"
         );
 
