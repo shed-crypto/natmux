@@ -1346,8 +1346,8 @@ fn upgrade_and_v04_local_ipc_roundtrips() {
 #[test]
 fn audio_frames_and_datagram_roundtrip() {
     use natmux_proto::wire::{
-        AudioAccepted, AudioCodec, AudioFrame, AudioMute, AudioPacket, AudioStart, AudioStop,
-        AudioTransport, OpenRejected,
+        AudioCodec, AudioFrame, AudioMute, AudioPacket, AudioStart, AudioStop, AudioTransport,
+        OpenAccepted, OpenRejected,
     };
 
     let packet = AudioPacket {
@@ -1367,13 +1367,9 @@ fn audio_frames_and_datagram_roundtrip() {
             codec: AudioCodec::Opus as i32,
             transport: AudioTransport::Auto as i32,
         }),
-        AudioFrame::Accepted(AudioAccepted {
-            session_id: "aud-1".to_owned(),
-            sample_rate: 48_000,
-            channels: 2,
-            frame_ms: 10,
-            codec: AudioCodec::Opus as i32,
-            transport: AudioTransport::Datagram as i32,
+        AudioFrame::Accepted(OpenAccepted {
+            stream_id: 1,
+            detail: "aud-1:48000:2:5:datagram".to_owned(),
         }),
         AudioFrame::Rejected(OpenRejected {
             code: ErrorCode::Busy as u32,

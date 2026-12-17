@@ -105,6 +105,22 @@ export interface RemoteSession {
   detached_since_unix_ms: number | null;
 }
 
+export interface StartedAudio {
+  session_id: string;
+  ws_url: string | null;
+  token: string | null;
+  sample_rate: number;
+  channels: number;
+  frame_ms: number;
+  transport: string;
+}
+
+export interface AudioPacketEvent {
+  pts_us: number;
+  seq: number;
+  pcm_base64: string;
+}
+
 export interface FsEntry {
   name: string;
   is_dir: boolean;
@@ -217,6 +233,10 @@ export const api = {
     invoke<void>("start_clipboard_sync", { targetHost }),
   stopClipboardSync: () => invoke<void>("stop_clipboard_sync"),
   sendClipboardText: (text: string) => invoke<void>("send_clipboard_text", { text }),
+  startAudioSession: (targetHost: string, transport?: string) =>
+    invoke<StartedAudio>("start_audio_session", { targetHost, transport: transport ?? null }),
+  stopAudioSession: () => invoke<void>("stop_audio_session"),
+  setAudioMuted: (muted: boolean) => invoke<void>("set_audio_muted", { muted }),
 
   openRemotePty: (
     targetHost: string,
@@ -296,6 +316,8 @@ export const api = {
     listen<string>("clipboard-text", (e) => cb(e.payload)),
   onKeyboardCaptureReleased: (cb: () => void): Promise<UnlistenFn> =>
     listen<void>("keyboard-capture-released", () => cb()),
+  onAudioPacket: (cb: (ev: AudioPacketEvent) => void): Promise<UnlistenFn> =>
+    listen<AudioPacketEvent>("audio-packet", (e) => cb(e.payload)),
 };
 
 /** Maps W3C `KeyboardEvent.code` to USB HID Keyboard/Keypad usage (0x07). */

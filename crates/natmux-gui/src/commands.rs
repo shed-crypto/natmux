@@ -17,6 +17,9 @@ use natmux_host::{
 };
 use natmux_proto::Role;
 use natmux_proto::StreamType;
+use natmux_proto::wire::audio::{
+    AudioCodec, AudioFrame, AudioMute, AudioStart, AudioStop, AudioTransport,
+};
 use natmux_proto::wire::clipboard::{ClipboardFrame, ClipboardText};
 use natmux_proto::wire::input::{
     InputFrame, KeyEvent, LockStateEvent, MouseAbsEvent, MouseButtonEvent, MouseWheelEvent,
@@ -930,6 +933,170 @@ pub async fn start_clipboard_sync(
 #[tauri::command]
 pub async fn send_clipboard_text(state: State<'_, GuiState>, text: String) -> Result<(), String> {
     send_clipboard_text_inner(&state, text).await
+}
+
+#[derive(Debug, Serialize)]
+pub struct StartedAudioDto {
+    pub session_id: String,
+    pub ws_url: Option<String>,
+    pub token: Option<String>,
+    pub sample_rate: u32,
+    pub channels: u32,
+    pub frame_ms: u32,
+    pub transport: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AudioPacketPayload {
+    pub pts_us: u64,
+    pub seq: u32,
+    pub pcm_base64: String,
+}
+
+#[tauri::command]
+pub async fn start_audio_session(
+    app: AppHandle,
+    state: State<'_, GuiState>,
+    target_host: String,
+    transport: Option<String>,
+) -> Result<StartedAudioDto, String> {
+    stop_audio_session_inner(&state).await;
+    let client = state.ensure_daemon().await?;
+    let req_transport = match transport.as_deref() {
+        Some("datagram") => AudioTransport::Datagram,
+        Some("stream") => AudioTransport::Stream,
+        _ => AudioTransport::Auto,
+    };
+    let start = AudioStart {
+        session_id: String::new(),
+        sample_rate: 48_000,
+        channels: 2,
+        frame_ms: 10,
+        codec: AudioCodec::PcmI16 as i32,
+        transport: req_transport as i32,
+    };
+
+    let (accepted, stream) = client
+        .open_stream(&target_host, StreamType::Audio, start.encode_to_vec())
+        .await
+        .map_err(err_str)?;
+
+    let mut parts = accepted.detail.split(':');
+    let session_id = parts.next().unwrap_or("aud-1").to_owned();
+    let sample_rate = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(48_000);
+    let channels = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(2);
+    let frame_ms = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(10);
+    let transport_str = parts.next().unwrap_or("stream").to_owned();
+    let active_transport = if transport_str == "datagram" {
+        AudioTransport::Datagram
+    } else {
+        AudioTransport::Stream
+    };
+    let (ws_url, token) = if active_transport == AudioTransport::Datagram {
+        let bridge = client
+            .subscribe_audio(&target_host, &session_id)
+            .await
+            .map_err(err_str)?;
+        (Some(bridge.ws_url), Some(bridge.token))
+    } else {
+        (None, None)
+    };
+
+    let (mut send, mut recv) = stream.into_split();
+    let (tx, mut rx) = mpsc::channel::<AudioFrame>(16);
+    *state.active_audio.lock().await = Some(tx);
+
+    let app_ev = app.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                maybe_out = rx.recv() => {
+                    let Some(frame) = maybe_out else {
+                        break;
+                    };
+                    let is_stop = matches!(frame, AudioFrame::Stop(_) | AudioFrame::Close);
+                    if let Ok(encoded) = frame.encode_to_bytes() {
+                        let _ = send.send_encoded(&encoded).await;
+                    }
+                    if is_stop {
+                        let _ = send.finish().await;
+                        break;
+                    }
+                }
+                recv_res = recv.recv_raw() => {
+                    match recv_res {
+                        Ok(Some(raw)) => {
+                            let Ok(frame) = AudioFrame::from_raw(raw) else {
+                                break;
+                            };
+                            match frame {
+                                AudioFrame::Packet(pkt) => {
+                                    let _ = app_ev.emit(
+                                        "audio-packet",
+                                        AudioPacketPayload {
+                                            pts_us: pkt.pts_us,
+                                            seq: pkt.seq,
+                                            pcm_base64: STANDARD.encode(&pkt.payload),
+                                        },
+                                    );
+                                }
+                                AudioFrame::Stop(_) | AudioFrame::Close => break,
+                                _ => {}
+                            }
+                        }
+                        Ok(None) | Err(_) => break,
+                    }
+                }
+            }
+        }
+    });
+
+    Ok(StartedAudioDto {
+        session_id,
+        ws_url,
+        token,
+        sample_rate,
+        channels,
+        frame_ms,
+        transport: transport_str,
+    })
+}
+
+async fn stop_audio_session_inner(state: &GuiState) {
+    if let Some(tx) = state.active_audio.lock().await.take() {
+        let _ = tx
+            .send(AudioFrame::Stop(AudioStop {
+                reason: "client stopped audio".to_owned(),
+            }))
+            .await;
+    }
+}
+
+#[tauri::command]
+pub async fn stop_audio_session(state: State<'_, GuiState>) -> Result<(), String> {
+    stop_audio_session_inner(&state).await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn set_audio_muted(state: State<'_, GuiState>, muted: bool) -> Result<(), String> {
+    let tx = state.active_audio.lock().await.clone();
+    if let Some(tx) = tx {
+        tx.send(AudioFrame::Mute(AudioMute { muted }))
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 #[tauri::command]

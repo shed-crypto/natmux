@@ -7,7 +7,7 @@ use crate::constants::MAX_CONTROL_FRAME;
 use crate::error::ProtoError;
 use crate::framing::{RawFrame, decode_frame, encode_frame};
 use crate::types::StreamType;
-use crate::wire::control::OpenRejected;
+use crate::wire::control::{OpenAccepted, OpenRejected};
 use crate::wire::{decode_proto_payload, encode_proto_frame, frame_to_bytes};
 
 const TAG_START: u8 = 0x01;
@@ -158,8 +158,8 @@ pub struct AudioStop {
 pub enum AudioFrame {
     /// Client request to start audio capture.
     Start(AudioStart),
-    /// Host acceptance with negotiated audio parameters.
-    Accepted(AudioAccepted),
+    /// Host acceptance with negotiated audio parameters in `detail`.
+    Accepted(OpenAccepted),
     /// Host rejection with structured error code.
     Rejected(OpenRejected),
     /// Audio packet (used when stream transport is active).

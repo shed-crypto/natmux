@@ -407,6 +407,7 @@ const fn is_bidirectional_proxy_stream(stream_type: StreamType) -> bool {
             | StreamType::Screen
             | StreamType::Clipboard
             | StreamType::Upgrade
+            | StreamType::Audio
     )
 }
 

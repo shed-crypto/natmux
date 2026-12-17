@@ -98,6 +98,23 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
   const [resLabel, setResLabel] = useState("-");
   const [error, setError] = useState<string | null>(null);
   const [clipboardSync, setClipboardSync] = useState(true);
+  const [audioEnabled, setAudioEnabled] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("natmux_audio_enabled") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const [audioVolume, setAudioVolume] = useState<number>(() => {
+    try {
+      const v = Number(localStorage.getItem("natmux_audio_vol"));
+      return Number.isFinite(v) && v >= 0 && v <= 1 ? v : 0.8;
+    } catch {
+      return 0.8;
+    }
+  });
+  const [audioTransport, setAudioTransport] = useState<"auto" | "datagram" | "stream">("auto");
+  const audioGainRef = useRef<GainNode | null>(null);
   const [sharp1to1, setSharp1to1] = useState(true);
   const [screenMode, setScreenMode] = useState<"auto" | "crisp" | "smooth">("auto");
   const [mouseMode, setMouseMode] = useState<"auto" | "abs" | "rel">("auto");
@@ -255,6 +272,127 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
   }, [session, captureKeys, escapeMode]);
 
   useEffect(() => {
+    if (!session || !audioEnabled) {
+      void api.stopAudioSession();
+      return;
+    }
+    let cancelled = false;
+    let ws: WebSocket | null = null;
+    let unlisten: (() => void) | null = null;
+    let ctx: AudioContext | null = null;
+    let proc: ScriptProcessorNode | null = null;
+
+    // 250ms stereo ring buffer for jitter absorption
+    const capSamples = 48000 * 2 * 0.25;
+    const ring = new Float32Array(capSamples);
+    let writePos = 0;
+    let readPos = 0;
+    let buffered = 0;
+
+    const pushPcm16 = (bytes: Uint8Array) => {
+      const count = bytes.byteLength >> 1;
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      for (let i = 0; i < count; i++) {
+        const s = view.getInt16(i * 2, true) / 32768;
+        ring[writePos] = s;
+        writePos = (writePos + 1) % capSamples;
+        if (buffered < capSamples) {
+          buffered += 1;
+        } else {
+          readPos = (readPos + 1) % capSamples;
+        }
+      }
+    };
+
+    const startAudio = async () => {
+      try {
+        const started = await api.startAudioSession(targetHost, audioTransport);
+        if (cancelled) {
+          void api.stopAudioSession();
+          return;
+        }
+        ctx = new AudioContext({ sampleRate: started.sample_rate || 48000 });
+        const gain = ctx.createGain();
+        gain.gain.value = audioVolume;
+        audioGainRef.current = gain;
+        proc = ctx.createScriptProcessor(1024, 0, started.channels || 2);
+        proc.onaudioprocess = (ev) => {
+          const left = ev.outputBuffer.getChannelData(0);
+          const right =
+            ev.outputBuffer.numberOfChannels > 1 ? ev.outputBuffer.getChannelData(1) : left;
+          const ch = started.channels || 2;
+          for (let i = 0; i < left.length; i++) {
+            if (buffered >= ch) {
+              left[i] = ring[readPos];
+              readPos = (readPos + 1) % capSamples;
+              if (ch > 1) {
+                right[i] = ring[readPos];
+                readPos = (readPos + 1) % capSamples;
+              }
+              buffered -= ch;
+            } else {
+              left[i] = 0;
+              if (ch > 1) right[i] = 0;
+            }
+          }
+        };
+        proc.connect(gain);
+        gain.connect(ctx.destination);
+        if (ctx.state === "suspended") {
+          void ctx.resume();
+        }
+
+        if (started.ws_url && started.token) {
+          ws = new WebSocket(`${started.ws_url}?token=${encodeURIComponent(started.token)}`);
+          ws.binaryType = "arraybuffer";
+          ws.onmessage = (m) => {
+            if (m.data instanceof ArrayBuffer && m.data.byteLength > 12) {
+              pushPcm16(new Uint8Array(m.data, 12));
+            }
+          };
+        } else {
+          const u = await api.onAudioPacket((ev) => {
+            const bin = atob(ev.pcm_base64);
+            const bytes = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+            pushPcm16(bytes);
+          });
+          if (cancelled) {
+            u();
+          } else {
+            unlisten = u;
+          }
+        }
+      } catch (e) {
+        if (!cancelled) setError(String(e));
+      }
+    };
+
+    void startAudio();
+    return () => {
+      cancelled = true;
+      audioGainRef.current = null;
+      if (ws) ws.close();
+      if (unlisten) unlisten();
+      if (proc) proc.disconnect();
+      if (ctx) void ctx.close();
+      void api.stopAudioSession();
+    };
+  }, [session?.session_id, audioEnabled, audioTransport, targetHost]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("natmux_audio_enabled", audioEnabled ? "1" : "0");
+      localStorage.setItem("natmux_audio_vol", String(audioVolume));
+    } catch {
+      // ignore storage errors
+    }
+    if (audioGainRef.current) {
+      audioGainRef.current.gain.value = audioVolume;
+    }
+  }, [audioEnabled, audioVolume]);
+
+  useEffect(() => {
     if (!session) return;
     if (clipboardSync) {
       void api.startClipboardSync(targetHost);
@@ -262,6 +400,127 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
       void api.stopClipboardSync();
     }
   }, [session, clipboardSync, targetHost]);
+
+  useEffect(() => {
+    if (!session || !audioEnabled) {
+      void api.stopAudioSession();
+      return;
+    }
+    let cancelled = false;
+    let ws: WebSocket | null = null;
+    let unlisten: (() => void) | null = null;
+    let ctx: AudioContext | null = null;
+    let proc: ScriptProcessorNode | null = null;
+
+    // 250ms stereo ring buffer for jitter absorption
+    const capSamples = 48000 * 2 * 0.25;
+    const ring = new Float32Array(capSamples);
+    let writePos = 0;
+    let readPos = 0;
+    let buffered = 0;
+
+    const pushPcm16 = (bytes: Uint8Array) => {
+      const count = bytes.byteLength >> 1;
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      for (let i = 0; i < count; i++) {
+        const s = view.getInt16(i * 2, true) / 32768;
+        ring[writePos] = s;
+        writePos = (writePos + 1) % capSamples;
+        if (buffered < capSamples) {
+          buffered += 1;
+        } else {
+          readPos = (readPos + 1) % capSamples;
+        }
+      }
+    };
+
+    const startAudio = async () => {
+      try {
+        const started = await api.startAudioSession(targetHost, audioTransport);
+        if (cancelled) {
+          void api.stopAudioSession();
+          return;
+        }
+        ctx = new AudioContext({ sampleRate: started.sample_rate || 48000 });
+        const gain = ctx.createGain();
+        gain.gain.value = audioVolume;
+        audioGainRef.current = gain;
+        proc = ctx.createScriptProcessor(1024, 0, started.channels || 2);
+        proc.onaudioprocess = (ev) => {
+          const left = ev.outputBuffer.getChannelData(0);
+          const right =
+            ev.outputBuffer.numberOfChannels > 1 ? ev.outputBuffer.getChannelData(1) : left;
+          const ch = started.channels || 2;
+          for (let i = 0; i < left.length; i++) {
+            if (buffered >= ch) {
+              left[i] = ring[readPos];
+              readPos = (readPos + 1) % capSamples;
+              if (ch > 1) {
+                right[i] = ring[readPos];
+                readPos = (readPos + 1) % capSamples;
+              }
+              buffered -= ch;
+            } else {
+              left[i] = 0;
+              if (ch > 1) right[i] = 0;
+            }
+          }
+        };
+        proc.connect(gain);
+        gain.connect(ctx.destination);
+        if (ctx.state === "suspended") {
+          void ctx.resume();
+        }
+
+        if (started.ws_url && started.token) {
+          ws = new WebSocket(`${started.ws_url}?token=${encodeURIComponent(started.token)}`);
+          ws.binaryType = "arraybuffer";
+          ws.onmessage = (m) => {
+            if (m.data instanceof ArrayBuffer && m.data.byteLength > 12) {
+              pushPcm16(new Uint8Array(m.data, 12));
+            }
+          };
+        } else {
+          const u = await api.onAudioPacket((ev) => {
+            const bin = atob(ev.pcm_base64);
+            const bytes = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+            pushPcm16(bytes);
+          });
+          if (cancelled) {
+            u();
+          } else {
+            unlisten = u;
+          }
+        }
+      } catch (e) {
+        if (!cancelled) setError(String(e));
+      }
+    };
+
+    void startAudio();
+    return () => {
+      cancelled = true;
+      audioGainRef.current = null;
+      if (ws) ws.close();
+      if (unlisten) unlisten();
+      if (proc) proc.disconnect();
+      if (ctx) void ctx.close();
+      void api.stopAudioSession();
+    };
+  }, [session?.session_id, audioEnabled, audioTransport, targetHost]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("natmux_audio_enabled", audioEnabled ? "1" : "0");
+      localStorage.setItem("natmux_audio_vol", String(audioVolume));
+    } catch {
+      // ignore storage errors
+    }
+    if (audioGainRef.current) {
+      audioGainRef.current.gain.value = audioVolume;
+    }
+  }, [audioEnabled, audioVolume]);
 
   useEffect(() => {
     if (!session) return;
@@ -276,6 +535,127 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
       );
     }
   }, [sharp1to1, session]);
+
+  useEffect(() => {
+    if (!session || !audioEnabled) {
+      void api.stopAudioSession();
+      return;
+    }
+    let cancelled = false;
+    let ws: WebSocket | null = null;
+    let unlisten: (() => void) | null = null;
+    let ctx: AudioContext | null = null;
+    let proc: ScriptProcessorNode | null = null;
+
+    // 250ms stereo ring buffer for jitter absorption
+    const capSamples = 48000 * 2 * 0.25;
+    const ring = new Float32Array(capSamples);
+    let writePos = 0;
+    let readPos = 0;
+    let buffered = 0;
+
+    const pushPcm16 = (bytes: Uint8Array) => {
+      const count = bytes.byteLength >> 1;
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      for (let i = 0; i < count; i++) {
+        const s = view.getInt16(i * 2, true) / 32768;
+        ring[writePos] = s;
+        writePos = (writePos + 1) % capSamples;
+        if (buffered < capSamples) {
+          buffered += 1;
+        } else {
+          readPos = (readPos + 1) % capSamples;
+        }
+      }
+    };
+
+    const startAudio = async () => {
+      try {
+        const started = await api.startAudioSession(targetHost, audioTransport);
+        if (cancelled) {
+          void api.stopAudioSession();
+          return;
+        }
+        ctx = new AudioContext({ sampleRate: started.sample_rate || 48000 });
+        const gain = ctx.createGain();
+        gain.gain.value = audioVolume;
+        audioGainRef.current = gain;
+        proc = ctx.createScriptProcessor(1024, 0, started.channels || 2);
+        proc.onaudioprocess = (ev) => {
+          const left = ev.outputBuffer.getChannelData(0);
+          const right =
+            ev.outputBuffer.numberOfChannels > 1 ? ev.outputBuffer.getChannelData(1) : left;
+          const ch = started.channels || 2;
+          for (let i = 0; i < left.length; i++) {
+            if (buffered >= ch) {
+              left[i] = ring[readPos];
+              readPos = (readPos + 1) % capSamples;
+              if (ch > 1) {
+                right[i] = ring[readPos];
+                readPos = (readPos + 1) % capSamples;
+              }
+              buffered -= ch;
+            } else {
+              left[i] = 0;
+              if (ch > 1) right[i] = 0;
+            }
+          }
+        };
+        proc.connect(gain);
+        gain.connect(ctx.destination);
+        if (ctx.state === "suspended") {
+          void ctx.resume();
+        }
+
+        if (started.ws_url && started.token) {
+          ws = new WebSocket(`${started.ws_url}?token=${encodeURIComponent(started.token)}`);
+          ws.binaryType = "arraybuffer";
+          ws.onmessage = (m) => {
+            if (m.data instanceof ArrayBuffer && m.data.byteLength > 12) {
+              pushPcm16(new Uint8Array(m.data, 12));
+            }
+          };
+        } else {
+          const u = await api.onAudioPacket((ev) => {
+            const bin = atob(ev.pcm_base64);
+            const bytes = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+            pushPcm16(bytes);
+          });
+          if (cancelled) {
+            u();
+          } else {
+            unlisten = u;
+          }
+        }
+      } catch (e) {
+        if (!cancelled) setError(String(e));
+      }
+    };
+
+    void startAudio();
+    return () => {
+      cancelled = true;
+      audioGainRef.current = null;
+      if (ws) ws.close();
+      if (unlisten) unlisten();
+      if (proc) proc.disconnect();
+      if (ctx) void ctx.close();
+      void api.stopAudioSession();
+    };
+  }, [session?.session_id, audioEnabled, audioTransport, targetHost]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("natmux_audio_enabled", audioEnabled ? "1" : "0");
+      localStorage.setItem("natmux_audio_vol", String(audioVolume));
+    } catch {
+      // ignore storage errors
+    }
+    if (audioGainRef.current) {
+      audioGainRef.current.gain.value = audioVolume;
+    }
+  }, [audioEnabled, audioVolume]);
 
   useEffect(() => {
     if (!session) return;
@@ -666,6 +1046,14 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
           <IconClipboard size={13} />
           Буфер
         </label>
+        <label className="check" title="Звук з віддаленого ПК">
+          <input
+            type="checkbox"
+            checked={audioEnabled}
+            onChange={(e) => setAudioEnabled(e.target.checked)}
+          />
+          Звук
+        </label>
         <label className="check" title="Піксель-у-піксель без масштабування">
           <input
             type="checkbox"
@@ -808,6 +1196,29 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
                   <option value="always">Постійна</option>
                   <option value="hidden">Прихована</option>
                 </select>
+              </div>
+              <div className="popover-row">
+                <span>Транспорт звуку</span>
+                <select
+                  className="select"
+                  value={audioTransport}
+                  onChange={(e) => setAudioTransport(e.target.value as "auto" | "datagram" | "stream")}
+                >
+                  <option value="auto">Авто (Datagram / Stream)</option>
+                  <option value="datagram">Швидкий (Datagram / UDP)</option>
+                  <option value="stream">Надійний (Stream)</option>
+                </select>
+              </div>
+              <div className="popover-row">
+                <span>Гучність ({Math.round(audioVolume * 100)}%)</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={audioVolume}
+                  onChange={(e) => setAudioVolume(Number(e.target.value))}
+                />
               </div>
             </div>
           )}

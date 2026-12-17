@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use natmux_net::{FramedRecvStream, FramedSendStream, NatmuxConnection};
 use natmux_proto::ErrorCode;
 use natmux_proto::wire::{
-    AudioAccepted, AudioCodec, AudioFrame, AudioPacket, AudioStart, AudioStop, AudioTransport,
+    AudioCodec, AudioFrame, AudioPacket, AudioStart, AudioStop, AudioTransport, OpenAccepted,
     OpenRejected,
 };
 use tokio::sync::{mpsc, watch};
@@ -229,14 +229,17 @@ impl AudioSubsystem {
                 }
             }
 
+            let transport_label = if transport == AudioTransport::Datagram {
+                "datagram"
+            } else {
+                "stream"
+            };
             send.send_encoded(
-                &AudioFrame::Accepted(AudioAccepted {
-                    session_id: session_id.clone(),
-                    sample_rate,
-                    channels,
-                    frame_ms,
-                    codec: AudioCodec::PcmI16 as i32,
-                    transport: transport as i32,
+                &AudioFrame::Accepted(OpenAccepted {
+                    stream_id,
+                    detail: format!(
+                        "{session_id}:{sample_rate}:{channels}:{frame_ms}:{transport_label}"
+                    ),
                 })
                 .encode_to_bytes()?,
             )
