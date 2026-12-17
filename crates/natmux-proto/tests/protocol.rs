@@ -1323,6 +1323,12 @@ fn upgrade_and_v04_local_ipc_roundtrips() {
                 arch: "x86_64".to_owned(),
             },
         ))),
+        LocalIpcFrame::Request(LocalRequest::new(local_request::Kind::SubscribeAudio(
+            SubscribeVideoRequest {
+                target_host: "remote-personal".to_owned(),
+                session_id: "aud-1".to_owned(),
+            },
+        ))),
     ];
     let mut ipc_buf = BytesMut::new();
     for frame in &ipc_frames {
