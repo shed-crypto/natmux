@@ -479,11 +479,10 @@ mod platform {
 mod platform {
     use natmux_proto::wire::input::LockStateEvent;
 
-    use super::MappedScanCode;
-
     use super::{MappedKey, MappedScanCode};
 
     pub fn send_mapped_key(_key: MappedKey, _pressed: bool) {}
+    #[allow(dead_code)]
     pub fn send_key_scancode(_sc: MappedScanCode, _pressed: bool) {}
     pub fn send_mouse_abs(_x_norm: u32, _y_norm: u32, _monitor_rect: (i32, i32, u32, u32)) {}
     pub fn send_mouse_rel(_dx: i32, _dy: i32) {}

@@ -385,10 +385,7 @@ mod imp {
             return true;
         }
         let root: HWND = unsafe { GetAncestor(fg, GA_ROOTOWNER) };
-        if !root.is_null() && root != fg && hwnd_is_ours(root) {
-            return true;
-        }
-        false
+        !root.is_null() && root != fg && hwnd_is_ours(root)
     }
 
     unsafe extern "system" fn ll_keyboard_proc(

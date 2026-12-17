@@ -534,13 +534,32 @@ pub async fn run_apply_upgrade(args: ApplyUpgradeArgs) -> Result<(), HostError> 
     let is_service = crate::service::query_service_status(&args.config_dir)
         .map(|s| s.installed && s.running)
         .unwrap_or(false);
-    let _ = send_host_request(
+    let stop_ok = send_host_request(
         &paths,
         LocalRequest::new(local_request::Kind::HostStop(HostStopRequest {})),
     )
-    .await;
+    .await
+    .is_ok();
     if is_service {
         stop_platform_service();
+    }
+
+    if args.old_pid == 0 && stop_ok {
+        let ipc_stop_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < ipc_stop_deadline {
+            if send_host_request(
+                &paths,
+                LocalRequest::new(local_request::Kind::HostUpgradeStatus(
+                    HostUpgradeStatusRequest {},
+                )),
+            )
+            .await
+            .is_err()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     if !wait_for_pid_exit(args.old_pid, Duration::from_secs(6)).await {
@@ -998,6 +1017,9 @@ async fn wait_for_pid_exit(pid: u32, timeout: Duration) -> bool {
 }
 
 fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
     #[cfg(windows)]
     {
         use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
@@ -1023,6 +1045,9 @@ fn is_pid_alive(pid: u32) -> bool {
 }
 
 fn force_terminate_pid(pid: u32) {
+    if pid == 0 {
+        return;
+    }
     #[cfg(windows)]
     {
         use windows_sys::Win32::Foundation::CloseHandle;

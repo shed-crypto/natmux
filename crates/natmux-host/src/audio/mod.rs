@@ -1,19 +1,28 @@
 //! Host system audio loopback capture and `Audio` stream/datagram coordination (`v0.5`).
 
+#[cfg(windows)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(windows)]
+use std::time::Instant;
 
 use natmux_net::{FramedRecvStream, FramedSendStream, NatmuxConnection};
 use natmux_proto::ErrorCode;
-use natmux_proto::wire::{
-    AudioCodec, AudioFrame, AudioPacket, AudioStart, AudioStop, AudioTransport, OpenAccepted,
-    OpenRejected,
-};
-use tokio::sync::{mpsc, watch};
+#[cfg(any(windows, test))]
+use natmux_proto::wire::AudioCodec;
+use natmux_proto::wire::{AudioFrame, AudioStart, AudioTransport, OpenRejected};
+#[cfg(windows)]
+use natmux_proto::wire::{AudioPacket, AudioStop, OpenAccepted};
+#[cfg(windows)]
+use tokio::sync::mpsc;
+use tokio::sync::watch;
+#[cfg(windows)]
 use tracing::{debug, info, warn};
 
-use crate::audit::{AuditEventKind, AuditLogger};
+#[cfg(windows)]
+use crate::audit::AuditEventKind;
+use crate::audit::AuditLogger;
 use crate::error::HostError;
 
 const DEFAULT_SAMPLE_RATE: u32 = 48_000;
@@ -60,6 +69,7 @@ impl AudioSubsystem {
         conn: NatmuxConnection,
         mut send: FramedSendStream,
         mut recv: FramedRecvStream,
+        #[cfg_attr(not(windows), allow(unused_mut, unused_variables))]
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<(), HostError> {
         let Some(first_raw) = recv.recv_raw().await? else {
@@ -166,7 +176,7 @@ impl AudioSubsystem {
                 "WASAPI loopback audio capture is only supported on Windows hosts in v0.5",
             )
             .await?;
-            return Ok(());
+            Ok(())
         }
 
         #[cfg(windows)]
@@ -388,6 +398,7 @@ fn negotiate_audio_params(
     (sample_rate, channels, frame_ms, transport)
 }
 
+#[cfg(any(windows, test))]
 fn is_silent_pcm16(bytes: &[u8]) -> bool {
     bytes
         .as_chunks::<2>()

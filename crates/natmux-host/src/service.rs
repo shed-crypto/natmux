@@ -548,9 +548,9 @@ mod platform {
 
     use natmux_proto::ErrorCode;
 
-    use super::{
-        SERVICE_NAME, ServiceStatusInfo, render_launchd_system_plist, render_systemd_system_unit,
-    };
+    #[cfg(target_os = "macos")]
+    use super::render_launchd_system_plist;
+    use super::{SERVICE_NAME, ServiceStatusInfo, render_systemd_system_unit};
     use crate::error::HostError;
 
     pub fn install(exe: &Path, config_dir: &Path, migrated: usize) -> Result<String, HostError> {
