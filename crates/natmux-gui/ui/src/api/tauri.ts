@@ -289,6 +289,8 @@ export const api = {
     invoke<{ available: boolean; driver_name: string | null }>("probe_virtual_display"),
   installVirtualDisplayDriver: () =>
     invoke<{ available: boolean; driver_name: string | null }>("install_virtual_display_driver"),
+  installRemoteVirtualDisplay: (targetHost: string) =>
+    invoke<string>("install_remote_virtual_display", { targetHost }),
   upgradeHost: (host: string, binaryPath?: string) =>
     invoke<{ previous_version: string; new_version: string; rolled_back: boolean; detail: string }>(
       "upgrade_host",

@@ -127,6 +127,7 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
   const audioGainRef = useRef<GainNode | null>(null);
   const [useVirtualDisplay, setUseVirtualDisplay] = useState(false);
   const [virtualMakePrimary, setVirtualMakePrimary] = useState(true);
+  const [installingRemoteVdd, setInstallingRemoteVdd] = useState(false);
   const [sharp1to1, setSharp1to1] = useState(true);
   const [screenMode, setScreenMode] = useState<"auto" | "crisp" | "smooth">("auto");
   const [mouseMode, setMouseMode] = useState<"auto" | "abs" | "rel">("auto");
@@ -1048,15 +1049,35 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
                 }
               >
                 <span>Вірт. екран</span>
-                <label className="check">
-                  <input
-                    type="checkbox"
-                    disabled={!sources?.virtual_display_available}
-                    checked={useVirtualDisplay}
-                    onChange={(e) => setUseVirtualDisplay(e.target.checked)}
-                  />
-                  {sources?.virtual_display_available ? "Тимчасовий" : "Нема драйвера"}
-                </label>
+                {sources?.virtual_display_available ? (
+                  <label className="check">
+                    <input
+                      type="checkbox"
+                      checked={useVirtualDisplay}
+                      onChange={(e) => setUseVirtualDisplay(e.target.checked)}
+                    />
+                    Тимчасовий
+                  </label>
+                ) : (
+                  <button
+                    className="btn primary"
+                    disabled={installingRemoteVdd}
+                    onClick={async () => {
+                      setInstallingRemoteVdd(true);
+                      setError(null);
+                      try {
+                        await api.installRemoteVirtualDisplay(targetHost);
+                        await refreshSources();
+                      } catch (e) {
+                        setError(String(e));
+                      } finally {
+                        setInstallingRemoteVdd(false);
+                      }
+                    }}
+                  >
+                    {installingRemoteVdd ? "Встановлення..." : "Встановити"}
+                  </button>
+                )}
               </div>
               {useVirtualDisplay && (
                 <div className="popover-row">
