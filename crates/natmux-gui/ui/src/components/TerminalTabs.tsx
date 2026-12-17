@@ -3,6 +3,7 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { api, type PtyOutputEvent, type RemoteSession } from "../api/tauri";
+import { useI18n } from "../i18n";
 
 interface Props {
   targetHost: string;
@@ -31,6 +32,7 @@ function decodeBase64Bytes(b64: string): Uint8Array {
 }
 
 export function TerminalTabs({ targetHost }: Props) {
+  const { t: tr } = useI18n();
   const [tabs, setTabs] = useState<TabEntry[]>([]);
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
   const [shell, setShell] = useState("powershell");
@@ -201,22 +203,22 @@ export function TerminalTabs({ targetHost }: Props) {
           <option value="sh">sh</option>
         </select>
         <button className="btn primary" onClick={() => void openTab()}>
-          + Новий термінал
+          {tr("term.new")}
         </button>
-        <label className="check" title="Відкрити спільне вікно консолі також на віддаленому ПК">
+        <label className="check" title={tr("term.showOnHostTitle")}>
           <input
             type="checkbox"
             checked={visibleOnHost}
             onChange={(e) => setVisibleOnHost(e.target.checked)}
           />
-          Показувати на хості
+          {tr("term.showOnHost")}
         </label>
         <button className="btn" onClick={() => void refreshSessions()}>
-          Оновити сесії ({detached.length})
+          {tr("term.refreshSessions", { count: detached.length })}
         </button>
         {detached.map((s) => (
           <button key={s.session_id} className="btn" onClick={() => void openTab(s.session_id)}>
-            Підключити {s.session_id} ({s.profile})
+            {tr("term.attachSession", { id: s.session_id, profile: s.profile })}
           </button>
         ))}
       </div>
@@ -234,7 +236,7 @@ export function TerminalTabs({ targetHost }: Props) {
               <button
                 className="btn"
                 style={{ padding: "1px 6px" }}
-                title="У зовнішньому вікні"
+                title={tr("term.popoutTitle")}
                 onClick={(e) => {
                   e.stopPropagation();
                   void popoutTab(t.tabId, t.sessionId);
@@ -245,7 +247,7 @@ export function TerminalTabs({ targetHost }: Props) {
               <button
                 className="btn"
                 style={{ padding: "1px 6px" }}
-                title="Detach (залишити на хості)"
+                title={tr("term.detachTitle")}
                 onClick={(e) => {
                   e.stopPropagation();
                   void detachTab(t.tabId);
@@ -256,7 +258,7 @@ export function TerminalTabs({ targetHost }: Props) {
               <button
                 className="btn danger"
                 style={{ padding: "1px 6px" }}
-                title="Закрити сесію"
+                title={tr("term.closeTitle")}
                 onClick={(e) => {
                   e.stopPropagation();
                   void closeTab(t.tabId);

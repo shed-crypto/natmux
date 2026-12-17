@@ -4,6 +4,7 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { api, type HostOverview, type HostTicket, type PtyOutputEvent } from "../api/tauri";
+import { useI18n } from "../i18n";
 
 interface MirrorTab {
   sessionId: string;
@@ -28,6 +29,7 @@ function decodeBase64Bytes(b64: string): Uint8Array {
 }
 
 export function HostPanel() {
+  const { t } = useI18n();
   const [overview, setOverview] = useState<HostOverview | null>(null);
   const [ticket, setTicket] = useState<HostTicket | null>(null);
   const [qrUrl, setQrUrl] = useState<string | null>(null);
@@ -133,10 +135,8 @@ export function HostPanel() {
   if (!overview?.running) {
     return (
       <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10, maxWidth: 560 }}>
-        <strong>Локальний хост вимкнено</strong>
-        <div style={{ fontSize: 12, color: "var(--muted)" }}>
-          Увімкніть хост в один клік, щоб цей ПК приймав вхідні підключення, генерував QR-тікети та задавав пароль.
-        </div>
+        <strong>{t("host.offlineTitle")}</strong>
+        <div style={{ fontSize: 12, color: "var(--muted)" }}>{t("host.offlineDesc")}</div>
         {overview?.endpoint_id && (
           <div className="row">
             <span className="badge" style={{ fontFamily: "monospace", fontSize: 11 }}>
@@ -146,7 +146,7 @@ export function HostPanel() {
               className="btn"
               onClick={() => void navigator.clipboard.writeText(overview.endpoint_id!)}
             >
-              Копіювати EndpointId
+              {t("host.copyEndpointId")}
             </button>
           </div>
         )}
@@ -164,7 +164,7 @@ export function HostPanel() {
               }
             }}
           >
-            {hostBusy ? "Запуск..." : "Увімкнути хост"}
+            {hostBusy ? t("host.starting") : t("host.start")}
           </button>
           <label className="row" style={{ fontSize: 12, gap: 6, cursor: "pointer" }}>
             <input
@@ -172,7 +172,7 @@ export function HostPanel() {
               checked={Boolean(overview?.autostart_enabled)}
               onChange={(e) => void api.hostSetAutostart(e.target.checked)}
             />
-            Автозапуск при вході в ОС
+            {t("host.autostartOs")}
           </label>
         </div>
       </div>
@@ -183,7 +183,7 @@ export function HostPanel() {
     <div style={{ display: "flex", flexDirection: "column", gap: 10, flex: 1, minHeight: 0 }}>
       <div className="row card" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
         <div className="row" style={{ gap: 8 }}>
-          <span className="badge ok">Хост активний</span>
+          <span className="badge ok">{t("host.active")}</span>
           {overview.endpoint_id && (
             <>
               <span className="badge" style={{ fontFamily: "monospace", fontSize: 11 }}>
@@ -193,10 +193,10 @@ export function HostPanel() {
                 className="btn"
                 onClick={() => {
                   void navigator.clipboard.writeText(overview.endpoint_id!);
-                  setMsg("EndpointId скопійовано");
+                  setMsg(t("host.idCopied"));
                 }}
               >
-                Копіювати ID
+                {t("host.copyId")}
               </button>
             </>
           )}
@@ -211,7 +211,7 @@ export function HostPanel() {
                 setOverview(await api.hostOverview(afterSeqRef.current));
               }}
             />
-            Автозапуск
+            {t("host.autostart")}
           </label>
           <button
             className="btn danger"
@@ -226,17 +226,19 @@ export function HostPanel() {
               }
             }}
           >
-            Зупинити хост
+            {t("host.stop")}
           </button>
         </div>
       </div>
       <div className="row card" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
         <div className="row" style={{ gap: 8 }}>
-          <span style={{ fontSize: 12, fontWeight: 500 }}>Віртуальний дисплей:</span>
+          <span style={{ fontSize: 12, fontWeight: 500 }}>{t("host.vddLabel")}</span>
           {vddStatus?.available ? (
-            <span className="badge ok">Встановлено ({vddStatus.driver_name ?? "Parsec VDD"})</span>
+            <span className="badge ok">
+              {t("host.vddInstalled", { driver: vddStatus.driver_name ?? "Parsec VDD" })}
+            </span>
           ) : (
-            <span className="badge">Не встановлено</span>
+            <span className="badge">{t("host.vddNotInstalled")}</span>
           )}
         </div>
         {!vddStatus?.available && (
@@ -245,19 +247,19 @@ export function HostPanel() {
             disabled={vddInstalling}
             onClick={async () => {
               setVddInstalling(true);
-              setMsg("Завантаження та встановлення Parsec VDD (підтвердіть UAC)...");
+              setMsg(t("host.vddInstallingMsg"));
               try {
                 const res = await api.installVirtualDisplayDriver();
                 setVddStatus(res);
-                setMsg("Драйвер Parsec VDD встановлено");
+                setMsg(t("host.vddInstalledMsg"));
               } catch (e) {
-                setMsg(`Помилка встановлення драйвера: ${String(e)}`);
+                setMsg(t("host.vddInstallError", { err: String(e) }));
               } finally {
                 setVddInstalling(false);
               }
             }}
           >
-            {vddInstalling ? "Встановлення..." : "Встановити драйвер (Parsec VDD)"}
+            {vddInstalling ? t("host.vddInstallingBtn") : t("host.vddInstallBtn")}
           </button>
         )}
       </div>
@@ -269,12 +271,12 @@ export function HostPanel() {
           <option value="agent">agent</option>
         </select>
         <button className="btn primary" onClick={() => void mintTicket()}>
-          Створити QR-тікет
+          {t("host.createQrTicket")}
         </button>
         <input
           className="input"
           type="password"
-          placeholder="Новий пароль хоста"
+          placeholder={t("host.newPasswordPlaceholder")}
           value={password}
           onChange={(e) => setPassword(e.target.value)}
         />
@@ -287,7 +289,7 @@ export function HostPanel() {
             setPassword("");
           }}
         >
-          Задати пароль
+          {t("host.setPassword")}
         </button>
         {msg && <span className="badge ok">{msg}</span>}
       </div>
@@ -297,7 +299,7 @@ export function HostPanel() {
           {qrUrl && <img src={qrUrl} alt="Pairing QR" style={{ borderRadius: 6 }} />}
           <div style={{ flex: 1, minWidth: 0 }}>
             <div style={{ fontSize: 12, color: "var(--muted)" }}>
-              Одноразовий тікет ({ticket.role}):
+              {t("host.oneTimeTicket", { role: ticket.role })}
             </div>
             <input className="input" style={{ width: "100%", marginTop: 4 }} readOnly value={ticket.ticket} />
           </div>
@@ -306,7 +308,7 @@ export function HostPanel() {
 
       {overview.pending_confirmations.length > 0 && (
         <div className="card" style={{ borderColor: "var(--warn)" }}>
-          <strong>Запити на підтвердження:</strong>
+          <strong>{t("host.confirmations")}</strong>
           {overview.pending_confirmations.map((c) => (
             <div key={c.id} className="row" style={{ marginTop: 6 }}>
               <span>
@@ -316,13 +318,13 @@ export function HostPanel() {
                 className="btn primary"
                 onClick={() => void api.hostRespondConfirmation(c.id, true)}
               >
-                Дозволити
+                {t("host.allow")}
               </button>
               <button
                 className="btn danger"
                 onClick={() => void api.hostRespondConfirmation(c.id, false)}
               >
-                Відхилити
+                {t("host.deny")}
               </button>
             </div>
           ))}
@@ -330,7 +332,7 @@ export function HostPanel() {
       )}
 
       <div className="row card">
-        <strong style={{ fontSize: 12 }}>Авторизовані клієнти ({overview.peers.length}):</strong>
+        <strong style={{ fontSize: 12 }}>{t("host.authorizedClients", { count: overview.peers.length })}</strong>
         {overview.peers.map((p) => (
           <span key={p.endpoint_id} className={`badge ${p.connected ? "ok" : ""}`}>
             {p.name} ({p.role}){" "}

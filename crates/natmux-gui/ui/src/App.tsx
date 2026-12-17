@@ -4,6 +4,7 @@ import { ScreenViewer } from "./components/ScreenViewer";
 import { TerminalTabs } from "./components/TerminalTabs";
 import { FileManager } from "./components/FileManager";
 import { HostPanel } from "./components/HostPanel";
+import { I18nProvider, SUPPORTED_LOCALES, useI18n } from "./i18n";
 import {
   IconArrowUp,
   IconCopy,
@@ -56,6 +57,8 @@ function SessionWindow({
   theme: ThemeMode;
   toggleTheme: () => void;
 }) {
+  const { locale, cycleLocale, t } = useI18n();
+  const localeLabel = SUPPORTED_LOCALES.find((l) => l.code === locale)?.label ?? locale.toUpperCase();
   const [openHosts, setOpenHosts] = useState<string[]>(initialHost ? [initialHost] : []);
   const [activeHost, setActiveHost] = useState<string | null>(initialHost || null);
   const [hostSubTabs, setHostSubTabs] = useState<Record<string, HostSubTab>>({});
@@ -164,15 +167,22 @@ function SessionWindow({
           })}
           <button
             className="host-tab"
-            title="Додати вкладку підключення з головного вікна"
+            title={t("app.addSessionTabTitle")}
             onClick={() => void api.focusMainWindow()}
           >
             <IconPlus size={13} />
           </button>
           <button
             className="host-tab"
-            style={{ marginLeft: "auto" }}
-            title={theme === "dark" ? "Світла тема" : "Темна тема"}
+            style={{ marginLeft: "auto", fontSize: 11, fontWeight: 600 }}
+            title={t("app.language")}
+            onClick={cycleLocale}
+          >
+            {localeLabel}
+          </button>
+          <button
+            className="host-tab"
+            title={theme === "dark" ? t("app.lightTheme") : t("app.darkTheme")}
             onClick={toggleTheme}
           >
             {theme === "dark" ? <IconSun size={13} /> : <IconMoon size={13} />}
@@ -187,21 +197,21 @@ function SessionWindow({
                 onClick={() => setHostSubTabs((p) => ({ ...p, [activeHost]: "screen" }))}
               >
                 <IconMonitor size={14} />
-                Екран
+                {t("tab.screen")}
               </button>
               <button
                 className={`nav-tab ${activeSubTab === "terminals" ? "active" : ""}`}
                 onClick={() => setHostSubTabs((p) => ({ ...p, [activeHost]: "terminals" }))}
               >
                 <IconTerminal size={14} />
-                Термінали
+                {t("tab.terminals")}
               </button>
               <button
                 className={`nav-tab ${activeSubTab === "files" ? "active" : ""}`}
                 onClick={() => setHostSubTabs((p) => ({ ...p, [activeHost]: "files" }))}
               >
                 <IconFolder size={14} />
-                Файли
+                {t("tab.files")}
               </button>
             </div>
             <div className="row">
@@ -216,7 +226,7 @@ function SessionWindow({
                   <button
                     className="btn"
                     disabled={upgrading}
-                    title="Дистанційно оновити бінарник хоста без розриву"
+                    title={t("tab.upgradeTitle")}
                     onClick={async () => {
                       setError(null);
                       setUpgradeInfo(null);
@@ -238,9 +248,9 @@ function SessionWindow({
                     <IconArrowUp size={13} />
                     {upgrading
                       ? upPct !== null
-                        ? `Оновлення ${upPct}%`
-                        : `Оновлення (${upgradeElapsed}с)...`
-                      : "Оновити"}
+                        ? t("tab.upgradingPct", { pct: upPct })
+                        : t("tab.upgradingElapsed", { sec: upgradeElapsed })
+                      : t("tab.upgrade")}
                   </button>
                 </>
               )}
@@ -261,10 +271,16 @@ function SessionWindow({
             <div className="badge warn" style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
               <span>
                 {peerStatus?.upgrade_stage === "restarting"
-                  ? `Перезапуск та перевірка нової версії на ${activeHost} (${upgradeElapsed}с)...`
+                  ? t("tab.upgradeRestarting", { host: activeHost ?? "", sec: upgradeElapsed })
                   : upPct !== null && upSent !== null && upTotal !== null
-                    ? `Передача на ${activeHost}: ${upPct}% (${(upSent / 1048576).toFixed(1)} / ${(upTotal / 1048576).toFixed(1)} МБ${upSpeedKbps ? ` · ${upSpeedKbps} КБ/с` : ""}) — сесія активна...`
-                    : `Передача та заміна бінарника на ${activeHost} (${upgradeElapsed}с) — сесія не розривається...`}
+                    ? t("tab.upgradeProgress", {
+                        host: activeHost ?? "",
+                        pct: upPct,
+                        sent: (upSent / 1048576).toFixed(1),
+                        total: (upTotal / 1048576).toFixed(1),
+                        speed: upSpeedKbps ? ` · ${upSpeedKbps} KB/s` : "",
+                      })
+                    : t("tab.upgradeWait", { host: activeHost ?? "", sec: upgradeElapsed })}
               </span>
             </div>
           )}
@@ -277,9 +293,7 @@ function SessionWindow({
             </div>
           )}
           {!activeHost ? (
-            <div className="card">
-              Усі вкладки сесій закриті. Натисніть «+» або оберіть ПК у головному вікні.
-            </div>
+            <div className="card">{t("app.allSessionsClosed")}</div>
           ) : (
             <>
               <div
@@ -323,6 +337,8 @@ function SessionWindow({
 }
 
 function MainLauncherWindow({ theme, toggleTheme }: { theme: ThemeMode; toggleTheme: () => void }) {
+  const { locale, cycleLocale, t } = useI18n();
+  const localeLabel = SUPPORTED_LOCALES.find((l) => l.code === locale)?.label ?? locale.toUpperCase();
   const [peers, setPeers] = useState<PeersList>({ saved: [], discovered: [] });
   const [selectedHost, setSelectedHost] = useState<string | null>(null);
   const [peerStatus, setPeerStatus] = useState<PeerStatus | null>(null);
@@ -409,8 +425,16 @@ function MainLauncherWindow({ theme, toggleTheme }: { theme: ThemeMode; toggleTh
           <div className="row" style={{ gap: 4 }}>
             <button
               className="btn icon"
+              style={{ padding: "2px 6px", fontSize: 10, fontWeight: 600 }}
+              title={t("app.language")}
+              onClick={cycleLocale}
+            >
+              {localeLabel}
+            </button>
+            <button
+              className="btn icon"
               style={{ padding: "2px 5px" }}
-              title={theme === "dark" ? "Світла тема" : "Темна тема"}
+              title={theme === "dark" ? t("app.lightTheme") : t("app.darkTheme")}
               onClick={toggleTheme}
             >
               {theme === "dark" ? <IconSun size={12} /> : <IconMoon size={12} />}
@@ -419,7 +443,7 @@ function MainLauncherWindow({ theme, toggleTheme }: { theme: ThemeMode; toggleTh
               className={`btn ${localHostRunning ? "ok" : ""}`}
               style={{ padding: "2px 8px", fontSize: 11 }}
               disabled={localHostBusy}
-              title="1-кліковий запуск/зупинка локального хоста"
+              title={t("app.hostToggleTitle")}
               onClick={async () => {
                 setLocalHostBusy(true);
                 try {
@@ -434,7 +458,7 @@ function MainLauncherWindow({ theme, toggleTheme }: { theme: ThemeMode; toggleTh
               }}
             >
               <span className={`dot ${localHostRunning ? "online" : ""}`} />
-              {localHostBusy ? "..." : localHostRunning ? "Хост ON" : "Хост OFF"}
+              {localHostBusy ? "..." : localHostRunning ? t("app.hostOn") : t("app.hostOff")}
             </button>
           </div>
         </div>
@@ -445,21 +469,21 @@ function MainLauncherWindow({ theme, toggleTheme }: { theme: ThemeMode; toggleTh
             onClick={() => setSection("computers")}
           >
             <IconMonitor size={14} />
-            Комп&apos;ютери
+            {t("app.computers")}
           </button>
           <button
             className={`nav-tab ${section === "local_host" ? "active" : ""}`}
             onClick={() => setSection("local_host")}
           >
             <IconServer size={14} />
-            Цей ПК (Хост)
+            {t("app.thisPcHost")}
           </button>
           <button
             className={`nav-tab ${section === "account" ? "active" : ""}`}
             onClick={() => setSection("account")}
           >
             <IconUser size={14} />
-            Акаунт
+            {t("app.account")}
           </button>
         </div>
       </aside>
@@ -479,7 +503,7 @@ function MainLauncherWindow({ theme, toggleTheme }: { theme: ThemeMode; toggleTh
             <HostPanel />
           ) : section === "account" ? (
             <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10, maxWidth: 560 }}>
-              <strong>Особистий акаунт (Ed25519 P2P Sync)</strong>
+              <strong>{t("account.title")}</strong>
               {account?.initialized ? (
                 <>
                   <div className="row">
@@ -488,11 +512,11 @@ function MainLauncherWindow({ theme, toggleTheme }: { theme: ThemeMode; toggleTh
                     </span>
                     <button
                       className="btn"
-                      title="Скопіювати Account ID"
+                      title={t("account.copyIdTitle")}
                       onClick={() => copyText("id", account.account_id)}
                     >
                       <IconCopy size={13} />
-                      {copiedField === "id" ? "Скопійовано" : "Копіювати"}
+                      {copiedField === "id" ? t("account.copied") : t("account.copy")}
                     </button>
                   </div>
                   {account.key_token && (
@@ -503,26 +527,26 @@ function MainLauncherWindow({ theme, toggleTheme }: { theme: ThemeMode; toggleTh
                         type={showAccountToken ? "text" : "password"}
                         style={{ flex: 1, fontFamily: "monospace" }}
                         value={account.key_token}
-                        title="Ключ входу в акаунт на іншому пристрої"
+                        title={t("account.keyTitle")}
                       />
                       <button
                         className="btn"
                         onClick={() => setShowAccountToken((v) => !v)}
                       >
-                        {showAccountToken ? "Сховати" : "Показати"}
+                        {showAccountToken ? t("account.hide") : t("account.show")}
                       </button>
                       <button
                         className="btn primary"
-                        title="Скопіювати ключ входу в акаунт"
+                        title={t("account.copyKeyTitle")}
                         onClick={() => copyText("token", account.key_token)}
                       >
                         <IconCopy size={13} />
-                        {copiedField === "token" ? "Скопійовано" : "Копіювати ключ"}
+                        {copiedField === "token" ? t("account.copied") : t("account.copyKey")}
                       </button>
                     </div>
                   )}
                   <div style={{ fontSize: 12, color: "var(--muted)" }}>
-                    Синхронізованих хостів: {account.synced_peers}
+                    {t("account.syncedHosts", { count: account.synced_peers })}
                   </div>
                   <button
                     className="btn danger"
@@ -532,7 +556,7 @@ function MainLauncherWindow({ theme, toggleTheme }: { theme: ThemeMode; toggleTh
                     }}
                   >
                     <IconLogOut size={13} />
-                    Вийти з акаунта
+                    {t("account.logout")}
                   </button>
                 </>
               ) : (
@@ -544,13 +568,13 @@ function MainLauncherWindow({ theme, toggleTheme }: { theme: ThemeMode; toggleTh
                       await refreshPeers();
                     }}
                   >
-                    Створити новий акаунт
+                    {t("account.create")}
                   </button>
                   <div className="row">
                     <input
                       className="input"
                       style={{ flex: 1 }}
-                      placeholder="natmux-acc1... токен або фраза"
+                      placeholder={t("account.loginPlaceholder")}
                       value={accountKeyInput}
                       onChange={(e) => setAccountKeyInput(e.target.value)}
                     />
@@ -563,7 +587,7 @@ function MainLauncherWindow({ theme, toggleTheme }: { theme: ThemeMode; toggleTh
                         await refreshPeers();
                       }}
                     >
-                      Увійти
+                      {t("account.login")}
                     </button>
                   </div>
                 </>
@@ -573,21 +597,21 @@ function MainLauncherWindow({ theme, toggleTheme }: { theme: ThemeMode; toggleTh
             <div style={{ display: "flex", flexDirection: "column", gap: 8, flex: 1, minHeight: 0 }}>
               <div className="card" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                  <strong style={{ fontSize: 12 }}>Додати хост</strong>
+                  <strong style={{ fontSize: 12 }}>{t("peers.addHost")}</strong>
                   <div style={{ display: "flex", gap: 4 }}>
                     <button
                       className={`btn ${pairMode === "ticket" ? "primary" : ""}`}
                       style={{ padding: "2px 8px", fontSize: 11 }}
                       onClick={() => setPairMode("ticket")}
                     >
-                      Тікет
+                      {t("peers.ticket")}
                     </button>
                     <button
                       className={`btn ${pairMode === "password" ? "primary" : ""}`}
                       style={{ padding: "2px 8px", fontSize: 11 }}
                       onClick={() => setPairMode("password")}
                     >
-                      Пароль
+                      {t("peers.password")}
                     </button>
                   </div>
                 </div>
@@ -596,7 +620,7 @@ function MainLauncherWindow({ theme, toggleTheme }: { theme: ThemeMode; toggleTh
                     <input
                       className="input"
                       style={{ flex: 1 }}
-                      placeholder="Вставте natmux1... тікет"
+                      placeholder={t("peers.ticketPlaceholder")}
                       value={ticketInput}
                       onChange={(e) => setTicketInput(e.target.value)}
                     />
@@ -616,7 +640,7 @@ function MainLauncherWindow({ theme, toggleTheme }: { theme: ThemeMode; toggleTh
                       }}
                     >
                       <IconPlus size={13} />
-                      Спарити
+                      {t("peers.pair")}
                     </button>
                   </div>
                 ) : (
@@ -624,7 +648,7 @@ function MainLauncherWindow({ theme, toggleTheme }: { theme: ThemeMode; toggleTh
                     <input
                       className="input"
                       style={{ flex: 2, minWidth: 140 }}
-                      placeholder="EndpointId (або клік по LAN)"
+                      placeholder={t("peers.endpointPlaceholder")}
                       value={pwEndpointId}
                       onChange={(e) => setPwEndpointId(e.target.value)}
                     />
@@ -632,7 +656,7 @@ function MainLauncherWindow({ theme, toggleTheme }: { theme: ThemeMode; toggleTh
                       className="input"
                       type="password"
                       style={{ flex: 1, minWidth: 100 }}
-                      placeholder="Пароль хоста"
+                      placeholder={t("peers.hostPasswordPlaceholder")}
                       value={pwValue}
                       onChange={(e) => setPwValue(e.target.value)}
                     />
@@ -652,7 +676,7 @@ function MainLauncherWindow({ theme, toggleTheme }: { theme: ThemeMode; toggleTh
                       }}
                     >
                       <IconPlus size={13} />
-                      Увійти
+                      {t("peers.signIn")}
                     </button>
                   </div>
                 )}
@@ -660,14 +684,14 @@ function MainLauncherWindow({ theme, toggleTheme }: { theme: ThemeMode; toggleTh
 
               <div className="card" style={{ flex: 1, display: "flex", flexDirection: "column", gap: 6, overflowY: "auto" }}>
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                  <strong>Збережені ПК ({peers.saved.length})</strong>
+                  <strong>{t("peers.savedCount", { count: peers.saved.length })}</strong>
                   <span style={{ fontSize: 11, color: "var(--muted)" }}>
-                    Подвійний клік — відкрити сесію
+                    {t("peers.doubleClickHint")}
                   </span>
                 </div>
                 {peers.saved.length === 0 ? (
                   <div style={{ color: "var(--muted)", fontSize: 12, padding: "12px 0" }}>
-                    Немає збережених пристроїв. Вставте тікет або EndpointId + пароль вище.
+                    {t("peers.empty")}
                   </div>
               ) : (
                 peers.saved.map((p) => {
@@ -698,18 +722,18 @@ function MainLauncherWindow({ theme, toggleTheme }: { theme: ThemeMode; toggleTh
                       <div className="row" style={{ gap: 6, flexShrink: 0 }}>
                         <button
                           className="btn primary"
-                          title="Відкрити сесію в окремому вікні"
+                          title={t("peers.manageTitle")}
                           onClick={(e) => {
                             e.stopPropagation();
                             void api.openSessionWindow(p.name);
                           }}
                         >
                           <IconPlay size={12} />
-                          Керувати
+                          {t("peers.manage")}
                         </button>
                         <button
                           className="btn danger icon"
-                          title="Видалити збережений ПК"
+                          title={t("peers.deleteTitle")}
                           onClick={async (e) => {
                             e.stopPropagation();
                             await api.forgetPeer(p.name);
@@ -727,7 +751,7 @@ function MainLauncherWindow({ theme, toggleTheme }: { theme: ThemeMode; toggleTh
 
               {peers.discovered.length > 0 && (
                 <div style={{ marginTop: 6, borderTop: "1px solid var(--border)", paddingTop: 8 }}>
-                  <strong style={{ fontSize: 12 }}>Знайдені в LAN ({peers.discovered.length})</strong>
+                  <strong style={{ fontSize: 12 }}>{t("peers.discoveredLan", { count: peers.discovered.length })}</strong>
                   {peers.discovered.map((d) => (
                     <div
                       key={d.endpoint_id}
@@ -738,7 +762,7 @@ function MainLauncherWindow({ theme, toggleTheme }: { theme: ThemeMode; toggleTh
                       }}
                     >
                       <span style={{ fontFamily: "monospace", fontSize: 12 }}>{d.endpoint_id.slice(0, 20)}…</span>
-                      <span style={{ fontSize: 11, color: "var(--muted)" }}>клік → пароль</span>
+                      <span style={{ fontSize: 11, color: "var(--muted)" }}>{t("peers.clickForPassword")}</span>
                     </div>
                   ))}
                 </div>
@@ -757,8 +781,13 @@ export function App() {
   const params = new URLSearchParams(window.location.search);
   const winKind = params.get("window");
   const initialHost = params.get("host") ?? "";
-  if (winKind === "session") {
-    return <SessionWindow initialHost={initialHost} theme={theme} toggleTheme={toggleTheme} />;
-  }
-  return <MainLauncherWindow theme={theme} toggleTheme={toggleTheme} />;
+  return (
+    <I18nProvider>
+      {winKind === "session" ? (
+        <SessionWindow initialHost={initialHost} theme={theme} toggleTheme={toggleTheme} />
+      ) : (
+        <MainLauncherWindow theme={theme} toggleTheme={toggleTheme} />
+      )}
+    </I18nProvider>
+  );
 }
