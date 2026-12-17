@@ -1336,3 +1336,66 @@ fn upgrade_and_v04_local_ipc_roundtrips() {
     }
     assert!(LocalIpcFrame::decode(&mut ipc_buf).unwrap().is_none());
 }
+
+#[test]
+fn audio_frames_and_datagram_roundtrip() {
+    use natmux_proto::wire::{
+        AudioAccepted, AudioCodec, AudioFrame, AudioMute, AudioPacket, AudioStart, AudioStop,
+        AudioTransport, OpenRejected,
+    };
+
+    let packet = AudioPacket {
+        session_id: "aud-1".to_owned(),
+        seq: 42,
+        pts_us: 420_000,
+        codec: AudioCodec::Opus as i32,
+        payload: vec![1, 2, 3, 4, 5],
+    };
+
+    let frames = vec![
+        AudioFrame::Start(AudioStart {
+            session_id: "scr-1".to_owned(),
+            sample_rate: 48_000,
+            channels: 2,
+            frame_ms: 10,
+            codec: AudioCodec::Opus as i32,
+            transport: AudioTransport::Auto as i32,
+        }),
+        AudioFrame::Accepted(AudioAccepted {
+            session_id: "aud-1".to_owned(),
+            sample_rate: 48_000,
+            channels: 2,
+            frame_ms: 10,
+            codec: AudioCodec::Opus as i32,
+            transport: AudioTransport::Datagram as i32,
+        }),
+        AudioFrame::Rejected(OpenRejected {
+            code: ErrorCode::Busy as u32,
+            message: "audio already active".to_owned(),
+        }),
+        AudioFrame::Packet(packet.clone()),
+        AudioFrame::Mute(AudioMute { muted: true }),
+        AudioFrame::Stop(AudioStop {
+            reason: "client stopped".to_owned(),
+        }),
+        AudioFrame::Close,
+    ];
+
+    let mut buf = BytesMut::new();
+    for f in &frames {
+        f.encode(&mut buf).unwrap();
+    }
+    for expected in &frames {
+        assert_eq!(
+            &AudioFrame::decode_from(&mut buf).unwrap().unwrap(),
+            expected
+        );
+    }
+    assert!(AudioFrame::decode_from(&mut buf).unwrap().is_none());
+
+    let dgram = packet.encode_datagram();
+    let decoded = AudioPacket::decode_datagram(&dgram).unwrap();
+    assert_eq!(decoded, packet);
+    assert!(AudioPacket::decode_datagram(&[]).is_err());
+    assert!(AudioPacket::decode_datagram(&[0x01]).is_err());
+}
