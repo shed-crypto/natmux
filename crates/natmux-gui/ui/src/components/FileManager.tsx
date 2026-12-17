@@ -88,7 +88,7 @@ export function FileManager({ targetHost }: Props) {
   };
 
   const parentPath = (p: string, sep: string) => {
-    if (p === "/") return "/";
+    if (p === "/" || p === "~") return "/";
     if (/^[A-Za-z]:[/\\]?$/.test(p)) return "/";
     const trimmed = p.length > 3 && p.endsWith(sep) ? p.slice(0, -1) : p;
     const idx = trimmed.lastIndexOf(sep);
@@ -313,14 +313,20 @@ export function FileManager({ targetHost }: Props) {
             <button
               className="btn icon"
               title="Усі диски (/)"
-              onClick={() => void loadRemote("/")}
+              onClick={() => {
+                setCreatingDir(false);
+                void loadRemote("/");
+              }}
             >
               Диски
             </button>
             <button
               className="btn icon"
               title="Домашня папка (~)"
-              onClick={() => void loadRemote("~")}
+              onClick={() => {
+                setCreatingDir(false);
+                void loadRemote("~");
+              }}
             >
               <IconFolder size={13} />
             </button>

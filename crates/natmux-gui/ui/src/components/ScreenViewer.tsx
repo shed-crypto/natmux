@@ -865,32 +865,6 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
           <IconClipboard size={13} />
           Буфер
         </label>
-        <div className="audio-control-group" onWheel={(e) => {
-            e.preventDefault();
-            adjustAudioVolume(e.deltaY < 0 ? 0.05 : -0.05);
-          }}>
-          <div className="audio-volume-control">
-            <button className="audio-volume-trigger" type="button" onClick={() => setAudioEnabled((enabled) => !enabled)}
-              title={`${audioEnabled ? "Вимкнути" : "Увімкнути"} звук. Гучність: ${Math.round(audioVolume * 100)}%. Колесо змінює гучність`}
-              aria-label={`${audioEnabled ? "Disable" : "Enable"} remote audio`} aria-pressed={audioEnabled}>
-              {!audioEnabled || audioVolume === 0 ? <IconVolumeMuted size={15} /> : <IconVolume size={15} />}
-            </button>
-            <div className="audio-volume-popover">
-              <span>Гучність</span>
-              <input type="range" min={0} max={1} step={0.05} value={audioVolume}
-                aria-label="Remote audio volume" onChange={(e) => setAudioVolume(Number(e.target.value))} />
-              <output>{Math.round(audioVolume * 100)}%</output>
-            </div>
-          </div>
-        </div>
-        <label className="check" title="Піксель-у-піксель без масштабування">
-          <input
-            type="checkbox"
-            checked={sharp1to1}
-            onChange={(e) => setSharp1to1(e.target.checked)}
-          />
-          1:1
-        </label>
 
         <div className="popover-wrap">
           <button
@@ -990,6 +964,17 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
                   <option value="crisp">Чіткий (1:1)</option>
                   <option value="smooth">Плавний (H.264)</option>
                 </select>
+              </div>
+              <div className="popover-row">
+                <span>Масштаб</span>
+                <label className="check" title="Піксель-у-піксель без серверного даунскейлу">
+                  <input
+                    type="checkbox"
+                    checked={sharp1to1}
+                    onChange={(e) => setSharp1to1(e.target.checked)}
+                  />
+                  1:1 (повна роздільність)
+                </label>
               </div>
               <div className="popover-row">
                 <span>Миша</span>
@@ -1106,6 +1091,40 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
         >
           <IconMaximize size={13} />
         </button>
+        <span className="toolbar-sep" />
+        <div
+          className="audio-control-group"
+          onWheel={(e) => {
+            e.preventDefault();
+            adjustAudioVolume(e.deltaY < 0 ? 0.05 : -0.05);
+          }}
+        >
+          <div className="audio-volume-control">
+            <button
+              className="audio-volume-trigger"
+              type="button"
+              onClick={() => setAudioEnabled((enabled) => !enabled)}
+              title={`${audioEnabled ? "Вимкнути" : "Увімкнути"} звук. Гучність: ${Math.round(audioVolume * 100)}%. Колесо змінює гучність`}
+              aria-label={`${audioEnabled ? "Disable" : "Enable"} remote audio`}
+              aria-pressed={audioEnabled}
+            >
+              {!audioEnabled || audioVolume === 0 ? <IconVolumeMuted size={15} /> : <IconVolume size={15} />}
+            </button>
+            <div className="audio-volume-popover">
+              <span>Гучність</span>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.05}
+                value={audioVolume}
+                aria-label="Remote audio volume"
+                onChange={(e) => setAudioVolume(Number(e.target.value))}
+              />
+              <output>{Math.round(audioVolume * 100)}%</output>
+            </div>
+          </div>
+        </div>
         <span className="status-text">
           {session
             ? `${resLabel} · ${fps} FPS · ${bitrateKbps >= 1000 ? `${(bitrateKbps / 1000).toFixed(1)} Mbps` : `${bitrateKbps} kbps`}`
