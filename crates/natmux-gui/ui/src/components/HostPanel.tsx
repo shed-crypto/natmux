@@ -36,7 +36,11 @@ export function HostPanel() {
   const [role, setRole] = useState("terminal");
   const [password, setPassword] = useState("");
   const [hostBusy, setHostBusy] = useState(false);
-  const [vddStatus, setVddStatus] = useState<{ available: boolean; driver_name: string | null } | null>(null);
+  const [vddStatus, setVddStatus] = useState<{
+    supported: boolean;
+    available: boolean;
+    driver_name: string | null;
+  } | null>(null);
   const [vddInstalling, setVddInstalling] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
   const [mirrorTabs, setMirrorTabs] = useState<MirrorTab[]>([]);
@@ -230,39 +234,41 @@ export function HostPanel() {
           </button>
         </div>
       </div>
-      <div className="row card" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
-        <div className="row" style={{ gap: 8 }}>
-          <span style={{ fontSize: 12, fontWeight: 500 }}>{t("host.vddLabel")}</span>
-          {vddStatus?.available ? (
-            <span className="badge ok">
-              {t("host.vddInstalled", { driver: vddStatus.driver_name ?? "Parsec VDD" })}
-            </span>
-          ) : (
-            <span className="badge">{t("host.vddNotInstalled")}</span>
+      {vddStatus?.supported && (
+        <div className="row card" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+          <div className="row" style={{ gap: 8 }}>
+            <span style={{ fontSize: 12, fontWeight: 500 }}>{t("host.vddLabel")}</span>
+            {vddStatus.available ? (
+              <span className="badge ok">
+                {t("host.vddInstalled", { driver: vddStatus.driver_name ?? "Parsec VDD" })}
+              </span>
+            ) : (
+              <span className="badge">{t("host.vddNotInstalled")}</span>
+            )}
+          </div>
+          {!vddStatus.available && (
+            <button
+              className="btn primary"
+              disabled={vddInstalling}
+              onClick={async () => {
+                setVddInstalling(true);
+                setMsg(t("host.vddInstallingMsg"));
+                try {
+                  const res = await api.installVirtualDisplayDriver();
+                  setVddStatus(res);
+                  setMsg(t("host.vddInstalledMsg"));
+                } catch (e) {
+                  setMsg(t("host.vddInstallError", { err: String(e) }));
+                } finally {
+                  setVddInstalling(false);
+                }
+              }}
+            >
+              {vddInstalling ? t("host.vddInstallingBtn") : t("host.vddInstallBtn")}
+            </button>
           )}
         </div>
-        {!vddStatus?.available && (
-          <button
-            className="btn primary"
-            disabled={vddInstalling}
-            onClick={async () => {
-              setVddInstalling(true);
-              setMsg(t("host.vddInstallingMsg"));
-              try {
-                const res = await api.installVirtualDisplayDriver();
-                setVddStatus(res);
-                setMsg(t("host.vddInstalledMsg"));
-              } catch (e) {
-                setMsg(t("host.vddInstallError", { err: String(e) }));
-              } finally {
-                setVddInstalling(false);
-              }
-            }}
-          >
-            {vddInstalling ? t("host.vddInstallingBtn") : t("host.vddInstallBtn")}
-          </button>
-        )}
-      </div>
+      )}
       <div className="row card">
         <select className="select" value={role} onChange={(e) => setRole(e.target.value)}>
           <option value="view">view</option>

@@ -105,6 +105,7 @@ pub struct ScreenSourcesDto {
     pub windows: Vec<WindowDto>,
     pub virtual_display_available: bool,
     pub virtual_display_driver: Option<String>,
+    pub virtual_display_supported: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -395,6 +396,11 @@ pub async fn list_screen_sources(
         .list_screen_sources(&target_host)
         .await
         .map_err(err_str)?;
+    let virtual_display_supported = list.virtual_display_available
+        || list
+            .monitors
+            .iter()
+            .any(|m| m.name.starts_with(r"\\.\DISPLAY"));
     Ok(ScreenSourcesDto {
         monitors: list
             .monitors
@@ -421,6 +427,7 @@ pub async fn list_screen_sources(
             })
             .collect(),
         virtual_display_available: list.virtual_display_available,
+        virtual_display_supported,
         virtual_display_driver: list.virtual_display_driver,
     })
 }
@@ -1989,6 +1996,7 @@ pub async fn upgrade_host(
 
 #[derive(Debug, Clone, Serialize)]
 pub struct VirtualDisplayStatusDto {
+    pub supported: bool,
     pub available: bool,
     pub driver_name: Option<String>,
 }
@@ -1997,6 +2005,7 @@ pub struct VirtualDisplayStatusDto {
 pub async fn probe_virtual_display() -> Result<VirtualDisplayStatusDto, String> {
     let cap = natmux_host::screen::virtual_display::probe_virtual_display();
     Ok(VirtualDisplayStatusDto {
+        supported: cfg!(windows),
         available: cap.available,
         driver_name: cap.driver_name,
     })
@@ -2010,6 +2019,7 @@ pub async fn install_virtual_display_driver() -> Result<VirtualDisplayStatusDto,
     .await
     .map_err(err_str)??;
     Ok(VirtualDisplayStatusDto {
+        supported: cfg!(windows),
         available: cap.available,
         driver_name: cap.driver_name,
     })

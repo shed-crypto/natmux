@@ -60,6 +60,7 @@ export interface ScreenSources {
   monitors: MonitorInfo[];
   windows: WindowInfo[];
   virtual_display_available: boolean;
+  virtual_display_supported?: boolean;
   virtual_display_driver: string | null;
 }
 
@@ -286,9 +287,13 @@ export const api = {
   remoteRename: (targetHost: string, fromPath: string, toPath: string) =>
     invoke<void>("remote_rename_cmd", { targetHost, fromPath, toPath }),
   probeVirtualDisplay: () =>
-    invoke<{ available: boolean; driver_name: string | null }>("probe_virtual_display"),
+    invoke<{ supported: boolean; available: boolean; driver_name: string | null }>(
+      "probe_virtual_display",
+    ),
   installVirtualDisplayDriver: () =>
-    invoke<{ available: boolean; driver_name: string | null }>("install_virtual_display_driver"),
+    invoke<{ supported: boolean; available: boolean; driver_name: string | null }>(
+      "install_virtual_display_driver",
+    ),
   installRemoteVirtualDisplay: (targetHost: string) =>
     invoke<string>("install_remote_virtual_display", { targetHost }),
   upgradeHost: (host: string, binaryPath?: string) =>

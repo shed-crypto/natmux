@@ -806,25 +806,27 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
             </button>
           );
         })}
-        <button
-          className={`btn ${useVirtualDisplay ? "primary" : ""}`}
-          disabled={!sources.virtual_display_available}
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={() => {
-            const next = !useVirtualDisplay;
-            setUseVirtualDisplay(next);
-            if (next) {
-              void startSessionFor(selectedSource);
+        {(sources.virtual_display_available || sources.virtual_display_supported) && (
+          <button
+            className={`btn ${useVirtualDisplay ? "primary" : ""}`}
+            disabled={!sources.virtual_display_available}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => {
+              const next = !useVirtualDisplay;
+              setUseVirtualDisplay(next);
+              if (next) {
+                void startSessionFor(selectedSource);
+              }
+            }}
+            title={
+              sources.virtual_display_available
+                ? t("screen.virtAvailableTitle", { driver: sources.virtual_display_driver ?? "IddCx" })
+                : t("screen.virtMissingTitle")
             }
-          }}
-          title={
-            sources.virtual_display_available
-              ? t("screen.virtAvailableTitle", { driver: sources.virtual_display_driver ?? "IddCx" })
-              : t("screen.virtMissingTitle")
-          }
-        >
-          {t("screen.virtBtn")}
-        </button>
+          >
+            {t("screen.virtBtn")}
+          </button>
+        )}
         <button
           className="btn icon"
           onClick={refreshSources}
@@ -1042,45 +1044,47 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
                   <output>{Math.round(audioVolume * 100)}%</output>
                 </label>
               </div>}
-              <div
-                className="popover-row"
-                title={
-                  sources?.virtual_display_available
-                    ? `Driver: ${sources.virtual_display_driver ?? "IddCx"}`
-                    : t("screen.virtMissingTitle")
-                }
-              >
-                <span>{t("screen.virtScreen")}</span>
-                {sources?.virtual_display_available ? (
-                  <label className="check">
-                    <input
-                      type="checkbox"
-                      checked={useVirtualDisplay}
-                      onChange={(e) => setUseVirtualDisplay(e.target.checked)}
-                    />
-                    {t("screen.virtTemp")}
-                  </label>
-                ) : (
-                  <button
-                    className="btn primary"
-                    disabled={installingRemoteVdd}
-                    onClick={async () => {
-                      setInstallingRemoteVdd(true);
-                      setError(null);
-                      try {
-                        await api.installRemoteVirtualDisplay(targetHost);
-                        await refreshSources();
-                      } catch (e) {
-                        setError(String(e));
-                      } finally {
-                        setInstallingRemoteVdd(false);
-                      }
-                    }}
-                  >
-                    {installingRemoteVdd ? t("screen.virtInstalling") : t("screen.virtInstall")}
-                  </button>
-                )}
-              </div>
+              {(sources?.virtual_display_available || sources?.virtual_display_supported) && (
+                <div
+                  className="popover-row"
+                  title={
+                    sources?.virtual_display_available
+                      ? `Driver: ${sources.virtual_display_driver ?? "IddCx"}`
+                      : t("screen.virtMissingTitle")
+                  }
+                >
+                  <span>{t("screen.virtScreen")}</span>
+                  {sources?.virtual_display_available ? (
+                    <label className="check">
+                      <input
+                        type="checkbox"
+                        checked={useVirtualDisplay}
+                        onChange={(e) => setUseVirtualDisplay(e.target.checked)}
+                      />
+                      {t("screen.virtTemp")}
+                    </label>
+                  ) : (
+                    <button
+                      className="btn primary"
+                      disabled={installingRemoteVdd}
+                      onClick={async () => {
+                        setInstallingRemoteVdd(true);
+                        setError(null);
+                        try {
+                          await api.installRemoteVirtualDisplay(targetHost);
+                          await refreshSources();
+                        } catch (e) {
+                          setError(String(e));
+                        } finally {
+                          setInstallingRemoteVdd(false);
+                        }
+                      }}
+                    >
+                      {installingRemoteVdd ? t("screen.virtInstalling") : t("screen.virtInstall")}
+                    </button>
+                  )}
+                </div>
+              )}
               {useVirtualDisplay && (
                 <div className="popover-row">
                   <span>{t("screen.virtPrimary")}</span>
