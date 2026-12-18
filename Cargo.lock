@@ -2053,6 +2053,7 @@ dependencies = [
 name = "natmux-host"
 version = "0.5.0"
 dependencies = [
+ "base64 0.22.1",
  "blake3",
  "bytes",
  "libc",

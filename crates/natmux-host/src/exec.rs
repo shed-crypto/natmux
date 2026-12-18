@@ -463,14 +463,14 @@ fn build_exec_command(
         ExecShell::PowerShell => {
             let command = require_command_str(open, shell)?;
             let program = resolve_shell_binary(shells, "powershell", "powershell.exe");
-            let wrapped = wrap_powershell_utf8(command);
+            let encoded = encode_powershell_command(command);
             let mut c = Command::new(program);
             c.args([
                 "-NoLogo",
                 "-NoProfile",
                 "-NonInteractive",
-                "-Command",
-                &wrapped,
+                "-EncodedCommand",
+                &encoded,
             ]);
             c
         }
@@ -478,14 +478,14 @@ fn build_exec_command(
             let command = require_command_str(open, shell)?;
             let fallback = if cfg!(windows) { "pwsh.exe" } else { "pwsh" };
             let program = resolve_shell_binary(shells, "pwsh", fallback);
-            let wrapped = wrap_powershell_utf8(command);
+            let encoded = encode_powershell_command(command);
             let mut c = Command::new(program);
             c.args([
                 "-NoLogo",
                 "-NoProfile",
                 "-NonInteractive",
-                "-Command",
-                &wrapped,
+                "-EncodedCommand",
+                &encoded,
             ]);
             c
         }
@@ -583,12 +583,19 @@ fn resolve_shell_binary<'a>(
         .map_or(fallback, |p| p.program.as_str())
 }
 
-fn wrap_powershell_utf8(command: &str) -> String {
-    format!(
-        "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; \
+fn encode_powershell_command(command: &str) -> String {
+    use base64::Engine as _;
+
+    // Suppress CLIXML progress records on stderr and force UTF-8 I/O, then encode as
+    // UTF-16LE Base64 for `-EncodedCommand` so quotes, backslashes, and `$` are preserved.
+    let wrapped = format!(
+        "$ProgressPreference = 'SilentlyContinue'; \
+         [Console]::InputEncoding = [System.Text.Encoding]::UTF8; \
          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
          $OutputEncoding = [System.Text.Encoding]::UTF8\n{command}"
-    )
+    );
+    let utf16le: Vec<u8> = wrapped.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    base64::engine::general_purpose::STANDARD.encode(utf16le)
 }
 
 fn attach_child_tree_guard(child: &tokio::process::Child) -> Result<ProcessTreeGuard, String> {
