@@ -6,6 +6,7 @@ license.workspace = true
 description = "Host stream dispatcher, PTY/exec subsystems, local IPC, and autostart for natmux"
 
 [dependencies]
+base64.workspace = true
 blake3.workspace = true
 bytes.workspace = true
 natmux-net = { path = "../natmux-net" }
