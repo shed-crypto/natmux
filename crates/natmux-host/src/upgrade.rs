@@ -811,6 +811,12 @@ fn stop_platform_service() {
             .args(["stop", "natmux.service"])
             .output();
     }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("launchctl")
+            .args(["bootout", "system/io.natmux.host"])
+            .output();
+    }
 }
 
 fn start_platform_service() {
@@ -824,6 +830,16 @@ fn start_platform_service() {
     {
         let _ = Command::new("systemctl")
             .args(["start", "natmux.service"])
+            .output();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let plist = "/Library/LaunchDaemons/io.natmux.host.plist";
+        let _ = Command::new("launchctl")
+            .args(["bootstrap", "system", plist])
+            .output();
+        let _ = Command::new("launchctl")
+            .args(["kickstart", "-k", "system/io.natmux.host"])
             .output();
     }
 }
