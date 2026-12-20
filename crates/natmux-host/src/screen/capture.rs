@@ -114,8 +114,16 @@ mod win {
                 Some(&mut ctx),
             )?;
         }
-        let device = device.unwrap();
-        let ctx = ctx.unwrap();
+        let Some(device) = device else {
+            return Err(windows::core::Error::from(
+                windows::Win32::Foundation::E_POINTER,
+            ));
+        };
+        let Some(ctx) = ctx else {
+            return Err(windows::core::Error::from(
+                windows::Win32::Foundation::E_POINTER,
+            ));
+        };
         if let Ok(mt) = device.cast::<ID3D11Multithread>() {
             unsafe {
                 let _ = mt.SetMultithreadProtected(true);
@@ -353,7 +361,11 @@ mod win {
             };
             let mut bgra_copy = None;
             unsafe { device.CreateTexture2D(&bgra_desc, None, Some(&mut bgra_copy))? };
-            let bgra_copy = bgra_copy.unwrap();
+            let Some(bgra_copy) = bgra_copy else {
+                return Err(windows::core::Error::from(
+                    windows::Win32::Foundation::E_POINTER,
+                ));
+            };
 
             let nv12_desc = D3D11_TEXTURE2D_DESC {
                 Width: out_w,
@@ -372,7 +384,11 @@ mod win {
             };
             let mut nv12_tex = None;
             unsafe { device.CreateTexture2D(&nv12_desc, None, Some(&mut nv12_tex))? };
-            let nv12_tex = nv12_tex.unwrap();
+            let Some(nv12_tex) = nv12_tex else {
+                return Err(windows::core::Error::from(
+                    windows::Win32::Foundation::E_POINTER,
+                ));
+            };
 
             let video_dev: ID3D11VideoDevice = device.cast()?;
             let video_ctx: ID3D11VideoContext = ctx.cast()?;
@@ -415,7 +431,11 @@ mod win {
                     Some(&mut vp_in),
                 )?
             };
-            let vp_in = vp_in.unwrap();
+            let Some(vp_in) = vp_in else {
+                return Err(windows::core::Error::from(
+                    windows::Win32::Foundation::E_POINTER,
+                ));
+            };
 
             let out_view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
                 ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
@@ -432,7 +452,11 @@ mod win {
                     Some(&mut vp_out),
                 )?
             };
-            let vp_out = vp_out.unwrap();
+            let Some(vp_out) = vp_out else {
+                return Err(windows::core::Error::from(
+                    windows::Win32::Foundation::E_POINTER,
+                ));
+            };
 
             Ok(Self {
                 bgra_copy,
@@ -574,7 +598,14 @@ mod win {
                     .AcquireNextFrame(timeout_ms, &mut frame_info, &mut desktop_res)
             } {
                 Ok(()) => {
-                    let res = desktop_res.unwrap();
+                    let Some(res) = desktop_res else {
+                        unsafe {
+                            let _ = self.dupl.ReleaseFrame();
+                        }
+                        return Err(windows::core::Error::from(
+                            windows::Win32::Foundation::E_POINTER,
+                        ));
+                    };
                     let tex: ID3D11Texture2D = res.cast()?;
                     let conv_res = self.converter.convert_bgra_to_nv12(&self.ctx, &tex);
                     self.last_tex = Some(tex);
@@ -647,7 +678,14 @@ mod win {
                     .AcquireNextFrame(timeout_ms, &mut frame_info, &mut desktop_res)
             } {
                 Ok(()) => {
-                    let res = desktop_res.unwrap();
+                    let Some(res) = desktop_res else {
+                        unsafe {
+                            let _ = self.dupl.ReleaseFrame();
+                        }
+                        return Err(windows::core::Error::from(
+                            windows::Win32::Foundation::E_POINTER,
+                        ));
+                    };
                     let tex: ID3D11Texture2D = res.cast()?;
                     let rb_res = readback_texture_bgra(
                         &self.device,
@@ -1239,7 +1277,11 @@ mod win {
         };
         let mut staging = None;
         unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging))? };
-        let staging = staging.unwrap();
+        let Some(staging) = staging else {
+            return Err(windows::core::Error::from(
+                windows::Win32::Foundation::E_POINTER,
+            ));
+        };
         unsafe { ctx.CopyResource(&staging, tex) };
 
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
@@ -1287,9 +1329,18 @@ mod win {
             };
             let mut staging = None;
             unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging))? };
-            *staging_slot = Some((staging.unwrap(), width, height));
+            let Some(staging) = staging else {
+                return Err(windows::core::Error::from(
+                    windows::Win32::Foundation::E_POINTER,
+                ));
+            };
+            *staging_slot = Some((staging, width, height));
         }
-        let (staging, _, _) = staging_slot.as_ref().unwrap();
+        let Some((staging, _, _)) = staging_slot.as_ref() else {
+            return Err(windows::core::Error::from(
+                windows::Win32::Foundation::E_POINTER,
+            ));
+        };
         unsafe { ctx.CopyResource(staging, tex) };
 
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();

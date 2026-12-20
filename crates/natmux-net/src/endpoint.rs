@@ -340,8 +340,7 @@ pub fn build_transport_config(cfg: &EndpointConfig) -> Result<QuicTransportConfi
         .datagram_receive_buffer_size(Some(DEFAULT_DATAGRAM_BUFFER_BYTES))
         .datagram_send_buffer_size(DEFAULT_DATAGRAM_BUFFER_BYTES)
         .max_concurrent_bidi_streams(cfg.max_concurrent_bidi_streams.into())
-        .max_concurrent_uni_streams(cfg.max_concurrent_uni_streams.into())
-        .send_fairness(true);
+        .max_concurrent_uni_streams(cfg.max_concurrent_uni_streams.into());
 
     // iroh rejects default_path_keep_alive_interval values above 5s.
     if cfg.keep_alive_interval <= Duration::from_secs(KEEPALIVE_SECS) {
