@@ -551,7 +551,10 @@ impl ConnectionPool {
                 Err(err) => return Err(err),
             }
         }
-        unreachable!("loop returns on attempt 1")
+        Err(ClientError::RemoteRejected {
+            code: natmux_proto::ErrorCode::Internal,
+            message: "connection retry loop exhausted unexpectedly".to_owned(),
+        })
     }
 
     /// Removes and closes any pooled connection to `endpoint_id`.
