@@ -102,10 +102,31 @@ jobs:
     needs: [build-windows, build-linux]
     if: startsWith(github.ref, 'refs/tags/v')
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
+
+      - name: Generate release notes
+        run: |
+          CUR_TAG="${{ github.ref_name }}"
+          PREV_TAG=$(git tag --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | grep -Fx -A1 "$CUR_TAG" | tail -n +2 | head -n 1 || true)
+          {
+            echo "## What's Changed"
+            echo ""
+            if [ -n "$PREV_TAG" ]; then
+              git log --no-merges --pretty=format:"- %s (%h)" "${PREV_TAG}..${CUR_TAG}"
+              echo ""
+              echo ""
+              echo "**Full Changelog**: https://github.com/${{ github.repository }}/compare/${PREV_TAG}...${CUR_TAG}"
+            else
+              git log --no-merges -n 30 --pretty=format:"- %s (%h)" "${CUR_TAG}"
+            fi
+          } > release_notes.md
 
       - name: Combine SHA256SUMS
         run: |
@@ -115,7 +136,8 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          body_path: release_notes.md
+          generate_release_notes: false
           files: |
             artifacts/natmux.exe
             artifacts/natmux-gui.exe

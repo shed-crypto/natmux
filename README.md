@@ -1,5 +1,14 @@
 # natmux
 
+[![CI](https://github.com/shed-crypto/natmux/actions/workflows/ci.yml/badge.svg)](https://github.com/shed-crypto/natmux/actions/workflows/ci.yml)
+[![Release](https://github.com/shed-crypto/natmux/actions/workflows/release.yml/badge.svg)](https://github.com/shed-crypto/natmux/actions/workflows/release.yml)
+[![Latest Release](https://img.shields.io/github/v/release/shed-crypto/natmux)](https://github.com/shed-crypto/natmux/releases/latest)
+[![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue.svg)](#license)
+[![Rust](https://img.shields.io/badge/Rust-2024%20edition-orange?logo=rust)](https://www.rust-lang.org/)
+[![iroh QUIC](https://img.shields.io/badge/P2P-iroh%20QUIC-6c5ce7)](https://iroh.computer/)
+[![Tauri 2](https://img.shields.io/badge/GUI-Tauri%202%20%2B%20React-24c8db?logo=tauri)](https://tauri.app/)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20(CLI)-lightgrey)](#)
+
 Zero-config peer-to-peer remote desktop, terminal multiplexer, file manager, and headless agent toolset built over encrypted QUIC streams (`iroh`).
 
 ## Architecture
