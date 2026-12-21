@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use bytes::{BufMut, Bytes, BytesMut};
 use natmux_proto::constants::*;
-use natmux_proto::wire::clipboard::{ClipboardFrame, ClipboardText};
+use natmux_proto::wire::clipboard::{ClipboardFrame, ClipboardImage, ClipboardText};
 use natmux_proto::wire::control::{
     AccountPeerRecord, AccountProof, ConnError, ControlFrame, Hello, OpenAccepted, OpenRejected,
     ShellProfile, Welcome,
@@ -78,7 +78,9 @@ fn constants_match_protocol_spec() {
     assert_eq!(MAX_VIDEO_FRAME, 16 * 1024 * 1024);
     assert_eq!(MAX_SCREEN_FRAME, 16 * 1024 * 1024);
     assert_eq!(MAX_CLIPBOARD_TEXT_BYTES, 1024 * 1024);
-    assert_eq!(MAX_CLIPBOARD_FRAME, 1024 * 1024 + 4096);
+    assert_eq!(MAX_CLIPBOARD_IMAGE_BYTES, 8 * 1024 * 1024);
+    assert_eq!(MAX_CLIPBOARD_FRAME, 8 * 1024 * 1024 + 4096);
+    assert_eq!(MAX_TEXT_INPUT_BYTES, 16 * 1024);
     assert_eq!(MCP_MAX_READ_BYTES, 256 * 1024);
     assert_eq!(MCP_MAX_WRITE_BYTES, 1024 * 1024);
     assert_eq!(MCP_MAX_LIST_ENTRIES, 1000);
@@ -1145,6 +1147,9 @@ fn screen_video_input_clipboard_and_v03_local_ipc_roundtrips() {
             num_lock: true,
             scroll_lock: false,
         }),
+        InputFrame::TextInput(natmux_proto::wire::TextInputEvent {
+            text: "Привіт!\nHello\t123".to_owned(),
+        }),
         InputFrame::ReleaseAll,
         InputFrame::Close,
     ];
@@ -1165,6 +1170,13 @@ fn screen_video_input_clipboard_and_v03_local_ipc_roundtrips() {
             seq: 1,
             content_hash: vec![0xAA; 32],
             utf8_text: "Привіт, natmux v0.3!".to_owned(),
+        }),
+        ClipboardFrame::Image(ClipboardImage {
+            seq: 2,
+            content_hash: vec![0xBB; 32],
+            width: 2,
+            height: 2,
+            png_bytes: vec![0x89, 0x50, 0x4E, 0x47],
         }),
         ClipboardFrame::Close,
     ];

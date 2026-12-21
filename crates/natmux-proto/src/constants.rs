@@ -123,8 +123,14 @@ pub const MAX_SCREEN_FRAME: usize = 16 * 1024 * 1024;
 /// Maximum UTF-8 clipboard text payload size in bytes (1 MiB).
 pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 1024 * 1024;
 
-/// Maximum payload size in bytes for `Clipboard` frames (1 MiB text + envelope overhead).
-pub const MAX_CLIPBOARD_FRAME: usize = MAX_CLIPBOARD_TEXT_BYTES + 4096;
+/// Maximum PNG clipboard image payload size in bytes (8 MiB).
+pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum payload size in bytes for `Clipboard` frames (8 MiB image + envelope overhead).
+pub const MAX_CLIPBOARD_FRAME: usize = MAX_CLIPBOARD_IMAGE_BYTES + 4096;
+
+/// Maximum UTF-8 payload size in bytes for a single `TextInput` ("paste as keystrokes") frame (16 KiB).
+pub const MAX_TEXT_INPUT_BYTES: usize = 16 * 1024;
 
 /// Maximum bytes returned by a single MCP `read_file` call (256 KiB).
 pub const MCP_MAX_READ_BYTES: usize = 256 * 1024;

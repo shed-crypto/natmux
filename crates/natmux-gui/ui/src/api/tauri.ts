@@ -236,6 +236,8 @@ export const api = {
   sendInputLockState: (capsLock: boolean, numLock: boolean, scrollLock: boolean) =>
     invoke<void>("send_input_lock_state", { capsLock, numLock, scrollLock }),
   sendInputReleaseAll: () => invoke<void>("send_input_release_all"),
+  sendInputText: (text: string) => invoke<void>("send_input_text", { text }),
+  pasteClipboardAsKeystrokes: () => invoke<number>("paste_clipboard_as_keystrokes"),
   setKeyboardCapture: (enabled: boolean, escapeMode: "right_ctrl" | "ctrl_alt_shift_z") =>
     invoke<void>("set_keyboard_capture", { enabled, escapeMode }),
   setRelativeMouse: (enabled: boolean) =>
@@ -282,6 +284,11 @@ export const api = {
     invoke<FsEntry[]>("list_remote_dir", { targetHost, path }),
   uploadFile: (targetHost: string, localPath: string, remotePath: string) =>
     invoke<number>("upload_file", { targetHost, localPath, remotePath }),
+  uploadDroppedPaths: (targetHost: string, localPaths: string[]) =>
+    invoke<{ uploaded: number; bytes: number; destination: string }>("upload_dropped_paths", {
+      targetHost,
+      localPaths,
+    }),
   downloadFile: (targetHost: string, remotePath: string, localPath: string) =>
     invoke<number>("download_file", { targetHost, remotePath, localPath }),
   remoteMkdir: (targetHost: string, path: string) =>
