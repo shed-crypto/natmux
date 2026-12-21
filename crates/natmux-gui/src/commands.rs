@@ -10,6 +10,10 @@ use bytes::Bytes;
 use natmux_client::{
     CopyOptions, cp_download, cp_upload, remote_ls, remote_mkdir, remote_remove, remote_rename,
 };
+use natmux_host::clipboard::{
+    ClipboardContent, clipboard_sequence_number, read_clipboard_content, read_clipboard_text,
+    write_clipboard_image_png, write_clipboard_text,
+};
 use natmux_host::{
     host_attach_pty, host_is_running, host_list_sessions, host_pair, host_peers_list,
     host_pending_confirmations,
@@ -17,13 +21,17 @@ use natmux_host::{
 };
 use natmux_proto::Role;
 use natmux_proto::StreamType;
+use natmux_proto::constants::{
+    MAX_CLIPBOARD_IMAGE_BYTES, MAX_CLIPBOARD_TEXT_BYTES, MAX_TEXT_INPUT_BYTES,
+};
 use natmux_proto::wire::audio::{
     AudioCodec, AudioFrame, AudioMute, AudioStart, AudioStop, AudioTransport,
 };
-use natmux_proto::wire::clipboard::{ClipboardFrame, ClipboardText};
+use natmux_proto::wire::clipboard::{ClipboardFrame, ClipboardImage, ClipboardText};
 use natmux_proto::wire::exec::{ExecFrame, ExecOpen, ExecShell};
 use natmux_proto::wire::input::{
     InputFrame, KeyEvent, LockStateEvent, MouseAbsEvent, MouseButtonEvent, MouseWheelEvent,
+    TextInputEvent,
 };
 use natmux_proto::wire::pty::{PtyFrame, PtyOpen, PtyResize};
 use natmux_proto::wire::screen::{
@@ -830,7 +838,7 @@ pub async fn forward_hook_release_all(state: &GuiState) {
 }
 
 async fn send_clipboard_text_inner(state: &GuiState, text: String) -> Result<(), String> {
-    if text.len() > 1024 * 1024 {
+    if text.len() > MAX_CLIPBOARD_TEXT_BYTES {
         tracing::warn!(
             bytes = text.len(),
             "skipping clipboard sync: text exceeds 1 MiB limit"
@@ -863,6 +871,143 @@ async fn send_clipboard_text_inner(state: &GuiState, text: String) -> Result<(),
         active.send.send_encoded(&bytes).await.map_err(err_str)?;
     }
     Ok(())
+}
+
+async fn send_clipboard_image_inner(
+    state: &GuiState,
+    width: u32,
+    height: u32,
+    png_bytes: Vec<u8>,
+) -> Result<(), String> {
+    if png_bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+        tracing::warn!(
+            bytes = png_bytes.len(),
+            "skipping clipboard sync: image exceeds 8 MiB limit"
+        );
+        return Ok(());
+    }
+    let hash = *blake3::hash(&png_bytes).as_bytes();
+    {
+        let mut last = state
+            .last_remote_clip_hash
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if last.as_ref() == Some(&hash) {
+            return Ok(());
+        }
+        *last = Some(hash);
+    }
+
+    let mut guard = state.active_clipboard.lock().await;
+    if let Some(active) = guard.as_mut() {
+        let seq = active.next_seq;
+        active.next_seq = seq.saturating_add(1);
+        let bytes = ClipboardFrame::Image(ClipboardImage {
+            seq,
+            content_hash: hash.to_vec(),
+            width,
+            height,
+            png_bytes,
+        })
+        .encode_to_bytes()
+        .map_err(err_str)?;
+        active.send.send_encoded(&bytes).await.map_err(err_str)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn send_input_text(state: State<'_, GuiState>, text: String) -> Result<(), String> {
+    if text.len() > MAX_TEXT_INPUT_BYTES {
+        return Err(format!(
+            "text exceeds maximum input length ({MAX_TEXT_INPUT_BYTES} bytes)"
+        ));
+    }
+    send_input_frame(&state, InputFrame::TextInput(TextInputEvent { text })).await
+}
+
+#[tauri::command]
+pub async fn paste_clipboard_as_keystrokes(state: State<'_, GuiState>) -> Result<usize, String> {
+    let text = read_clipboard_text().map_err(err_str)?;
+    let Some(text) = text else {
+        return Ok(0);
+    };
+    if text.is_empty() {
+        return Ok(0);
+    }
+    if text.len() > MAX_TEXT_INPUT_BYTES {
+        return Err(format!(
+            "clipboard text exceeds maximum typing limit ({MAX_TEXT_INPUT_BYTES} bytes)"
+        ));
+    }
+    let char_count = text.chars().count();
+    send_input_frame(&state, InputFrame::TextInput(TextInputEvent { text })).await?;
+    Ok(char_count)
+}
+
+#[derive(Debug, Serialize)]
+pub struct DroppedUploadResult {
+    pub uploaded: usize,
+    pub bytes: u64,
+    pub destination: String,
+}
+
+#[tauri::command]
+pub async fn upload_dropped_paths(
+    state: State<'_, GuiState>,
+    target_host: String,
+    local_paths: Vec<String>,
+) -> Result<DroppedUploadResult, String> {
+    if local_paths.is_empty() {
+        return Ok(DroppedUploadResult {
+            uploaded: 0,
+            bytes: 0,
+            destination: ".".to_owned(),
+        });
+    }
+    let client = state.ensure_daemon().await?;
+    let dest_dir = if remote_ls(client, &target_host, "Desktop", None, None)
+        .await
+        .is_ok()
+    {
+        "Desktop"
+    } else {
+        "."
+    };
+
+    let mut uploaded = 0usize;
+    let mut total_bytes = 0u64;
+    for raw_path in local_paths {
+        let local = PathBuf::from(&raw_path);
+        let Some(file_name) = local.file_name().and_then(|n| n.to_str()) else {
+            return Err(format!("invalid dropped path: {raw_path}"));
+        };
+        let remote_path = if dest_dir == "." {
+            file_name.to_owned()
+        } else {
+            format!("{dest_dir}/{file_name}")
+        };
+        let report = cp_upload(
+            client,
+            &local,
+            &target_host,
+            &remote_path,
+            CopyOptions {
+                recursive: true,
+                ..CopyOptions::default()
+            },
+        )
+        .await
+        .map_err(err_str)?;
+        uploaded += 1;
+        total_bytes = total_bytes.saturating_add(report.bytes_transferred);
+    }
+
+    Ok(DroppedUploadResult {
+        uploaded,
+        bytes: total_bytes,
+        destination: dest_dir.to_owned(),
+    })
 }
 
 #[tauri::command]
@@ -906,10 +1051,12 @@ pub async fn start_clipboard_sync(
     let (send, mut recv) = stream.into_split();
     *state.active_clipboard.lock().await = Some(ActiveClipboardSync { send, next_seq: 1 });
 
-    // Seed hash with current local clipboard so opening a session does not push stale local text unless changed,
-    // or push current local text on focus/change.
-    if let Some(initial) = crate::win32::read_clipboard_text() {
-        let hash = *blake3::hash(initial.as_bytes()).as_bytes();
+    // Seed hash with current local clipboard so opening a session does not push stale local data unless changed.
+    if let Ok(Some(initial)) = read_clipboard_content() {
+        let hash = match &initial {
+            ClipboardContent::Text(text) => *blake3::hash(text.as_bytes()).as_bytes(),
+            ClipboardContent::Image { png_bytes, .. } => *blake3::hash(png_bytes).as_bytes(),
+        };
         *state
             .last_remote_clip_hash
             .lock()
@@ -930,11 +1077,36 @@ pub async fn start_clipboard_sync(
                         .last_remote_clip_hash
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hash);
-                    if let Err(err) = crate::win32::write_clipboard_text(&item.utf8_text) {
+                    if let Err(err) = write_clipboard_text(&item.utf8_text) {
                         tracing::warn!(error = %err, "failed to write remote clipboard text");
-                        let _ = app_ev.emit("clipboard-error", err);
+                        let _ = app_ev.emit("clipboard-error", err.to_string());
                     } else {
                         let _ = app_ev.emit("clipboard-text", item.utf8_text);
+                    }
+                }
+                ClipboardFrame::Image(img) => {
+                    if img.png_bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+                        continue;
+                    }
+                    let gui_state = app_ev.state::<GuiState>();
+                    let hash = *blake3::hash(&img.png_bytes).as_bytes();
+                    *gui_state
+                        .last_remote_clip_hash
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hash);
+                    let byte_len = img.png_bytes.len();
+                    if let Err(err) = write_clipboard_image_png(&img.png_bytes) {
+                        tracing::warn!(error = %err, "failed to write remote clipboard image");
+                        let _ = app_ev.emit("clipboard-error", err.to_string());
+                    } else {
+                        let _ = app_ev.emit(
+                            "clipboard-image",
+                            serde_json::json!({
+                                "width": img.width,
+                                "height": img.height,
+                                "bytes": byte_len,
+                            }),
+                        );
                     }
                 }
                 ClipboardFrame::Close => break,
@@ -945,7 +1117,7 @@ pub async fn start_clipboard_sync(
     let app_poll = app.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_millis(250));
-        let mut last_seq = crate::win32::clipboard_sequence_number();
+        let mut last_seq = clipboard_sequence_number();
         loop {
             interval.tick().await;
             let gui_state = app_poll.state::<GuiState>();
@@ -956,16 +1128,34 @@ pub async fn start_clipboard_sync(
             {
                 break;
             }
-            let cur_seq = crate::win32::clipboard_sequence_number();
+            let cur_seq = clipboard_sequence_number();
             if cur_seq == last_seq {
                 continue;
             }
             last_seq = cur_seq;
-            if let Some(text) = crate::win32::read_clipboard_text()
-                && let Err(err) = send_clipboard_text_inner(&gui_state, text).await
-            {
-                tracing::warn!(error = %err, "failed to send local clipboard text");
-                let _ = app_poll.emit("clipboard-error", err);
+            match read_clipboard_content() {
+                Ok(Some(ClipboardContent::Text(text))) => {
+                    if let Err(err) = send_clipboard_text_inner(&gui_state, text).await {
+                        tracing::warn!(error = %err, "failed to send local clipboard text");
+                        let _ = app_poll.emit("clipboard-error", err);
+                    }
+                }
+                Ok(Some(ClipboardContent::Image {
+                    width,
+                    height,
+                    png_bytes,
+                })) => {
+                    if let Err(err) =
+                        send_clipboard_image_inner(&gui_state, width, height, png_bytes).await
+                    {
+                        tracing::warn!(error = %err, "failed to send local clipboard image");
+                        let _ = app_poll.emit("clipboard-error", err);
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::debug!(error = %err, "local clipboard read skipped");
+                }
             }
         }
     });

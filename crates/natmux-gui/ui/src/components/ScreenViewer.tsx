@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { api, CODE_TO_HID, type ScreenEvent, type ScreenSession, type ScreenSources } from "../api/tauri";
 import { useI18n } from "../i18n";
 import {
@@ -106,6 +107,22 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
   const [bitrateKbps, setBitrateKbps] = useState(0);
   const [resLabel, setResLabel] = useState("-");
   const [error, setError] = useState<string | null>(null);
+  const [dragOver, setDragOver] = useState(false);
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
+  const noticeTimerRef = useRef<number | null>(null);
+  const showNotice = (msg: string, durationMs = 3000) => {
+    setActionNotice(msg);
+    if (noticeTimerRef.current !== null) {
+      window.clearTimeout(noticeTimerRef.current);
+      noticeTimerRef.current = null;
+    }
+    if (durationMs > 0) {
+      noticeTimerRef.current = window.setTimeout(() => {
+        setActionNotice(null);
+        noticeTimerRef.current = null;
+      }, durationMs);
+    }
+  };
   const [clipboardSync, setClipboardSync] = useState(true);
   const [audioEnabled, setAudioEnabled] = useState<boolean>(() => {
     try {
@@ -431,6 +448,49 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
       void api.stopClipboardSync();
     }
   }, [session, clipboardSync, targetHost]);
+
+  useEffect(() => {
+    if (!session) {
+      setDragOver(false);
+      return;
+    }
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    void getCurrentWebview()
+      .onDragDropEvent((event) => {
+        if (cancelled) return;
+        const payload = event.payload;
+        if (payload.type === "enter" || payload.type === "over") {
+          setDragOver(true);
+        } else if (payload.type === "leave") {
+          setDragOver(false);
+        } else if (payload.type === "drop") {
+          setDragOver(false);
+          if (!payload.paths.length) return;
+          showNotice(t("screen.dropUploading"), 0);
+          api
+            .uploadDroppedPaths(targetHost, payload.paths)
+            .then((res) => {
+              showNotice(
+                t("screen.dropUploaded", { count: res.uploaded, dest: res.destination }),
+                4000,
+              );
+            })
+            .catch((err) => {
+              const msg = err instanceof Error ? err.message : String(err);
+              showNotice(t("screen.dropFailed", { error: msg }), 5000);
+            });
+        }
+      })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      });
+    return () => {
+      cancelled = true;
+      if (unlisten) unlisten();
+    };
+  }, [session, targetHost, t]);
 
   useEffect(() => {
     if (!session) return;
@@ -984,6 +1044,24 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
               >
                 Ctrl+Alt+Del
               </button>
+              <button
+                className="btn"
+                title={t("screen.pasteAsKeystrokesTitle")}
+                onClick={() => {
+                  setOpenMenu(null);
+                  api
+                    .pasteClipboardAsKeystrokes()
+                    .then((count) => {
+                      if (count === 0) showNotice(t("screen.pasteEmpty"));
+                      else showNotice(t("screen.pasteSent", { count }));
+                    })
+                    .catch((err) => {
+                      setError(err instanceof Error ? err.message : String(err));
+                    });
+                }}
+              >
+                {t("screen.pasteAsKeystrokes")}
+              </button>
             </div>
           )}
         </div>
@@ -1383,6 +1461,47 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
                   }),
             }}
           />
+        )}
+        {session && dragOver && (
+          <div
+            style={{
+              position: "absolute",
+              inset: 12,
+              border: "2px dashed rgba(96, 165, 250, 0.9)",
+              borderRadius: 10,
+              background: "rgba(15, 23, 42, 0.72)",
+              color: "#e2e8f0",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              fontSize: 15,
+              fontWeight: 500,
+              pointerEvents: "none",
+              zIndex: 30,
+            }}
+          >
+            {t("screen.dropFilesHint")}
+          </div>
+        )}
+        {actionNotice && (
+          <div
+            style={{
+              position: "absolute",
+              bottom: 16,
+              left: "50%",
+              transform: "translateX(-50%)",
+              padding: "6px 14px",
+              borderRadius: 999,
+              background: "rgba(15, 23, 42, 0.9)",
+              border: "1px solid rgba(148, 163, 184, 0.35)",
+              color: "#f8fafc",
+              fontSize: 12,
+              pointerEvents: "none",
+              zIndex: 35,
+            }}
+          >
+            {actionNotice}
+          </div>
         )}
       </div>
     </>
