@@ -121,6 +121,8 @@ pub enum HostCommand {
     Service(HostServiceArgs),
     /// Download and install the signed Parsec VDD virtual display driver (Windows).
     InstallVdd,
+    /// Uninstall the Parsec VDD virtual display driver and remove its autostart entry (Windows).
+    UninstallVdd,
     /// Internal detached helper used during staged remote host self-upgrade.
     #[command(hide = true)]
     ApplyUpgrade(HostApplyUpgradeArgs),
@@ -594,6 +596,14 @@ mod tests {
             }
             other => panic!("unexpected parsed command: {other:?}"),
         }
+
+        let cli = Cli::try_parse_from(["natmux", "host", "uninstall-vdd"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Host(HostArgs {
+                command: HostCommand::UninstallVdd
+            })
+        ));
 
         let cli = Cli::try_parse_from(["natmux", "daemon", "status", "--json"]).unwrap();
         assert!(cli.json);

@@ -76,6 +76,28 @@ pub async fn run(ctx: &Context, args: HostArgs) -> Result<i32, CliError> {
                 probe.driver_name.as_deref().unwrap_or("IddCx")
             );
         }
+        HostCommand::UninstallVdd => {
+            let msg = tokio::task::spawn_blocking(
+                natmux_host::screen::virtual_display::uninstall_virtual_display_driver,
+            )
+            .await
+            .map_err(|e| natmux_host::HostError::Io {
+                context: "uninstall-vdd".to_owned(),
+                source: std::io::Error::other(format!("task failed: {e}")),
+            })?
+            .map_err(|e| natmux_host::HostError::Io {
+                context: "uninstall-vdd".to_owned(),
+                source: std::io::Error::other(e),
+            })?;
+            emit(
+                ctx.format,
+                &MessageResult {
+                    ok: true,
+                    message: msg.clone(),
+                },
+                msg,
+            )?;
+        }
     }
     Ok(0)
 }

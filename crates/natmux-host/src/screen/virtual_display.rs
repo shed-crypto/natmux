@@ -593,7 +593,9 @@ pub fn install_virtual_display_driver() -> Result<VirtualDisplayProbe, String> {
              Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $dst; \
              $p = Start-Process -FilePath $dst -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Verb RunAs -Wait -PassThru; \
              if ($p.ExitCode -eq 2) {{ throw 'Installation cancelled by user' }}; \
-             if ($p.ExitCode -ne 0) {{ throw ('Installer exited with code ' + $p.ExitCode) }}"
+             if ($p.ExitCode -ne 0) {{ throw ('Installer exited with code ' + $p.ExitCode) }}; \
+             Stop-Process -Name 'ParsecVDisplay' -Force -ErrorAction SilentlyContinue; \
+             Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'ParsecVDisplay' -ErrorAction SilentlyContinue"
         );
 
         let out = std::process::Command::new("powershell.exe")
@@ -617,6 +619,82 @@ pub fn install_virtual_display_driver() -> Result<VirtualDisplayProbe, String> {
             return Err("Installer finished, but Parsec VDD driver is not yet detected (a reboot may be required)".to_owned());
         }
         Ok(after)
+    }
+}
+
+/// Uninstalls the Parsec VDD driver, stops its companion app, and removes its autostart entry.
+pub fn uninstall_virtual_display_driver() -> Result<String, String> {
+    #[cfg(not(windows))]
+    {
+        Err("Parsec VDD is only supported on Windows".to_owned())
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::path::PathBuf;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let local_app_data = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let installer_path = local_app_data
+            .join("natmux")
+            .join("drivers")
+            .join("parsec-vdd-setup.exe");
+        let installer_escaped = installer_path.display().to_string().replace('\'', "''");
+
+        let ps_script = format!(
+            "$ErrorActionPreference = 'Stop'; \
+             Stop-Process -Name 'ParsecVDisplay' -Force -ErrorAction SilentlyContinue; \
+             Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'ParsecVDisplay' -ErrorAction SilentlyContinue; \
+             $candidates = @(\
+                 (Join-Path $env:ProgramFiles 'ParsecVDisplay\\unins000.exe'), \
+                 (Join-Path ${{env:ProgramFiles(x86)}} 'ParsecVDisplay\\unins000.exe')\
+             ); \
+             $unins = $candidates | Where-Object {{ $_ -and (Test-Path $_) }} | Select-Object -First 1; \
+             $ran = $false; \
+             if ($unins) {{ \
+                 $p = Start-Process -FilePath $unins -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Verb RunAs -Wait -PassThru; \
+                 if ($p.ExitCode -eq 2) {{ throw 'Uninstallation cancelled by user' }}; \
+                 if ($p.ExitCode -ne 0) {{ throw ('Uninstaller exited with code ' + $p.ExitCode) }}; \
+                 $ran = $true; \
+             }}; \
+             $cached = '{installer_escaped}'; \
+             if (Test-Path $cached) {{ Remove-Item -Path $cached -Force -ErrorAction SilentlyContinue }}; \
+             if ($ran) {{ Write-Output 'UNINSTALLED' }} else {{ Write-Output 'NOT_FOUND' }}"
+        );
+
+        let out = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            let msg = if !stderr.is_empty() { stderr } else { stdout };
+            return Err(if msg.is_empty() {
+                "Failed to uninstall Parsec VDD driver".to_owned()
+            } else {
+                msg
+            });
+        }
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let ran_uninstaller = stdout.contains("UNINSTALLED");
+        let after = probe_virtual_display();
+        if ran_uninstaller {
+            if after.available {
+                Ok("Parsec VDD uninstaller finished; autostart removed (a reboot may be required to unload the adapter)".to_owned())
+            } else {
+                Ok("Parsec VDD uninstalled and autostart entry removed".to_owned())
+            }
+        } else if after.available {
+            Ok("Parsec VDD companion stopped and autostart entry removed, but unins000.exe was not found (remove adapter manually via Device Manager if needed)".to_owned())
+        } else {
+            Ok("Parsec VDD is not installed (cleaned up any leftover autostart entry and cached installer)".to_owned())
+        }
     }
 }
 
