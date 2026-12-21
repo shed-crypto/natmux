@@ -129,7 +129,7 @@ pub struct H264Encoder;
 impl H264Encoder {
     /// Non-Windows stub returning `NoEncoder`.
     pub fn unsupported_reason() -> &'static str {
-        "H.264 screen encoding is only supported on Windows hosts in v0.3"
+        "H.264 screen encoding is only supported on Windows hosts"
     }
 }
 

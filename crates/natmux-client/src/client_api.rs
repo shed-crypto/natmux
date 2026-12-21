@@ -258,12 +258,14 @@ impl DaemonClient {
         binary_path: Option<String>,
         require_client_confirm: bool,
         rollback_timeout_secs: u32,
+        force: bool,
     ) -> Result<UpgradeHostResponse, ClientError> {
         let req = LocalRequest::new(local_request::Kind::UpgradeHost(UpgradeHostRequest {
             target_host: target_host.to_owned(),
             binary_path,
             require_client_confirm,
             rollback_timeout_secs,
+            force,
         }));
         match self.rpc(req).await? {
             local_response::Kind::UpgradeHost(resp) => Ok(resp),

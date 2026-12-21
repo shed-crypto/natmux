@@ -172,6 +172,13 @@ impl UpgradeManager {
                     return;
                 }
                 self.mark_client_confirmed();
+                let cleanup_bin = self.inner.target_binary.clone();
+                tokio::spawn(async move {
+                    for delay in [2_u64, 6] {
+                        tokio::time::sleep(Duration::from_secs(delay)).await;
+                        cleanup_upgrade_artifacts(&cleanup_bin);
+                    }
+                });
                 info!(peer = %peer_name, version = %host_version(), "remote upgrade confirmed by client");
                 let _ = send_status(
                     &mut send,

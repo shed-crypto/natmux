@@ -523,6 +523,10 @@ pub struct UpgradeArgs {
     /// Network confirmation timeout in seconds before automatic rollback.
     #[arg(long, default_value_t = 35)]
     pub timeout_secs: u32,
+
+    /// Reinstall even if the host already runs the same version.
+    #[arg(long)]
+    pub force: bool,
 }
 
 /// Internal arguments for `natmux host apply-upgrade`.
@@ -604,6 +608,15 @@ mod tests {
                 command: HostCommand::UninstallVdd
             })
         ));
+
+        let cli = Cli::try_parse_from(["natmux", "upgrade", "home-pc", "--force"]).unwrap();
+        match cli.command {
+            Commands::Upgrade(u) => {
+                assert_eq!(u.host, "home-pc");
+                assert!(u.force);
+            }
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
 
         let cli = Cli::try_parse_from(["natmux", "daemon", "status", "--json"]).unwrap();
         assert!(cli.json);

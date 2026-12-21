@@ -2007,7 +2007,7 @@ pub async fn upgrade_host(
 ) -> Result<UpgradeHostResult, String> {
     let client = state.ensure_daemon().await?;
     let resp = client
-        .upgrade_host(&host, binary_path, true, 60)
+        .upgrade_host(&host, binary_path, true, 60, false)
         .await
         .map_err(err_str)?;
     Ok(UpgradeHostResult {

@@ -646,6 +646,15 @@ impl DaemonCore {
 
         let target_version = probe_binary_version(&binary_path)
             .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+        if !req.force && previous_version != "unknown" && previous_version == target_version {
+            return Err(ClientError::RemoteRejected {
+                code: ErrorCode::InvalidArgument,
+                message: format!(
+                    "host '{}' is already running version {} (pass --force to reinstall the same version)",
+                    peer_name, previous_version
+                ),
+            });
+        }
         let confirm_timeout_secs = if req.rollback_timeout_secs == 0 {
             DEFAULT_UPGRADE_CONFIRM_TIMEOUT_SECS
         } else {
