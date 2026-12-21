@@ -741,6 +741,9 @@ pub struct UpgradeHostRequest {
     /// Network confirmation timeout in seconds before automatic rollback (`0` = default 35s).
     #[prost(uint32, tag = "4")]
     pub rollback_timeout_secs: u32,
+    /// Allow reinstalling when target version matches the currently running host version.
+    #[prost(bool, tag = "5")]
+    pub force: bool,
 }
 
 /// Result of a remote host upgrade returned by the client daemon.

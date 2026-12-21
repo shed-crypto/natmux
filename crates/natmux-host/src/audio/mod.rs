@@ -173,7 +173,7 @@ impl AudioSubsystem {
             send_audio_rejected(
                 &mut send,
                 ErrorCode::Unsupported,
-                "WASAPI loopback audio capture is only supported on Windows hosts in v0.5",
+                "WASAPI loopback audio capture is only supported on Windows hosts",
             )
             .await?;
             Ok(())

@@ -44,7 +44,7 @@ pub enum ClientError {
     UnsupportedStreamType(StreamType),
 
     /// Caller supplied invalid parameters to a local IPC request.
-    #[error("invalid argument: {0}")]
+    #[error("{0}")]
     InvalidArgument(String),
 
     /// Target host peer was not found in `peers.toml`.

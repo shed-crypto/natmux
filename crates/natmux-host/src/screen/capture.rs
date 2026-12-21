@@ -1495,7 +1495,7 @@ mod stub {
     pub fn list_sources() -> Result<ScreenSourcesList, (ErrorCode, String)> {
         Err((
             ErrorCode::Unsupported,
-            "screen capture is only supported on Windows hosts in v0.3".to_owned(),
+            "screen capture is only supported on Windows hosts".to_owned(),
         ))
     }
 
@@ -1504,7 +1504,7 @@ mod stub {
     ) -> Result<ScreenSnapshot, (ErrorCode, String)> {
         Err((
             ErrorCode::Unsupported,
-            "screen capture is only supported on Windows hosts in v0.3".to_owned(),
+            "screen capture is only supported on Windows hosts".to_owned(),
         ))
     }
 }
