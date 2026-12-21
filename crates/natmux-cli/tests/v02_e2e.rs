@@ -543,7 +543,10 @@ async fn e2e_v02_pty_detach_sessions_reattach_and_host_attach() {
     let deadline = tokio::time::Instant::now() + TEST_TIMEOUT;
     loop {
         let clean = strip_vt_sequences(&String::from_utf8_lossy(&captured.lock().await));
-        if clean.lines().any(|l| l.trim() == "READY_MARK") {
+        if clean
+            .lines()
+            .any(|l| l.trim() == "READY_MARK" || l.trim().ends_with(" READY_MARK"))
+        {
             break;
         }
         assert!(
