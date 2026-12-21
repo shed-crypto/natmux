@@ -18,6 +18,7 @@ const TAG_LOCK_STATE: u8 = 0x06;
 const TAG_RELEASE_ALL: u8 = 0x07;
 const TAG_CLOSE: u8 = 0x08;
 const TAG_MOUSE_REL: u8 = 0x09;
+const TAG_TEXT_INPUT: u8 = 0x0A;
 
 /// Datagram discriminator byte identifying a [`MouseRelDatagram`] payload (`v0.5`).
 pub const INPUT_DATAGRAM_TAG: u8 = 0xB1;
@@ -138,6 +139,14 @@ pub struct LockStateEvent {
     pub scroll_lock: bool,
 }
 
+/// Unicode text sequence to inject as keystrokes (`client -> host`, `v0.6`).
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct TextInputEvent {
+    /// UTF-8 text to type via Unicode key injection.
+    #[prost(string, tag = "1")]
+    pub text: String,
+}
+
 /// Typed `Input` stream frame envelope.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum InputFrame {
@@ -155,6 +164,8 @@ pub enum InputFrame {
     MouseWheel(MouseWheelEvent),
     /// Keyboard lock state synchronization.
     LockState(LockStateEvent),
+    /// Unicode text injected as keystrokes (`v0.6`).
+    TextInput(TextInputEvent),
     /// Release all currently pressed keys and mouse buttons.
     ReleaseAll,
     /// Clean stream close.
@@ -172,6 +183,7 @@ impl InputFrame {
             Self::MouseButton(m) => encode_proto_frame(TAG_MOUSE_BUTTON, m, MAX_CONTROL_FRAME, dst),
             Self::MouseWheel(m) => encode_proto_frame(TAG_MOUSE_WHEEL, m, MAX_CONTROL_FRAME, dst),
             Self::LockState(m) => encode_proto_frame(TAG_LOCK_STATE, m, MAX_CONTROL_FRAME, dst),
+            Self::TextInput(m) => encode_proto_frame(TAG_TEXT_INPUT, m, MAX_CONTROL_FRAME, dst),
             Self::ReleaseAll => encode_frame(TAG_RELEASE_ALL, &[], MAX_CONTROL_FRAME, dst),
             Self::Close => encode_frame(TAG_CLOSE, &[], MAX_CONTROL_FRAME, dst),
         }
@@ -192,6 +204,7 @@ impl InputFrame {
             TAG_MOUSE_BUTTON => Ok(Self::MouseButton(decode_proto_payload(raw.payload)?)),
             TAG_MOUSE_WHEEL => Ok(Self::MouseWheel(decode_proto_payload(raw.payload)?)),
             TAG_LOCK_STATE => Ok(Self::LockState(decode_proto_payload(raw.payload)?)),
+            TAG_TEXT_INPUT => Ok(Self::TextInput(decode_proto_payload(raw.payload)?)),
             TAG_RELEASE_ALL => Ok(Self::ReleaseAll),
             TAG_CLOSE => Ok(Self::Close),
             tag => Err(ProtoError::UnknownFrameTag {

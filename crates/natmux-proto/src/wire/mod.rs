@@ -23,7 +23,7 @@ pub use audio::{
     AUDIO_DATAGRAM_TAG, AudioAccepted, AudioCodec, AudioFrame, AudioMute, AudioPacket, AudioStart,
     AudioStop, AudioTransport,
 };
-pub use clipboard::{ClipboardFrame, ClipboardText};
+pub use clipboard::{ClipboardFrame, ClipboardImage, ClipboardText};
 pub use control::{
     AccountPeerRecord, AccountProof, ConnError, ControlFrame, Hello, OpenAccepted, OpenRejected,
     ShellProfile, Welcome,
@@ -36,7 +36,7 @@ pub use fs::{
 };
 pub use input::{
     INPUT_DATAGRAM_TAG, InputFrame, InputStreamHeader, KeyEvent, LockStateEvent, MouseAbsEvent,
-    MouseButtonEvent, MouseRelDatagram, MouseRelEvent, MouseWheelEvent,
+    MouseButtonEvent, MouseRelDatagram, MouseRelEvent, MouseWheelEvent, TextInputEvent,
 };
 pub use local_ipc::{
     AccountInitRequest, AccountLoginRequest, AccountLogoutRequest, AccountStatusRequest,
