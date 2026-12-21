@@ -11,6 +11,7 @@ export const uk = {
   "app.hostToggleTitle": "1-кліковий запуск/зупинка локального хоста",
   "app.addSessionTabTitle": "Додати вкладку підключення з головного вікна",
   "app.allSessionsClosed": "Усі вкладки сесій закриті. Натисніть «+» або оберіть ПК у головному вікні.",
+  "app.daemonDisconnected": "Локальний демон natmux не відповідає — повторна спроба підключення...",
 
   // Session Tabs
   "tab.screen": "Екран",

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, type AccountStatus, type PeerStatus, type PeersList } from "./api/tauri";
 import { ScreenViewer } from "./components/ScreenViewer";
 import { TerminalTabs } from "./components/TerminalTabs";
@@ -68,6 +68,8 @@ function SessionWindow({
   const [upgradeInfo, setUpgradeInfo] = useState<string | null>(null);
   const [reconnectSeq, setReconnectSeq] = useState(0);
   const [error, setError] = useState<string | null>(null);
+  const [daemonDisconnected, setDaemonDisconnected] = useState(false);
+  const daemonFailCountRef = useRef(0);
 
   useEffect(() => {
     if (!upgrading) {
@@ -97,7 +99,14 @@ function SessionWindow({
     const refresh = async () => {
       try {
         setPeers(await api.listPeers(true));
-      } catch {}
+        daemonFailCountRef.current = 0;
+        setDaemonDisconnected(false);
+      } catch {
+        daemonFailCountRef.current += 1;
+        if (daemonFailCountRef.current >= 2) {
+          setDaemonDisconnected(true);
+        }
+      }
     };
     void refresh();
     const unlisten = api.onSessionOpenHost((h) => openHostTab(h));
@@ -263,6 +272,11 @@ function SessionWindow({
         )}
 
         <div className="content">
+          {daemonDisconnected && (
+            <div className="badge warn" style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+              <span>{t("app.daemonDisconnected")}</span>
+            </div>
+          )}
           {error && (
             <div className="error-banner">
               <span>{error}</span>
@@ -358,6 +372,8 @@ function MainLauncherWindow({ theme, toggleTheme }: { theme: ThemeMode; toggleTh
   const [showAccountToken, setShowAccountToken] = useState(false);
   const [copiedField, setCopiedField] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [daemonDisconnected, setDaemonDisconnected] = useState(false);
+  const daemonFailCountRef = useRef(0);
 
   const copyText = (field: string, value: string | null | undefined) => {
     if (!value) return;
@@ -370,11 +386,17 @@ function MainLauncherWindow({ theme, toggleTheme }: { theme: ThemeMode; toggleTh
   const refreshPeers = async () => {
     try {
       const list = await api.listPeers(true);
+      daemonFailCountRef.current = 0;
+      setDaemonDisconnected(false);
       setPeers(list);
       if (!selectedHost && list.saved.length > 0) {
         setSelectedHost(list.saved[0].name);
       }
     } catch (e) {
+      daemonFailCountRef.current += 1;
+      if (daemonFailCountRef.current >= 2) {
+        setDaemonDisconnected(true);
+      }
       setError(String(e));
     }
   };
@@ -498,6 +520,11 @@ function MainLauncherWindow({ theme, toggleTheme }: { theme: ThemeMode; toggleTh
 
       <main className="main-area">
         <div className="content">
+          {daemonDisconnected && (
+            <div className="badge warn" style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+              <span>{t("app.daemonDisconnected")}</span>
+            </div>
+          )}
           {error && (
             <div className="error-banner">
               <span>{error}</span>

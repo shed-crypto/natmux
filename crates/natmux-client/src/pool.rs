@@ -314,7 +314,8 @@ impl ConnectionPool {
                 && existing.endpoint_id != ticket.endpoint_id
             {
                 return Err(ClientError::InvalidArgument(format!(
-                    "peer alias `{alias}` already exists for another host"
+                    "peer alias `{alias}` already exists for host {} (choose another --name or remove the existing peer first)",
+                    existing.endpoint_id
                 )));
             }
         }
@@ -398,7 +399,8 @@ impl ConnectionPool {
                 && existing.endpoint_id != endpoint_id
             {
                 return Err(ClientError::InvalidArgument(format!(
-                    "peer alias `{alias}` already exists for another host"
+                    "peer alias `{alias}` already exists for host {} (choose another --name or remove the existing peer first)",
+                    existing.endpoint_id
                 )));
             }
         }
