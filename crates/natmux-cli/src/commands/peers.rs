@@ -306,6 +306,7 @@ pub async fn upgrade(ctx: &Context, args: UpgradeArgs) -> Result<i32, CliError> 
             args.binary_path,
             !args.no_confirm,
             args.timeout_secs,
+            args.force,
         )
         .await?;
     #[derive(Serialize)]

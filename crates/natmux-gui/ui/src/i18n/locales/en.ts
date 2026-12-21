@@ -15,6 +15,7 @@ export const en: Record<TranslationKey, string> = {
   "app.hostToggleTitle": "1-click start/stop local host",
   "app.addSessionTabTitle": "Open another connection tab from the main window",
   "app.allSessionsClosed": "All session tabs are closed. Click \"+\" or choose a PC in the main window.",
+  "app.daemonDisconnected": "Local natmux daemon is unreachable — retrying...",
 
   // Session Tabs
   "tab.screen": "Screen",

@@ -349,7 +349,7 @@ impl ScreenSubsystem {
             send_screen_rejected(
                 send,
                 ErrorCode::NoEncoder,
-                "live screen streaming is only supported on Windows hosts in v0.3",
+                "live screen streaming is only supported on Windows hosts",
             )
             .await?;
             Ok(())

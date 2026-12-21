@@ -129,7 +129,7 @@ pub struct H264Encoder;
 impl H264Encoder {
     /// Non-Windows stub returning `NoEncoder`.
     pub fn unsupported_reason() -> &'static str {
-        "H.264 screen encoding is only supported on Windows hosts in v0.3"
+        "H.264 screen encoding is only supported on Windows hosts"
     }
 }
 
@@ -209,7 +209,11 @@ mod win {
             };
             let mut nv12_staging = None;
             unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut nv12_staging))? };
-            let nv12_staging = nv12_staging.unwrap();
+            let Some(nv12_staging) = nv12_staging else {
+                return Err(windows::core::Error::from(
+                    windows::Win32::Foundation::E_FAIL,
+                ));
+            };
 
             let encoders = enumerate_h264_encoders()?;
             for (act, name, is_hw, is_async) in encoders {

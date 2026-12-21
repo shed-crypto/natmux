@@ -831,6 +831,10 @@ pub async fn forward_hook_release_all(state: &GuiState) {
 
 async fn send_clipboard_text_inner(state: &GuiState, text: String) -> Result<(), String> {
     if text.len() > 1024 * 1024 {
+        tracing::warn!(
+            bytes = text.len(),
+            "skipping clipboard sync: text exceeds 1 MiB limit"
+        );
         return Ok(());
     }
     let hash = *blake3::hash(text.as_bytes()).as_bytes();
@@ -926,8 +930,12 @@ pub async fn start_clipboard_sync(
                         .last_remote_clip_hash
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hash);
-                    let _ = crate::win32::write_clipboard_text(&item.utf8_text);
-                    let _ = app_ev.emit("clipboard-text", item.utf8_text);
+                    if let Err(err) = crate::win32::write_clipboard_text(&item.utf8_text) {
+                        tracing::warn!(error = %err, "failed to write remote clipboard text");
+                        let _ = app_ev.emit("clipboard-error", err);
+                    } else {
+                        let _ = app_ev.emit("clipboard-text", item.utf8_text);
+                    }
                 }
                 ClipboardFrame::Close => break,
             }
@@ -953,8 +961,11 @@ pub async fn start_clipboard_sync(
                 continue;
             }
             last_seq = cur_seq;
-            if let Some(text) = crate::win32::read_clipboard_text() {
-                let _ = send_clipboard_text_inner(&gui_state, text).await;
+            if let Some(text) = crate::win32::read_clipboard_text()
+                && let Err(err) = send_clipboard_text_inner(&gui_state, text).await
+            {
+                tracing::warn!(error = %err, "failed to send local clipboard text");
+                let _ = app_poll.emit("clipboard-error", err);
             }
         }
     });
@@ -1996,7 +2007,7 @@ pub async fn upgrade_host(
 ) -> Result<UpgradeHostResult, String> {
     let client = state.ensure_daemon().await?;
     let resp = client
-        .upgrade_host(&host, binary_path, true, 60)
+        .upgrade_host(&host, binary_path, true, 60, false)
         .await
         .map_err(err_str)?;
     Ok(UpgradeHostResult {

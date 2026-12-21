@@ -121,6 +121,8 @@ pub enum HostCommand {
     Service(HostServiceArgs),
     /// Download and install the signed Parsec VDD virtual display driver (Windows).
     InstallVdd,
+    /// Uninstall the Parsec VDD virtual display driver and remove its autostart entry (Windows).
+    UninstallVdd,
     /// Internal detached helper used during staged remote host self-upgrade.
     #[command(hide = true)]
     ApplyUpgrade(HostApplyUpgradeArgs),
@@ -521,6 +523,10 @@ pub struct UpgradeArgs {
     /// Network confirmation timeout in seconds before automatic rollback.
     #[arg(long, default_value_t = 35)]
     pub timeout_secs: u32,
+
+    /// Reinstall even if the host already runs the same version.
+    #[arg(long)]
+    pub force: bool,
 }
 
 /// Internal arguments for `natmux host apply-upgrade`.
@@ -591,6 +597,23 @@ mod tests {
             }) => {
                 assert!(start.background);
                 assert!(start.loopback);
+            }
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["natmux", "host", "uninstall-vdd"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Host(HostArgs {
+                command: HostCommand::UninstallVdd
+            })
+        ));
+
+        let cli = Cli::try_parse_from(["natmux", "upgrade", "home-pc", "--force"]).unwrap();
+        match cli.command {
+            Commands::Upgrade(u) => {
+                assert_eq!(u.host, "home-pc");
+                assert!(u.force);
             }
             other => panic!("unexpected parsed command: {other:?}"),
         }

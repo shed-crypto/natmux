@@ -611,14 +611,32 @@ mod platform {
 
     pub fn status(config_dir: &Path) -> Result<ServiceStatusInfo, HostError> {
         #[cfg(target_os = "macos")]
-        let installed = Path::new("/Library/LaunchDaemons/io.natmux.host.plist").exists();
+        let (installed, running) = {
+            let installed = Path::new("/Library/LaunchDaemons/io.natmux.host.plist").exists();
+            let running = installed
+                && Command::new("launchctl")
+                    .args(["list", "io.natmux.host"])
+                    .output()
+                    .is_ok_and(|o| o.status.success());
+            (installed, running)
+        };
         #[cfg(not(target_os = "macos"))]
-        let installed = Path::new("/etc/systemd/system/natmux.service").exists();
+        let (installed, running) = {
+            let installed = Path::new("/etc/systemd/system/natmux.service").exists();
+            let running = installed
+                && Command::new("systemctl")
+                    .args(["is-active", "--quiet", "natmux.service"])
+                    .output()
+                    .is_ok_and(|o| o.status.success());
+            (installed, running)
+        };
         Ok(ServiceStatusInfo {
             installed,
-            running: false,
-            state: if installed {
-                "installed".to_owned()
+            running,
+            state: if running {
+                "running".to_owned()
+            } else if installed {
+                "stopped".to_owned()
             } else {
                 "not_installed".to_owned()
             },
@@ -645,7 +663,14 @@ mod platform {
     }
 
     pub fn is_running_in_service_session() -> bool {
-        false
+        #[cfg(target_os = "macos")]
+        {
+            std::env::var_os("XPC_SERVICE_NAME").is_some_and(|v| v == "io.natmux.host")
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            std::env::var_os("INVOCATION_ID").is_some()
+        }
     }
 }
 

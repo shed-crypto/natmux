@@ -172,6 +172,13 @@ impl UpgradeManager {
                     return;
                 }
                 self.mark_client_confirmed();
+                let cleanup_bin = self.inner.target_binary.clone();
+                tokio::spawn(async move {
+                    for delay in [2_u64, 6] {
+                        tokio::time::sleep(Duration::from_secs(delay)).await;
+                        cleanup_upgrade_artifacts(&cleanup_bin);
+                    }
+                });
                 info!(peer = %peer_name, version = %host_version(), "remote upgrade confirmed by client");
                 let _ = send_status(
                     &mut send,
@@ -811,6 +818,12 @@ fn stop_platform_service() {
             .args(["stop", "natmux.service"])
             .output();
     }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("launchctl")
+            .args(["bootout", "system/io.natmux.host"])
+            .output();
+    }
 }
 
 fn start_platform_service() {
@@ -824,6 +837,16 @@ fn start_platform_service() {
     {
         let _ = Command::new("systemctl")
             .args(["start", "natmux.service"])
+            .output();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let plist = "/Library/LaunchDaemons/io.natmux.host.plist";
+        let _ = Command::new("launchctl")
+            .args(["bootstrap", "system", plist])
+            .output();
+        let _ = Command::new("launchctl")
+            .args(["kickstart", "-k", "system/io.natmux.host"])
             .output();
     }
 }

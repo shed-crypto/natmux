@@ -216,6 +216,12 @@ impl IpcListener {
                             path.display()
                         )));
                     }
+                    Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                        return Err(ClientError::DaemonUnavailable(format!(
+                            "IPC socket {} is owned by another user (permission denied)",
+                            path.display()
+                        )));
+                    }
                     Err(_) => {
                         let _ = std::fs::remove_file(path);
                     }

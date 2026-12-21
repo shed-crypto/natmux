@@ -1309,6 +1309,7 @@ fn upgrade_and_v04_local_ipc_roundtrips() {
                 binary_path: Some("D:/My/natmux/natmux.exe".to_owned()),
                 require_client_confirm: true,
                 rollback_timeout_secs: 35,
+                force: true,
             },
         ))),
         LocalIpcFrame::Response(LocalResponse::new(local_response::Kind::UpgradeHost(
