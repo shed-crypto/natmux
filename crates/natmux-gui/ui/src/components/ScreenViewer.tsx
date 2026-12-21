@@ -368,6 +368,12 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
         if (started.ws_url && started.token) {
           ws = new WebSocket(`${started.ws_url}?token=${encodeURIComponent(started.token)}`);
           ws.binaryType = "arraybuffer";
+          ws.onerror = () => {
+            if (!cancelled) console.warn("Audio WebSocket error");
+          };
+          ws.onclose = () => {
+            if (!cancelled) console.warn("Audio WebSocket disconnected");
+          };
           ws.onmessage = (m) => {
             if (m.data instanceof ArrayBuffer && m.data.byteLength > 12) {
               pushPcm16(new Uint8Array(m.data, 12));
@@ -418,7 +424,9 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
   useEffect(() => {
     if (!session) return;
     if (clipboardSync) {
-      void api.startClipboardSync(targetHost);
+      api.startClipboardSync(targetHost).catch((err) => {
+        setError(err instanceof Error ? err.message : String(err));
+      });
     } else {
       void api.stopClipboardSync();
     }
@@ -512,6 +520,15 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
 
     const ws = new WebSocket(`${session.ws_url}?token=${session.token}`);
     ws.binaryType = "arraybuffer";
+    ws.onerror = () => {
+      if (active) setError("Video WebSocket connection error");
+    };
+    ws.onclose = () => {
+      if (active) {
+        setError((prev) => prev || "Video stream disconnected");
+        setSession(null);
+      }
+    };
     ws.onmessage = (ev) => {
       if (!active || !(ev.data instanceof ArrayBuffer) || ev.data.byteLength <= 17) return;
       bytesThisSec += ev.data.byteLength;
