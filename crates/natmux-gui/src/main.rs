@@ -128,6 +128,7 @@ fn main() {
             commands::remote_rename_cmd,
             commands::probe_virtual_display,
             commands::install_virtual_display_driver,
+            commands::uninstall_virtual_display_driver,
             commands::install_remote_virtual_display,
             commands::host_overview,
             commands::host_start_cmd,

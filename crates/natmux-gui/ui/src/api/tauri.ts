@@ -305,6 +305,7 @@ export const api = {
     invoke<{ supported: boolean; available: boolean; driver_name: string | null }>(
       "install_virtual_display_driver",
     ),
+  uninstallVirtualDisplayDriver: () => invoke<string>("uninstall_virtual_display_driver"),
   installRemoteVirtualDisplay: (targetHost: string) =>
     invoke<string>("install_remote_virtual_display", { targetHost }),
   upgradeHost: (host: string, binaryPath?: string) =>
@@ -345,6 +346,13 @@ export const api = {
     listen<PtyOutputEvent>("pty-output", (e) => cb(e.payload)),
   onHostPtyOutput: (cb: (ev: PtyOutputEvent) => void): Promise<UnlistenFn> =>
     listen<PtyOutputEvent>("host-pty-output", (e) => cb(e.payload)),
+  onVddInstallProgress: (
+    cb: (ev: { phase: string; percent: number | null; detail: string | null }) => void,
+  ): Promise<UnlistenFn> =>
+    listen<{ phase: string; percent: number | null; detail: string | null }>(
+      "vdd-install-progress",
+      (e) => cb(e.payload),
+    ),
   onClipboardText: (cb: (text: string) => void): Promise<UnlistenFn> =>
     listen<string>("clipboard-text", (e) => cb(e.payload)),
   onKeyboardCaptureReleased: (cb: () => void): Promise<UnlistenFn> =>

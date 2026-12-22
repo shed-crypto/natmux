@@ -42,9 +42,71 @@ export function HostPanel() {
     driver_name: string | null;
   } | null>(null);
   const [vddInstalling, setVddInstalling] = useState(false);
+  const [vddUninstalling, setVddUninstalling] = useState(false);
+  const [vddProgress, setVddProgress] = useState<{
+    phase: string;
+    percent: number | null;
+    detail: string | null;
+  } | null>(null);
+  const [vddElapsedSec, setVddElapsedSec] = useState(0);
   const [msg, setMsg] = useState<string | null>(null);
   const [mirrorTabs, setMirrorTabs] = useState<MirrorTab[]>([]);
   const [activeSid, setActiveSid] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    void api.onVddInstallProgress((ev) => {
+      if (active) setVddProgress(ev);
+    }).then((fn) => {
+      if (active) unlisten = fn;
+      else fn();
+    });
+    return () => {
+      active = false;
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!vddInstalling) {
+      setVddElapsedSec(0);
+      return;
+    }
+    const id = window.setInterval(() => setVddElapsedSec((s) => s + 1), 1000);
+    return () => window.clearInterval(id);
+  }, [vddInstalling]);
+
+  const formatVddPhase = (p: { phase: string; percent: number | null; detail: string | null } | null) => {
+    if (!p) return t("host.vddInstallingMsg");
+    switch (p.phase) {
+      case "checking":
+        return t("host.vddPhaseChecking");
+      case "fetching_release":
+        return t("host.vddPhaseFetching");
+      case "downloading":
+        return t("host.vddPhaseDownloading", {
+          pct: p.percent !== null ? `${p.percent}%${p.detail ? ` (${p.detail})` : ""}` : "",
+        });
+      case "waiting_uac":
+        return t("host.vddPhaseWaitingUac");
+      case "installing":
+        return t("host.vddPhaseInstalling");
+      case "verifying":
+        return t("host.vddPhaseVerifying");
+      default:
+        return t("host.vddInstallingMsg");
+    }
+  };
+
+  const formatVddError = (err: unknown) => {
+    const raw = String(err);
+    if (raw.includes("UAC_CANCELLED:")) return t("host.vddErrorCancelled");
+    if (raw.includes("NETWORK_ERROR:")) return t("host.vddErrorNetwork");
+    if (raw.includes("RATE_LIMITED:")) return t("host.vddErrorRateLimit");
+    if (raw.includes("REBOOT_REQUIRED:")) return t("host.vddErrorReboot");
+    return t("host.vddInstallError", { err: raw });
+  };
 
   const afterSeqRef = useRef(0);
   const mirrorRef = useRef<MirrorTab[]>([]);
@@ -235,37 +297,114 @@ export function HostPanel() {
         </div>
       </div>
       {vddStatus?.supported && (
-        <div className="row card" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
-          <div className="row" style={{ gap: 8 }}>
-            <span style={{ fontSize: 12, fontWeight: 500 }}>{t("host.vddLabel")}</span>
+        <div className="card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+            <div className="row" style={{ gap: 8 }}>
+              <span style={{ fontSize: 12, fontWeight: 500 }}>{t("host.vddLabel")}</span>
+              {vddStatus.available ? (
+                <span className="badge ok">
+                  {t("host.vddInstalled", { driver: vddStatus.driver_name ?? "Parsec VDD" })}
+                </span>
+              ) : (
+                <span className="badge">{t("host.vddNotInstalled")}</span>
+              )}
+            </div>
             {vddStatus.available ? (
-              <span className="badge ok">
-                {t("host.vddInstalled", { driver: vddStatus.driver_name ?? "Parsec VDD" })}
-              </span>
+              <button
+                className="btn danger"
+                disabled={vddUninstalling}
+                onClick={async () => {
+                  if (!window.confirm(t("host.vddUninstallConfirm"))) return;
+                  setVddUninstalling(true);
+                  try {
+                    const out = await api.uninstallVirtualDisplayDriver();
+                    const probe = await api.probeVirtualDisplay();
+                    setVddStatus(probe);
+                    setMsg(out);
+                  } catch (e) {
+                    setMsg(formatVddError(e));
+                  } finally {
+                    setVddUninstalling(false);
+                  }
+                }}
+              >
+                {vddUninstalling ? t("host.vddUninstallingBtn") : t("host.vddUninstallBtn")}
+              </button>
             ) : (
-              <span className="badge">{t("host.vddNotInstalled")}</span>
+              <button
+                className="btn primary"
+                disabled={vddInstalling}
+                onClick={async () => {
+                  setVddInstalling(true);
+                  setVddProgress({ phase: "checking", percent: null, detail: null });
+                  setMsg(t("host.vddInstallingMsg"));
+                  try {
+                    const res = await api.installVirtualDisplayDriver();
+                    setVddStatus(res);
+                    setMsg(t("host.vddInstalledMsg"));
+                  } catch (e) {
+                    setMsg(formatVddError(e));
+                  } finally {
+                    setVddInstalling(false);
+                    setVddProgress(null);
+                  }
+                }}
+              >
+                {vddInstalling ? t("host.vddInstallingBtn") : t("host.vddInstallBtn")}
+              </button>
             )}
           </div>
-          {!vddStatus.available && (
-            <button
-              className="btn primary"
-              disabled={vddInstalling}
-              onClick={async () => {
-                setVddInstalling(true);
-                setMsg(t("host.vddInstallingMsg"));
-                try {
-                  const res = await api.installVirtualDisplayDriver();
-                  setVddStatus(res);
-                  setMsg(t("host.vddInstalledMsg"));
-                } catch (e) {
-                  setMsg(t("host.vddInstallError", { err: String(e) }));
-                } finally {
-                  setVddInstalling(false);
-                }
-              }}
-            >
-              {vddInstalling ? t("host.vddInstallingBtn") : t("host.vddInstallBtn")}
-            </button>
+          {vddInstalling && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              <div className="row" style={{ justifyContent: "space-between", fontSize: 12 }}>
+                <span>{formatVddPhase(vddProgress)}</span>
+                <span style={{ opacity: 0.7 }}>{vddElapsedSec}s</span>
+              </div>
+              <div
+                style={{
+                  height: 6,
+                  borderRadius: 999,
+                  background: "rgba(148, 163, 184, 0.25)",
+                  overflow: "hidden",
+                }}
+              >
+                <div
+                  style={{
+                    height: "100%",
+                    width: `${
+                      vddProgress?.percent !== null && vddProgress?.percent !== undefined
+                        ? vddProgress.percent
+                        : vddProgress?.phase === "verifying"
+                          ? 95
+                          : vddProgress?.phase === "installing"
+                            ? 80
+                            : vddProgress?.phase === "waiting_uac"
+                              ? 65
+                              : vddProgress?.phase === "fetching_release"
+                                ? 15
+                                : 5
+                    }%`,
+                    background:
+                      vddProgress?.phase === "waiting_uac" ? "#f59e0b" : "var(--accent, #3b82f6)",
+                    transition: "width 0.25s ease",
+                  }}
+                />
+              </div>
+              {vddProgress?.phase === "waiting_uac" && (
+                <div
+                  style={{
+                    fontSize: 12,
+                    padding: "6px 10px",
+                    borderRadius: 6,
+                    background: "rgba(245, 158, 11, 0.14)",
+                    border: "1px solid rgba(245, 158, 11, 0.4)",
+                    color: "#fbbf24",
+                  }}
+                >
+                  {t("host.vddUacHint")}
+                </div>
+              )}
+            </div>
           )}
         </div>
       )}

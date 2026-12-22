@@ -2226,10 +2226,17 @@ pub async fn probe_virtual_display() -> Result<VirtualDisplayStatusDto, String> 
 }
 
 #[tauri::command]
-pub async fn install_virtual_display_driver() -> Result<VirtualDisplayStatusDto, String> {
-    let cap = tokio::task::spawn_blocking(
-        natmux_host::screen::virtual_display::install_virtual_display_driver,
-    )
+pub async fn install_virtual_display_driver(
+    app: AppHandle,
+) -> Result<VirtualDisplayStatusDto, String> {
+    let app_ev = app.clone();
+    let cap = tokio::task::spawn_blocking(move || {
+        natmux_host::screen::virtual_display::install_virtual_display_driver_with_progress(
+            |progress| {
+                let _ = app_ev.emit("vdd-install-progress", progress);
+            },
+        )
+    })
     .await
     .map_err(err_str)??;
     Ok(VirtualDisplayStatusDto {
@@ -2237,6 +2244,15 @@ pub async fn install_virtual_display_driver() -> Result<VirtualDisplayStatusDto,
         available: cap.available,
         driver_name: cap.driver_name,
     })
+}
+
+#[tauri::command]
+pub async fn uninstall_virtual_display_driver() -> Result<String, String> {
+    tokio::task::spawn_blocking(
+        natmux_host::screen::virtual_display::uninstall_virtual_display_driver,
+    )
+    .await
+    .map_err(err_str)?
 }
 
 #[tauri::command]
