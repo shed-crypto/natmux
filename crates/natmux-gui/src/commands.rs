@@ -966,13 +966,13 @@ pub async fn upload_dropped_paths(
         });
     }
     let client = state.ensure_daemon().await?;
-    let dest_dir = if remote_ls(client, &target_host, "Desktop", None, None)
+    let dest_dir = if remote_ls(client, &target_host, "~/Desktop", None, None)
         .await
         .is_ok()
     {
-        "Desktop"
+        "~/Desktop"
     } else {
-        "."
+        "~"
     };
 
     let mut uploaded = 0usize;
@@ -982,11 +982,7 @@ pub async fn upload_dropped_paths(
         let Some(file_name) = local.file_name().and_then(|n| n.to_str()) else {
             return Err(format!("invalid dropped path: {raw_path}"));
         };
-        let remote_path = if dest_dir == "." {
-            file_name.to_owned()
-        } else {
-            format!("{dest_dir}/{file_name}")
-        };
+        let remote_path = format!("{dest_dir}/{file_name}");
         let report = cp_upload(
             client,
             &local,
