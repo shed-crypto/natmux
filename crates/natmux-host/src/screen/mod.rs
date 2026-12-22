@@ -587,20 +587,59 @@ mod win_session {
         let (video_tx, mut video_rx) = mpsc::channel::<OutgoingVideo>(6);
         let (init_tx, init_rx) = tokio::sync::oneshot::channel::<CaptureInitResult>();
 
-        let vdd_monitor_name = if start_req.use_virtual_display {
+        let is_monitor_request = start_req.source.as_ref().is_none_or(|s| {
+            ScreenSourceKind::try_from(s.kind).unwrap_or(ScreenSourceKind::Monitor)
+                == ScreenSourceKind::Monitor
+        });
+        let headless_auto_vdd = !start_req.use_virtual_display
+            && is_monitor_request
+            && super::list_sources()
+                .map(|s| s.monitors.is_empty())
+                .unwrap_or(false)
+            && super::virtual_display::probe_virtual_display().available;
+
+        let mut auto_created_vdd = false;
+        let vdd_monitor_name = if start_req.use_virtual_display || headless_auto_vdd {
+            let vdd_w = if start_req.viewport_width > 0 {
+                start_req.viewport_width
+            } else {
+                1920
+            };
+            let vdd_h = if start_req.viewport_height > 0 {
+                start_req.viewport_height
+            } else {
+                1080
+            };
+            let vdd_fps = if start_req.virtual_fps > 0 {
+                start_req.virtual_fps
+            } else {
+                60
+            };
+            let make_primary = start_req.virtual_make_primary || headless_auto_vdd;
             let res: Result<Option<String>, (ErrorCode, String)> = {
                 let mut vdd_slot = subsystem
                     .active_vdd
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if vdd_slot.is_none() {
+                    if headless_auto_vdd {
+                        info!(
+                            width = vdd_w,
+                            height = vdd_h,
+                            fps = vdd_fps,
+                            "0 active monitors detected on host; auto-enabling temporary virtual display"
+                        );
+                    }
                     match super::virtual_display::VirtualDisplayGuard::create(
-                        start_req.viewport_width,
-                        start_req.viewport_height,
-                        start_req.virtual_fps,
-                        start_req.virtual_make_primary,
+                        vdd_w,
+                        vdd_h,
+                        vdd_fps,
+                        make_primary,
                     ) {
                         Ok(guard) => {
+                            if headless_auto_vdd {
+                                auto_created_vdd = true;
+                            }
                             *vdd_slot = Some(guard);
                             Ok(vdd_slot.as_ref().map(|g| g.monitor_name.clone()))
                         }
@@ -619,6 +658,23 @@ mod win_session {
             }
         } else {
             None
+        };
+
+        struct AutoVddCleanup<'a> {
+            subsystem: &'a ScreenSubsystem,
+            active: bool,
+        }
+        impl Drop for AutoVddCleanup<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    info!("cleaning up auto-created headless virtual display");
+                    self.subsystem.clear_virtual_display();
+                }
+            }
+        }
+        let _auto_vdd_cleanup = AutoVddCleanup {
+            subsystem,
+            active: auto_created_vdd,
         };
 
         let source_ref = if let Some(ref mon_name) = vdd_monitor_name {
