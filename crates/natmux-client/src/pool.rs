@@ -237,7 +237,24 @@ impl ConnectionPool {
         }
 
         let addr = peer.to_endpoint_addr()?;
-        let conn = self.endpoint.connect(addr, self.connect_timeout).await?;
+        let conn = if peer.relay_url.is_some() && self.connect_timeout >= Duration::from_secs(4) {
+            let (primary_budget, fallback_budget) = split_connect_budgets(self.connect_timeout);
+            match self.endpoint.connect(addr, primary_budget).await {
+                Ok(c) => c,
+                Err(first_err) => {
+                    tracing::warn!(
+                        endpoint = %peer.endpoint_id,
+                        relay = ?peer.relay_url,
+                        error = %first_err,
+                        "primary dial failed; retrying without stored relay_url"
+                    );
+                    let fallback = peer.to_fallback_endpoint_addr();
+                    self.endpoint.connect(fallback, fallback_budget).await?
+                }
+            }
+        } else {
+            self.endpoint.connect(addr, self.connect_timeout).await?
+        };
         let account = self.account.read().await.clone();
         let account_peers = self.export_account_peers(account.as_ref()).await;
 
@@ -854,5 +871,28 @@ fn unique_alias_for_peer(state: &ClientState, base: &str, endpoint_id: EndpointI
             Some(_) => suffix += 1,
             None => return candidate,
         }
+    }
+}
+
+fn split_connect_budgets(total: Duration) -> (Duration, Duration) {
+    let primary = (total / 2).min(Duration::from_secs(8));
+    let fallback = total.saturating_sub(primary).max(Duration::from_secs(4));
+    (primary, fallback)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_connect_budgets;
+    use std::time::Duration;
+
+    #[test]
+    fn split_connect_budgets_reserves_fallback_time() {
+        let (p, f) = split_connect_budgets(Duration::from_secs(20));
+        assert_eq!(p, Duration::from_secs(8));
+        assert_eq!(f, Duration::from_secs(12));
+
+        let (p2, f2) = split_connect_budgets(Duration::from_secs(6));
+        assert_eq!(p2, Duration::from_secs(3));
+        assert_eq!(f2, Duration::from_secs(4));
     }
 }
