@@ -43,3 +43,7 @@ custom-protocol = ["tauri/custom-protocol"]
 
 [profile.dev]
 debug = "line-tables-only"
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
