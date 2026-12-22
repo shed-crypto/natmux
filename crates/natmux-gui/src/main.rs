@@ -38,7 +38,72 @@ pub(crate) fn configure_webview_window(window: &tauri::WebviewWindow) {
     let _ = window;
 }
 
+fn try_run_embedded_subcommand() -> Option<i32> {
+    let mut config_dir: Option<std::path::PathBuf> = None;
+    let mut positional: Vec<String> = Vec::new();
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--config-dir" {
+            config_dir = args.next().map(std::path::PathBuf::from);
+        } else if let Some(rest) = arg.strip_prefix("--config-dir=") {
+            config_dir = Some(std::path::PathBuf::from(rest));
+        } else if arg == "--background" {
+            continue;
+        } else {
+            positional.push(arg);
+        }
+    }
+
+    enum EmbeddedMode {
+        Daemon,
+        HostStart,
+    }
+    let mode = match positional.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["daemon"] => EmbeddedMode::Daemon,
+        ["host", "start"] => EmbeddedMode::HostStart,
+        _ => return None,
+    };
+
+    let dir = config_dir.or_else(|| natmux_net::config::resolve_config_dir().ok());
+    let Some(dir) = dir else {
+        return Some(1);
+    };
+    let paths = natmux_net::config::ConfigPaths::from_dir(dir);
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(_) => return Some(1),
+    };
+
+    let res: Result<(), String> = rt.block_on(async move {
+        match mode {
+            EmbeddedMode::Daemon => {
+                let mut handle = natmux_client::ClientDaemon::start_with_options(
+                    paths,
+                    natmux_client::DaemonOptions::default(),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                handle.wait().await.map_err(|e| e.to_string())
+            }
+            EmbeddedMode::HostStart => {
+                let runtime = natmux_host::HostRuntime::start_from_paths(&paths)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .with_tray(cfg!(windows));
+                runtime.run().await.map_err(|e| e.to_string())
+            }
+        }
+    });
+    Some(if res.is_ok() { 0 } else { 1 })
+}
+
 fn main() {
+    if let Some(code) = try_run_embedded_subcommand() {
+        std::process::exit(code);
+    }
     let gui_state = state::GuiState::initialize().expect("initialize natmux GUI state");
 
     tauri::Builder::default()

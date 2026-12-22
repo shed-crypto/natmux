@@ -1013,6 +1013,14 @@ impl SavedPeer {
         }
         Ok(EndpointAddr::from_parts(self.endpoint_id, addrs))
     }
+
+    /// Converts this peer record into a fallback `iroh::EndpointAddr` omitting the stored
+    /// `relay_url` so `iroh` can locate a host whose home relay changed via DNS/mDNS/direct IPs.
+    #[must_use]
+    pub fn to_fallback_endpoint_addr(&self) -> EndpointAddr {
+        let addrs = self.direct_addrs.iter().copied().map(TransportAddr::Ip);
+        EndpointAddr::from_parts(self.endpoint_id, addrs)
+    }
 }
 
 /// Client saved-hosts store persisted in `peers.toml`.
@@ -1281,5 +1289,31 @@ mod tests {
         }
 
         assert!(resolve_config_dir_with(|_| None).is_err());
+    }
+
+    #[test]
+    fn saved_peer_fallback_addr_strips_stale_relay_and_keeps_direct_addrs() {
+        let secret = iroh::SecretKey::from_bytes(&[7u8; 32]);
+        let direct: SocketAddr = "192.168.1.17:47800".parse().unwrap();
+        let peer = SavedPeer {
+            endpoint_id: secret.public(),
+            relay_url: Some("https://euc1-1.relay.n0.iroh.link./".to_owned()),
+            direct_addrs: vec![direct],
+            updated_at_unix_secs: None,
+            account_synced: false,
+        };
+        let primary = peer.to_endpoint_addr().unwrap();
+        assert_eq!(primary.relay_urls().count(), 1);
+        assert_eq!(
+            primary.ip_addrs().copied().collect::<Vec<_>>(),
+            vec![direct]
+        );
+
+        let fallback = peer.to_fallback_endpoint_addr();
+        assert_eq!(fallback.relay_urls().count(), 0);
+        assert_eq!(
+            fallback.ip_addrs().copied().collect::<Vec<_>>(),
+            vec![direct]
+        );
     }
 }

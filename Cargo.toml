@@ -49,3 +49,7 @@ zstd = "0.13"
 
 [profile.dev]
 debug = "line-tables-only"
+
+[profile.release]
+strip = "symbols"
+lto = "thin"

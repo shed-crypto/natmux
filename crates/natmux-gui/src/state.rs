@@ -64,8 +64,9 @@ impl GuiState {
         } else {
             "natmux"
         };
-        let daemon_bin = std::env::current_exe()
-            .ok()
+        let current_exe = std::env::current_exe().ok();
+        let daemon_bin = current_exe
+            .as_deref()
             .and_then(|exe| {
                 let exe_dir = exe.parent()?;
                 let sibling = exe_dir.join(exe_name);
@@ -82,6 +83,8 @@ impl GuiState {
                 }
                 None
             })
+            .or_else(|| find_in_path(exe_name))
+            .or(current_exe)
             .unwrap_or_else(|| PathBuf::from(exe_name));
         let client = DaemonClient::new(paths.clone());
         Ok(Self {
@@ -118,4 +121,15 @@ impl GuiState {
 /// Returns an [`Arc`]-friendly error string for Tauri command results.
 pub fn err_str(err: impl std::fmt::Display) -> String {
     err.to_string()
+}
+
+fn find_in_path(exe_name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(exe_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }
