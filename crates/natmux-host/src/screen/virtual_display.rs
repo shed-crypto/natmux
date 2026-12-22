@@ -556,68 +556,326 @@ pub fn is_virtual_monitor_device(device_name: &str) -> bool {
     }
 }
 
-/// Downloads and installs the signed Parsec VDD (`IddCx`) driver on Windows (with UAC prompt).
+/// Structured progress update emitted during Parsec VDD driver installation.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct VddInstallProgress {
+    /// Machine-readable phase key: `"checking"`, `"fetching_release"`, `"downloading"`,
+    /// `"waiting_uac"`, `"installing"`, `"verifying"`, `"done"`, or `"error"`.
+    pub phase: String,
+    /// Optional completion percentage (`0..=100`).
+    pub percent: Option<u8>,
+    /// Optional short status detail (version tag, MB downloaded, or error info).
+    pub detail: Option<String>,
+}
+
+const VDD_PHASE_PREFIX: &str = "NATMUX_VDD_PHASE:";
+
+/// Parses a structured `NATMUX_VDD_PHASE:<phase>:<percent_or_empty>:<optional_detail>` line.
+#[must_use]
+pub fn parse_vdd_progress_line(line: &str) -> Option<VddInstallProgress> {
+    let rest = line.trim().strip_prefix(VDD_PHASE_PREFIX)?;
+    let mut parts = rest.splitn(3, ':');
+    let phase = parts.next()?.trim();
+    if phase.is_empty() {
+        return None;
+    }
+    let percent = parts
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<u16>().ok())
+        .map(|v| v.min(100) as u8);
+    let detail = parts
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    Some(VddInstallProgress {
+        phase: phase.to_owned(),
+        percent,
+        detail,
+    })
+}
+
+/// Maps raw PowerShell / Win32 VDD install errors into concise, prefixed messages.
+#[must_use]
+pub fn classify_vdd_install_error(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("cancelled by user")
+        || lower.contains("canceled by the user")
+        || lower.contains("exit code 2")
+        || lower.contains("error 1223")
+        || lower.contains("1223")
+    {
+        return "UAC_CANCELLED: Installation cancelled by user".to_owned();
+    }
+    if lower.contains("rate limit") || lower.contains("403") {
+        return "RATE_LIMITED: GitHub API rate limit exceeded; try again later".to_owned();
+    }
+    if lower.contains("unable to connect")
+        || lower.contains("could not resolve")
+        || lower.contains("name could not be resolved")
+        || lower.contains("timed out")
+        || lower.contains("network")
+    {
+        return "NETWORK_ERROR: Cannot reach GitHub to download Parsec VDD".to_owned();
+    }
+    if lower.contains("reboot") || lower.contains("not yet detected") {
+        return "REBOOT_REQUIRED: Driver installed but not yet active; a reboot may be required"
+            .to_owned();
+    }
+    if trimmed.is_empty() {
+        "Failed to install Parsec VDD driver".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Downloads and installs the signed Parsec VDD (`IddCx`) driver on Windows (with UAC prompt when needed).
 pub fn install_virtual_display_driver() -> Result<VirtualDisplayProbe, String> {
+    install_virtual_display_driver_with_progress(|_| {})
+}
+
+/// Downloads and installs the signed Parsec VDD (`IddCx`) driver while reporting structured progress.
+pub fn install_virtual_display_driver_with_progress<F>(
+    mut on_progress: F,
+) -> Result<VirtualDisplayProbe, String>
+where
+    F: FnMut(VddInstallProgress),
+{
+    on_progress(VddInstallProgress {
+        phase: "checking".to_owned(),
+        percent: None,
+        detail: None,
+    });
     let current = probe_virtual_display();
     if current.available {
+        on_progress(VddInstallProgress {
+            phase: "done".to_owned(),
+            percent: Some(100),
+            detail: current.driver_name.clone(),
+        });
         return Ok(current);
     }
 
     #[cfg(not(windows))]
     {
-        Err("Automatic Parsec VDD installation is only supported on Windows".to_owned())
+        let msg = "Automatic Parsec VDD installation is only supported on Windows".to_owned();
+        on_progress(VddInstallProgress {
+            phase: "error".to_owned(),
+            percent: None,
+            detail: Some(msg.clone()),
+        });
+        Err(msg)
     }
 
     #[cfg(windows)]
     {
+        use std::io::{BufRead, BufReader};
         use std::os::windows::process::CommandExt;
         use std::path::PathBuf;
+        use std::process::Stdio;
+        use std::time::{Duration, Instant};
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const INSTALL_TIMEOUT: Duration = Duration::from_secs(180);
 
         let local_app_data = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
         let driver_dir = local_app_data.join("natmux").join("drivers");
         std::fs::create_dir_all(&driver_dir).map_err(|e| e.to_string())?;
+        let driver_dir_escaped = driver_dir.display().to_string().replace('\'', "''");
         let installer_path = driver_dir.join("parsec-vdd-setup.exe");
         let installer_escaped = installer_path.display().to_string().replace('\'', "''");
 
         let ps_script = format!(
             "$ErrorActionPreference = 'Stop'; \
              [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
+             function Emit-Phase([string]$p, [string]$pct, [string]$d) {{ [Console]::Out.WriteLine('{VDD_PHASE_PREFIX}' + $p + ':' + $pct + ':' + $d); [Console]::Out.Flush() }}; \
+             function Download-WithProgress([string]$url, [string]$dst) {{ \
+                 $req = [Net.HttpWebRequest]::Create($url); \
+                 $req.UserAgent = 'natmux'; \
+                 $req.Timeout = 30000; \
+                 $resp = $req.GetResponse(); \
+                 $total = $resp.ContentLength; \
+                 $inStream = $resp.GetResponseStream(); \
+                 $outStream = [IO.File]::Create($dst); \
+                 try {{ \
+                     $buf = New-Object byte[] 65536; \
+                     $read = 0; $done = 0L; $lastPct = -10; \
+                     while (($read = $inStream.Read($buf, 0, $buf.Length)) -gt 0) {{ \
+                         $outStream.Write($buf, 0, $read); \
+                         $done += $read; \
+                         if ($total -gt 0) {{ \
+                             $pct = [int](($done * 100) / $total); \
+                             if ($pct -ge ($lastPct + 5) -or $pct -eq 100) {{ \
+                                 $lastPct = $pct; \
+                                 $doneMb = [Math]::Round($done / 1MB, 1); \
+                                 $totMb = [Math]::Round($total / 1MB, 1); \
+                                 Emit-Phase 'downloading' ([string]$pct) ($doneMb.ToString() + '/' + $totMb.ToString() + ' MB'); \
+                             }} \
+                         }} \
+                     }} \
+                 }} finally {{ \
+                     $outStream.Close(); \
+                     $inStream.Close(); \
+                     $resp.Close(); \
+                 }} \
+             }}; \
+             $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator); \
+             Emit-Phase 'fetching_release' '' ''; \
              $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/nomi-san/parsec-vdd/releases/latest' -Headers @{{ 'User-Agent' = 'natmux' }}; \
-             $asset = $rel.assets | Where-Object {{ $_.name -match '-setup\\.exe$' }} | Select-Object -First 1; \
-             if (-not $asset) {{ $asset = $rel.assets | Where-Object {{ $_.name -match '\\.exe$' }} | Select-Object -First 1 }}; \
-             if (-not $asset) {{ throw 'Could not find parsec-vdd installer in GitHub releases' }}; \
-             $dst = '{installer_escaped}'; \
-             Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $dst; \
-             $p = Start-Process -FilePath $dst -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Verb RunAs -Wait -PassThru; \
-             if ($p.ExitCode -eq 2) {{ throw 'Installation cancelled by user' }}; \
-             if ($p.ExitCode -ne 0) {{ throw ('Installer exited with code ' + $p.ExitCode) }}; \
+             $tag = if ($rel.tag_name) {{ [string]$rel.tag_name }} else {{ '' }}; \
+             $driverZip = $rel.assets | Where-Object {{ $_.name -match 'driver.*\\.zip$' }} | Select-Object -First 1; \
+             if ($driverZip) {{ \
+                 $zipPath = Join-Path '{driver_dir_escaped}' 'parsec-vdd-driver.zip'; \
+                 $extractDir = Join-Path '{driver_dir_escaped}' 'parsec-vdd-driver'; \
+                 Emit-Phase 'downloading' '0' $tag; \
+                 Download-WithProgress $driverZip.browser_download_url $zipPath; \
+                 if (Test-Path $extractDir) {{ Remove-Item -Recurse -Force $extractDir }}; \
+                 Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force; \
+                 $inf = Get-ChildItem -Path $extractDir -Recurse -Filter '*.inf' | Select-Object -First 1; \
+                 if (-not $inf) {{ throw 'Driver archive did not contain an INF file' }}; \
+                 if ($isAdmin) {{ \
+                     Emit-Phase 'installing' '' 'pnputil'; \
+                     $p = Start-Process -FilePath 'pnputil.exe' -ArgumentList '/add-driver', $inf.FullName, '/install' -Wait -PassThru -NoNewWindow; \
+                 }} else {{ \
+                     Emit-Phase 'waiting_uac' '' 'pnputil'; \
+                     $p = Start-Process -FilePath 'pnputil.exe' -ArgumentList '/add-driver', $inf.FullName, '/install' -Verb RunAs -Wait -PassThru; \
+                 }} \
+                 if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) {{ throw ('pnputil exited with code ' + $p.ExitCode) }}; \
+                 Remove-Item -Path $zipPath -Force -ErrorAction SilentlyContinue; \
+             }} else {{ \
+                 $asset = $rel.assets | Where-Object {{ $_.name -match '-setup\\.exe$' }} | Select-Object -First 1; \
+                 if (-not $asset) {{ $asset = $rel.assets | Where-Object {{ $_.name -match '\\.exe$' }} | Select-Object -First 1 }}; \
+                 if (-not $asset) {{ throw 'Could not find parsec-vdd installer in GitHub releases' }}; \
+                 $dst = '{installer_escaped}'; \
+                 Emit-Phase 'downloading' '0' $tag; \
+                 Download-WithProgress $asset.browser_download_url $dst; \
+                 if ($isAdmin) {{ \
+                     Emit-Phase 'installing' '' $tag; \
+                     $p = Start-Process -FilePath $dst -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru -NoNewWindow; \
+                 }} else {{ \
+                     Emit-Phase 'waiting_uac' '' $tag; \
+                     $p = Start-Process -FilePath $dst -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Verb RunAs -Wait -PassThru; \
+                 }} \
+                 if ($p.ExitCode -eq 2) {{ throw 'Installation cancelled by user' }}; \
+                 if ($p.ExitCode -ne 0) {{ throw ('Installer exited with code ' + $p.ExitCode) }}; \
+             }}; \
+             Emit-Phase 'installing' '' 'cleanup'; \
              Stop-Process -Name 'ParsecVDisplay' -Force -ErrorAction SilentlyContinue; \
-             Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'ParsecVDisplay' -ErrorAction SilentlyContinue"
+             Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'ParsecVDisplay' -ErrorAction SilentlyContinue; \
+             Remove-ItemProperty -Path 'HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'ParsecVDisplay' -ErrorAction SilentlyContinue; \
+             $shortcut = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Parsec Virtual Display.lnk'; \
+             if (Test-Path $shortcut) {{ Remove-Item -Path $shortcut -Force -ErrorAction SilentlyContinue }}"
         );
 
-        let out = std::process::Command::new("powershell.exe")
+        let mut child = std::process::Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
             .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-            let msg = if !stderr.is_empty() { stderr } else { stdout };
-            return Err(if msg.is_empty() {
-                "Failed to install Parsec VDD driver".to_owned()
-            } else {
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                let msg = classify_vdd_install_error(&e.to_string());
+                on_progress(VddInstallProgress {
+                    phase: "error".to_owned(),
+                    percent: None,
+                    detail: Some(msg.clone()),
+                });
                 msg
-            });
+            })?;
+
+        let stderr_handle = child.stderr.take().map(|err_pipe| {
+            std::thread::spawn(move || {
+                use std::io::Read;
+                let mut buf = String::new();
+                let mut reader = BufReader::new(err_pipe);
+                let _ = reader.read_to_string(&mut buf);
+                buf
+            })
+        });
+
+        let start = Instant::now();
+        let mut timed_out = false;
+        let mut plain_stdout = Vec::new();
+        if let Some(stdout_pipe) = child.stdout.take() {
+            let reader = BufReader::new(stdout_pipe);
+            for line in reader.lines().map_while(Result::ok) {
+                if start.elapsed() > INSTALL_TIMEOUT {
+                    let _ = child.kill();
+                    timed_out = true;
+                    break;
+                }
+                if let Some(progress) = parse_vdd_progress_line(&line) {
+                    on_progress(progress);
+                } else if !line.trim().is_empty() {
+                    plain_stdout.push(line);
+                }
+            }
         }
 
-        let after = probe_virtual_display();
-        if !after.available {
-            return Err("Installer finished, but Parsec VDD driver is not yet detected (a reboot may be required)".to_owned());
+        let status = child.wait().map_err(|e| e.to_string())?;
+        let stderr_text = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+
+        if timed_out {
+            let msg = "NETWORK_ERROR: Installation timed out after 180s".to_owned();
+            on_progress(VddInstallProgress {
+                phase: "error".to_owned(),
+                percent: None,
+                detail: Some(msg.clone()),
+            });
+            return Err(msg);
         }
+
+        if !status.success() {
+            let raw = if !stderr_text.trim().is_empty() {
+                stderr_text
+            } else {
+                plain_stdout.join("\n")
+            };
+            let classified = classify_vdd_install_error(&raw);
+            on_progress(VddInstallProgress {
+                phase: "error".to_owned(),
+                percent: None,
+                detail: Some(classified.clone()),
+            });
+            return Err(classified);
+        }
+
+        on_progress(VddInstallProgress {
+            phase: "verifying".to_owned(),
+            percent: Some(95),
+            detail: None,
+        });
+        let mut after = probe_virtual_display();
+        for _ in 0..6 {
+            if after.available {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            after = probe_virtual_display();
+        }
+        if !after.available {
+            let msg = classify_vdd_install_error(
+                "Installer finished, but Parsec VDD driver is not yet detected (a reboot may be required)",
+            );
+            on_progress(VddInstallProgress {
+                phase: "error".to_owned(),
+                percent: None,
+                detail: Some(msg.clone()),
+            });
+            return Err(msg);
+        }
+
+        on_progress(VddInstallProgress {
+            phase: "done".to_owned(),
+            percent: Some(100),
+            detail: after.driver_name.clone(),
+        });
         Ok(after)
     }
 }
@@ -712,5 +970,63 @@ mod tests {
                 .expect("should return Unsupported when driver is absent");
             assert_eq!(err.0, natmux_proto::ErrorCode::Unsupported);
         }
+    }
+
+    #[test]
+    fn parse_vdd_progress_line_parses_phases_percent_and_detail() {
+        assert_eq!(
+            parse_vdd_progress_line("NATMUX_VDD_PHASE:fetching_release::"),
+            Some(VddInstallProgress {
+                phase: "fetching_release".to_owned(),
+                percent: None,
+                detail: None,
+            })
+        );
+        assert_eq!(
+            parse_vdd_progress_line("NATMUX_VDD_PHASE:downloading:45:1.2/2.7 MB"),
+            Some(VddInstallProgress {
+                phase: "downloading".to_owned(),
+                percent: Some(45),
+                detail: Some("1.2/2.7 MB".to_owned()),
+            })
+        );
+        assert_eq!(
+            parse_vdd_progress_line("NATMUX_VDD_PHASE:done:150:Parsec Virtual Display"),
+            Some(VddInstallProgress {
+                phase: "done".to_owned(),
+                percent: Some(100),
+                detail: Some("Parsec Virtual Display".to_owned()),
+            })
+        );
+        assert!(parse_vdd_progress_line("unrelated log output").is_none());
+        assert!(parse_vdd_progress_line("NATMUX_VDD_PHASE::10:").is_none());
+    }
+
+    #[test]
+    fn classify_vdd_install_error_maps_known_causes() {
+        assert!(
+            classify_vdd_install_error("Installation cancelled by user")
+                .starts_with("UAC_CANCELLED:")
+        );
+        assert!(
+            classify_vdd_install_error("The operation was canceled by the user. (1223)")
+                .starts_with("UAC_CANCELLED:")
+        );
+        assert!(
+            classify_vdd_install_error("HTTP 403 API rate limit exceeded")
+                .starts_with("RATE_LIMITED:")
+        );
+        assert!(
+            classify_vdd_install_error("The remote name could not be resolved")
+                .starts_with("NETWORK_ERROR:")
+        );
+        assert!(
+            classify_vdd_install_error("not yet detected (a reboot may be required)")
+                .starts_with("REBOOT_REQUIRED:")
+        );
+        assert_eq!(
+            classify_vdd_install_error("custom failure"),
+            "custom failure"
+        );
     }
 }
