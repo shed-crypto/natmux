@@ -22,10 +22,23 @@ pub struct CreatedPairing {
     pub expires_at_unix_secs: u64,
 }
 
+/// Verified grant returned when consuming a one-time pairing secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairingGrant {
+    /// Role granted to the peer that redeemed the ticket.
+    pub role: Role,
+    /// Whether the peer should be kept in memory only (never persisted to `acl.toml`).
+    pub ephemeral: bool,
+    /// Optional maximum session lifetime enforced after connection.
+    pub session_ttl: Option<Duration>,
+}
+
 #[derive(Debug, Clone)]
 struct ActivePairing {
     secret_hash: [u8; 32],
     role: Role,
+    ephemeral: bool,
+    session_ttl: Option<Duration>,
     expires_at: Instant,
     failed_attempts: u32,
 }
@@ -48,6 +61,18 @@ impl PairingManager {
     ///
     /// Replaces any previously unredeemed pairing ticket. Defaults to [`PAIR_TTL_SECS`].
     pub fn create_ticket(&self, role: Role, ttl: Option<Duration>) -> CreatedPairing {
+        self.create_ticket_with_options(role, ttl, false, None)
+    }
+
+    /// Generates a new one-time pairing secret with optional ephemeral zero-persistence
+    /// and post-pairing session TTL enforcement.
+    pub fn create_ticket_with_options(
+        &self,
+        role: Role,
+        ttl: Option<Duration>,
+        ephemeral: bool,
+        session_ttl: Option<Duration>,
+    ) -> CreatedPairing {
         let ttl = ttl.unwrap_or_else(|| Duration::from_secs(PAIR_TTL_SECS));
         let mut secret = [0u8; PAIR_SECRET_LEN];
         OsRng.fill_bytes(&mut secret);
@@ -68,6 +93,8 @@ impl PairingManager {
         *guard = Some(ActivePairing {
             secret_hash,
             role,
+            ephemeral,
+            session_ttl,
             expires_at,
             failed_attempts: 0,
         });
@@ -109,6 +136,15 @@ impl PairingManager {
     /// - Consumes (burns) the ticket on success and returns the granted [`Role`].
     /// - Invalidates the ticket immediately after [`MAX_PAIR_ATTEMPTS`] failed attempts.
     pub fn verify_and_consume(&self, candidate_secret: &[u8]) -> Result<Role, PairingError> {
+        self.verify_and_consume_grant(candidate_secret)
+            .map(|g| g.role)
+    }
+
+    /// Verifies `candidate_secret` in constant time and returns the full [`PairingGrant`].
+    pub fn verify_and_consume_grant(
+        &self,
+        candidate_secret: &[u8],
+    ) -> Result<PairingGrant, PairingError> {
         let mut guard = self
             .active
             .lock()
@@ -128,9 +164,13 @@ impl PairingManager {
         let len_matches = candidate_secret.len() == PAIR_SECRET_LEN;
 
         if hash_matches && len_matches {
-            let role = active.role;
+            let grant = PairingGrant {
+                role: active.role,
+                ephemeral: active.ephemeral,
+                session_ttl: active.session_ttl,
+            };
             *guard = None;
-            return Ok(role);
+            return Ok(grant);
         }
 
         active.failed_attempts += 1;

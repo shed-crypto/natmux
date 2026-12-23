@@ -326,8 +326,18 @@ export const api = {
   setWindowTheme: (theme: "dark" | "light") => invoke<void>("set_window_theme", { theme }),
   onSessionOpenHost: (cb: (host: string) => void) =>
     listen<string>("session-open-host", (ev) => cb(ev.payload)),
-  hostPairTicket: (role: string, ttlSecs?: number) =>
-    invoke<HostTicket>("host_pair_ticket", { role, ttlSecs: ttlSecs ?? null }),
+  hostPairTicket: (
+    role: string,
+    ttlSecs?: number,
+    ephemeral?: boolean,
+    sessionTtlSecs?: number,
+  ) =>
+    invoke<HostTicket>("host_pair_ticket", {
+      role,
+      ttlSecs: ttlSecs ?? null,
+      ephemeral: ephemeral ?? false,
+      sessionTtlSecs: sessionTtlSecs ?? null,
+    }),
   hostRespondConfirmation: (id: string, allow: boolean) =>
     invoke<void>("host_respond_confirmation_cmd", { id, allow }),
   hostRevokePeer: (name: string) => invoke<string>("host_revoke_peer_cmd", { name }),

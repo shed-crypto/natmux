@@ -41,6 +41,8 @@ pub struct EndpointConfig {
     pub address_lookup: AddressLookupMode,
     /// Enables LAN mDNS discovery (`MdnsAddressLookup`).
     pub lan_discovery: bool,
+    /// Forces relay-only transport (disables mDNS discovery).
+    pub relay_only: bool,
     /// QUIC keep-alive packet interval (defaults to 5s).
     pub keep_alive_interval: Duration,
     /// QUIC connection idle timeout (defaults to 30s).
@@ -61,7 +63,8 @@ impl EndpointConfig {
             listen_port: Some(cfg.listen_port),
             relay_mode: cfg.relay.to_iroh_relay_mode()?,
             address_lookup: cfg.address_lookup,
-            lan_discovery: cfg.lan_discovery,
+            lan_discovery: cfg.lan_discovery && !cfg.relay_only,
+            relay_only: cfg.relay_only,
             keep_alive_interval: Duration::from_secs(KEEPALIVE_SECS),
             idle_timeout: Duration::from_secs(QUIC_IDLE_TIMEOUT_SECS),
             max_concurrent_bidi_streams: DEFAULT_MAX_BIDI_STREAMS,
@@ -78,7 +81,8 @@ impl EndpointConfig {
             listen_port: None,
             relay_mode: cfg.effective_relay().to_iroh_relay_mode()?,
             address_lookup: cfg.effective_address_lookup(),
-            lan_discovery: cfg.lan_discovery,
+            lan_discovery: cfg.lan_discovery && !cfg.relay_only,
+            relay_only: cfg.relay_only,
             keep_alive_interval: Duration::from_secs(KEEPALIVE_SECS),
             idle_timeout: Duration::from_secs(QUIC_IDLE_TIMEOUT_SECS),
             max_concurrent_bidi_streams: DEFAULT_MAX_BIDI_STREAMS,
@@ -98,6 +102,7 @@ impl EndpointConfig {
             relay_mode: RelayMode::Disabled,
             address_lookup: AddressLookupMode::None,
             lan_discovery: false,
+            relay_only: false,
             keep_alive_interval: Duration::from_secs(KEEPALIVE_SECS),
             idle_timeout: Duration::from_secs(QUIC_IDLE_TIMEOUT_SECS),
             max_concurrent_bidi_streams: DEFAULT_MAX_BIDI_STREAMS,
@@ -224,7 +229,7 @@ impl NatmuxEndpoint {
         if cfg.address_lookup == AddressLookupMode::Dns {
             builder = builder.address_lookup(DnsAddressLookup::n0_dns());
         }
-        if cfg.lan_discovery {
+        if cfg.lan_discovery && !cfg.relay_only {
             builder = builder.address_lookup(MdnsAddressLookup::builder());
         }
 

@@ -34,6 +34,8 @@ export function HostPanel() {
   const [ticket, setTicket] = useState<HostTicket | null>(null);
   const [qrUrl, setQrUrl] = useState<string | null>(null);
   const [role, setRole] = useState("terminal");
+  const [ephemeral, setEphemeral] = useState(false);
+  const [sessionTtlMins, setSessionTtlMins] = useState(60);
   const [password, setPassword] = useState("");
   const [hostBusy, setHostBusy] = useState(false);
   const [vddStatus, setVddStatus] = useState<{
@@ -192,7 +194,12 @@ export function HostPanel() {
   }, [activeSid, mirrorTabs]);
 
   const mintTicket = async () => {
-    const t = await api.hostPairTicket(role);
+    const t = await api.hostPairTicket(
+      role,
+      undefined,
+      ephemeral,
+      ephemeral ? sessionTtlMins * 60 : undefined,
+    );
     setTicket(t);
     const dataUrl = await QRCode.toDataURL(t.ticket, { width: 180, margin: 1 });
     setQrUrl(dataUrl);
@@ -408,13 +415,34 @@ export function HostPanel() {
           )}
         </div>
       )}
-      <div className="row card">
+      <div className="row card" style={{ flexWrap: "wrap", gap: 8 }}>
         <select className="select" value={role} onChange={(e) => setRole(e.target.value)}>
-          <option value="view">view</option>
+          <option value="viewer">viewer</option>
+          <option value="diagnostic">{t("host.roleDiagnostic")}</option>
           <option value="terminal">terminal</option>
-          <option value="admin">admin</option>
           <option value="agent">agent</option>
+          <option value="admin">admin</option>
         </select>
+        <label className="check" style={{ fontSize: 12 }}>
+          <input
+            type="checkbox"
+            checked={ephemeral}
+            onChange={(e) => setEphemeral(e.target.checked)}
+          />
+          {t("host.ephemeralSession")}
+        </label>
+        {ephemeral && (
+          <select
+            className="select"
+            value={sessionTtlMins}
+            title={t("host.sessionTtl")}
+            onChange={(e) => setSessionTtlMins(Number(e.target.value))}
+          >
+            <option value={30}>30m</option>
+            <option value={60}>60m</option>
+            <option value={120}>120m</option>
+          </select>
+        )}
         <button className="btn primary" onClick={() => void mintTicket()}>
           {t("host.createQrTicket")}
         </button>

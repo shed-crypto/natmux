@@ -122,6 +122,12 @@ pub struct HostPairRequest {
     /// Optional ticket lifetime in seconds (defaults to [`crate::constants::PAIR_TTL_SECS`]).
     #[prost(uint64, optional, tag = "2")]
     pub ttl_secs: Option<u64>,
+    /// When `true`, the paired peer is kept only in memory and never saved to `acl.toml`.
+    #[prost(bool, tag = "3")]
+    pub ephemeral: bool,
+    /// Optional maximum session lifetime in seconds after pairing (forces disconnect on expiry).
+    #[prost(uint64, optional, tag = "4")]
+    pub session_ttl_secs: Option<u64>,
 }
 
 impl HostPairRequest {
