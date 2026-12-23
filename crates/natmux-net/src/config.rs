@@ -523,6 +523,9 @@ pub struct HostConfig {
     /// Enables mDNS discovery on the local network.
     #[serde(default = "default_true")]
     pub lan_discovery: bool,
+    /// Forces relay-only transport (disables mDNS and omits direct IPs from tickets).
+    #[serde(default)]
+    pub relay_only: bool,
     /// Relay usage policy (`"default"`, `"disabled"`, or custom URLs).
     #[serde(default)]
     pub relay: RelayConfig,
@@ -631,6 +634,7 @@ impl Default for HostConfig {
             name: default_host_name(),
             listen_port: default_listen_port(),
             lan_discovery: true,
+            relay_only: false,
             relay: RelayConfig::default(),
             address_lookup: AddressLookupMode::default(),
             shells: ShellsConfig::detect_defaults(),
@@ -687,6 +691,9 @@ impl HostConfig {
         if let Some(lan) = non_empty_env("NATMUX_LAN_DISCOVERY") {
             self.lan_discovery = parse_bool_env("NATMUX_LAN_DISCOVERY", &lan)?;
         }
+        if let Some(relay_only) = non_empty_env("NATMUX_RELAY_ONLY") {
+            self.relay_only = parse_bool_env("NATMUX_RELAY_ONLY", &relay_only)?;
+        }
         if let Some(relay) = non_empty_env("NATMUX_RELAY") {
             self.relay = parse_relay_env(&relay);
         }
@@ -712,6 +719,9 @@ pub struct ClientConfig {
     /// Enables mDNS discovery on the client daemon (defaults to `true`).
     #[serde(default = "default_true")]
     pub lan_discovery: bool,
+    /// Forces relay-only transport on the client daemon (omits direct IPs and disables mDNS).
+    #[serde(default)]
+    pub relay_only: bool,
     /// Optional linked personal account identifier (public key string).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_id: Option<String>,
@@ -724,6 +734,7 @@ impl Default for ClientConfig {
             relay: None,
             address_lookup: None,
             lan_discovery: true,
+            relay_only: false,
             account_id: None,
         }
     }
@@ -839,6 +850,9 @@ pub struct AclStore {
     /// Explicitly denied client endpoint IDs rejected before any authentication check.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub denylist: Vec<EndpointId>,
+    /// Transient in-memory authorized clients (never persisted to `acl.toml`).
+    #[serde(skip)]
+    pub ephemeral_peers: Vec<AclEntry>,
 }
 
 impl AclStore {
@@ -865,16 +879,59 @@ impl AclStore {
         write_atomic(path, encoded.as_bytes())
     }
 
-    /// Looks up an authorized client by [`EndpointId`].
+    /// Looks up an authorized client by [`EndpointId`] (persistent or ephemeral).
     #[must_use]
     pub fn find_by_id(&self, endpoint_id: &EndpointId) -> Option<&AclEntry> {
-        self.peers.iter().find(|e| &e.endpoint_id == endpoint_id)
+        self.peers
+            .iter()
+            .chain(self.ephemeral_peers.iter())
+            .find(|e| &e.endpoint_id == endpoint_id)
     }
 
-    /// Looks up an authorized client by display alias.
+    /// Looks up an authorized client by display alias (persistent or ephemeral).
     #[must_use]
     pub fn find_by_name(&self, name: &str) -> Option<&AclEntry> {
-        self.peers.iter().find(|e| e.name == name)
+        self.peers
+            .iter()
+            .chain(self.ephemeral_peers.iter())
+            .find(|e| e.name == name)
+    }
+
+    /// Inserts or updates a transient in-memory ACL entry that is never written to `acl.toml`.
+    pub fn upsert_ephemeral(
+        &mut self,
+        endpoint_id: EndpointId,
+        name: String,
+        role: Role,
+        auth_source: AuthSource,
+    ) -> String {
+        if let Some(existing) = self
+            .ephemeral_peers
+            .iter_mut()
+            .find(|e| e.endpoint_id == endpoint_id)
+        {
+            existing.role = role;
+            existing.auth_source = auth_source;
+            return existing.name.clone();
+        }
+        let assigned = self.unique_name(&name);
+        self.ephemeral_peers.push(AclEntry {
+            name: assigned.clone(),
+            endpoint_id,
+            role,
+            auth_source,
+            fs_roots: None,
+            exec_policy: None,
+        });
+        assigned
+    }
+
+    /// Removes a transient in-memory ACL entry by [`EndpointId`].
+    pub fn remove_ephemeral(&mut self, endpoint_id: &EndpointId) -> bool {
+        let before = self.ephemeral_peers.len();
+        self.ephemeral_peers
+            .retain(|e| &e.endpoint_id != endpoint_id);
+        self.ephemeral_peers.len() != before
     }
 
     /// Inserts or updates a client entry keyed by `endpoint_id`, ensuring unique display names.
@@ -1315,5 +1372,28 @@ mod tests {
             fallback.ip_addrs().copied().collect::<Vec<_>>(),
             vec![direct]
         );
+    }
+
+    #[test]
+    fn acl_store_ephemeral_peers_are_never_persisted_to_disk() {
+        let secret = iroh::SecretKey::from_bytes(&[9u8; 32]);
+        let id = secret.public();
+        let mut acl = AclStore::default();
+        let assigned = acl.upsert_ephemeral(
+            id,
+            "temp-bot".to_owned(),
+            Role::Diagnostic,
+            AuthSource::Ticket,
+        );
+        assert_eq!(assigned, "temp-bot");
+        assert!(acl.find_by_id(&id).is_some());
+        assert!(acl.find_by_name("temp-bot").is_some());
+
+        let encoded = toml::to_string_pretty(&acl).unwrap();
+        assert!(!encoded.contains("temp-bot"));
+        assert!(!encoded.contains(&id.to_string()));
+
+        assert!(acl.remove_ephemeral(&id));
+        assert!(acl.find_by_id(&id).is_none());
     }
 }

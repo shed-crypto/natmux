@@ -471,17 +471,42 @@ async fn serve_authenticated_peer(peer: AuthenticatedPeer, ctx: DispatcherContex
     let peer_key = *peer_id.as_bytes();
     let conn = peer.connection.clone();
     let _control_keepalive = peer.control_stream;
+    let is_ephemeral = peer.ephemeral;
+    let session_ttl = peer.session_ttl;
 
-    info!(peer = %peer_name, endpoint_id = %peer_id, role = %peer.role, "peer authenticated");
+    info!(
+        peer = %peer_name,
+        endpoint_id = %peer_id,
+        role = %peer.role,
+        ephemeral = is_ephemeral,
+        session_ttl_secs = session_ttl.map(|d| d.as_secs()),
+        "peer authenticated"
+    );
 
     let (conn_cancel_tx, conn_cancel_rx) = watch::channel(false);
     let mut host_shutdown = ctx.host_shutdown.clone();
     let close_conn = conn.clone();
     let cancel_tx_clone = conn_cancel_tx.clone();
     let close_watcher = tokio::spawn(async move {
-        tokio::select! {
-            _ = close_conn.closed() => {}
-            _ = host_shutdown.changed() => {}
+        match session_ttl {
+            Some(ttl) => {
+                tokio::select! {
+                    _ = close_conn.closed() => {}
+                    _ = host_shutdown.changed() => {}
+                    _ = tokio::time::sleep(ttl) => {
+                        close_conn.close_with_error(
+                            ErrorCode::Unauthorized,
+                            "ephemeral session TTL expired",
+                        );
+                    }
+                }
+            }
+            None => {
+                tokio::select! {
+                    _ = close_conn.closed() => {}
+                    _ = host_shutdown.changed() => {}
+                }
+            }
         }
         let _ = cancel_tx_clone.send(true);
     });
@@ -773,6 +798,12 @@ async fn serve_authenticated_peer(peer: AuthenticatedPeer, ctx: DispatcherContex
     close_watcher.abort();
     for handle in stream_tasks {
         let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+    if is_ephemeral {
+        let mut acl = ctx.acl.write().await;
+        if acl.remove_ephemeral(&peer_id) {
+            info!(peer = %peer_name, endpoint_id = %peer_id, "removed ephemeral peer on disconnect");
+        }
     }
 }
 

@@ -236,8 +236,22 @@ impl ConnectionPool {
             return Ok(existing);
         }
 
-        let addr = peer.to_endpoint_addr()?;
-        let conn = if peer.relay_url.is_some() && self.connect_timeout >= Duration::from_secs(4) {
+        let relay_only = self.state.read().await.config.relay_only;
+        let addr = if relay_only {
+            let mut addrs = Vec::new();
+            if let Some(raw_relay) = &peer.relay_url
+                && let Ok(relay) = raw_relay.parse::<iroh::RelayUrl>()
+            {
+                addrs.push(iroh::TransportAddr::Relay(relay));
+            }
+            EndpointAddr::from_parts(peer.endpoint_id, addrs)
+        } else {
+            peer.to_endpoint_addr()?
+        };
+        let conn = if !relay_only
+            && peer.relay_url.is_some()
+            && self.connect_timeout >= Duration::from_secs(4)
+        {
             let (primary_budget, fallback_budget) = split_connect_budgets(self.connect_timeout);
             match self.endpoint.connect(addr, primary_budget).await {
                 Ok(c) => c,
