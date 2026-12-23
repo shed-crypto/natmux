@@ -191,6 +191,14 @@ pub struct HostPairArgs {
     #[arg(long, value_name = "DURATION")]
     pub ttl: Option<String>,
 
+    /// Keep the paired client only in memory (never persist to `acl.toml`).
+    #[arg(long)]
+    pub ephemeral: bool,
+
+    /// Maximum session lifetime after pairing (e.g. `30m`, `2h`).
+    #[arg(long, value_name = "DURATION")]
+    pub session_ttl: Option<String>,
+
     /// Suppress QR code output and print only the pairing ticket string.
     #[arg(long)]
     pub no_qr: bool,
@@ -432,6 +440,8 @@ pub enum RoleArg {
     Terminal,
     /// Non-interactive execution and scoped filesystem access (`exec`, `fs.*`).
     Agent,
+    /// Read-only support/diagnostics access (`exec`, `fs.read`, `screen.view`).
+    Diagnostic,
     /// Read-only screen viewing (`screen.view`).
     Viewer,
 }
@@ -442,6 +452,7 @@ impl From<RoleArg> for Role {
             RoleArg::Admin => Self::Admin,
             RoleArg::Terminal => Self::Terminal,
             RoleArg::Agent => Self::Agent,
+            RoleArg::Diagnostic => Self::Diagnostic,
             RoleArg::Viewer => Self::Viewer,
         }
     }

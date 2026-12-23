@@ -15,9 +15,9 @@ use natmux_host::clipboard::{
     write_clipboard_image_png, write_clipboard_text,
 };
 use natmux_host::{
-    host_attach_pty, host_is_running, host_list_sessions, host_pair, host_peers_list,
-    host_pending_confirmations,
-    host_pty_events, host_respond_confirmation, host_revoke_peer, host_set_password,
+    host_attach_pty, host_is_running, host_list_sessions, host_peers_list,
+    host_pending_confirmations, host_pty_events, host_respond_confirmation, host_revoke_peer,
+    host_set_password,
 };
 use natmux_proto::Role;
 use natmux_proto::StreamType;
@@ -2014,11 +2014,19 @@ pub async fn host_pair_ticket(
     state: State<'_, GuiState>,
     role: String,
     ttl_secs: Option<u64>,
+    ephemeral: Option<bool>,
+    session_ttl_secs: Option<u64>,
 ) -> Result<HostTicketDto, String> {
     let parsed: Role = role.parse().map_err(err_str)?;
-    let resp = host_pair(&state.paths, parsed, ttl_secs)
-        .await
-        .map_err(err_str)?;
+    let resp = natmux_host::host_pair_with_options(
+        &state.paths,
+        parsed,
+        ttl_secs,
+        ephemeral.unwrap_or(false),
+        session_ttl_secs,
+    )
+    .await
+    .map_err(err_str)?;
     Ok(HostTicketDto {
         ticket: resp.ticket,
         expires_at_unix_secs: resp.expires_at_unix_secs,
