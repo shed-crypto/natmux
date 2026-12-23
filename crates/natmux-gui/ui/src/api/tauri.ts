@@ -206,6 +206,7 @@ export const api = {
     mode?: "auto" | "crisp" | "smooth",
     useVirtualDisplay?: boolean,
     virtualMakePrimary?: boolean,
+    virtualFps?: number,
   ) =>
     invoke<ScreenSession>("start_screen_session", {
       targetHost,
@@ -216,7 +217,7 @@ export const api = {
       mode: mode ?? "auto",
       useVirtualDisplay: useVirtualDisplay ?? false,
       virtualMakePrimary: virtualMakePrimary ?? false,
-      virtualFps: 60,
+      virtualFps: virtualFps ?? 60,
     }),
   stopScreenSession: (keepVdd?: boolean) =>
     invoke<void>("stop_screen_session", { keepVdd: keepVdd ?? false }),

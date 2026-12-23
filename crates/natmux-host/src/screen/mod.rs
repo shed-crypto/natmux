@@ -6,6 +6,7 @@ pub mod encoder;
 pub mod input;
 pub mod virtual_display;
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -37,24 +38,29 @@ pub fn enable_per_monitor_dpi_aware_v2() {
     }
 }
 
+const MAX_CONCURRENT_SCREEN_SESSIONS: usize = 16;
+const MAX_VIRTUAL_DISPLAYS: usize = 16;
+
 #[derive(Debug, Clone)]
 struct ActiveScreenSession {
     session_id: String,
+    #[allow(dead_code)]
     peer_id: String,
+    peer_name: String,
     allow_control: bool,
     monitor_rect: (i32, i32, u32, u32),
     stop_tx: watch::Sender<bool>,
 }
 
-/// Host screen subsystem enforcing a single active screen session per host.
+/// Host screen subsystem supporting concurrent screen sessions and multiple virtual displays.
 #[derive(Clone)]
 pub struct ScreenSubsystem {
     #[cfg_attr(not(windows), allow(dead_code))]
     config: ScreenConfig,
     audit: Option<AuditLogger>,
-    active: Arc<Mutex<Option<ActiveScreenSession>>>,
+    sessions: Arc<Mutex<HashMap<String, ActiveScreenSession>>>,
     active_label: Arc<Mutex<Option<String>>>,
-    active_vdd: Arc<Mutex<Option<virtual_display::VirtualDisplayGuard>>>,
+    active_vdds: Arc<Mutex<Vec<virtual_display::VirtualDisplayGuard>>>,
     next_session_seq: Arc<AtomicU64>,
 }
 
@@ -65,9 +71,9 @@ impl ScreenSubsystem {
         Self {
             config,
             audit: None,
-            active: Arc::new(Mutex::new(None)),
+            sessions: Arc::new(Mutex::new(HashMap::new())),
             active_label: Arc::new(Mutex::new(None)),
-            active_vdd: Arc::new(Mutex::new(None)),
+            active_vdds: Arc::new(Mutex::new(Vec::new())),
             next_session_seq: Arc::new(AtomicU64::new(1)),
         }
     }
@@ -85,28 +91,82 @@ impl ScreenSubsystem {
         Arc::clone(&self.active_label)
     }
 
-    /// Forces any active screen session to stop (invoked from the Windows tray "Disconnect screen").
-    pub fn disconnect_active(&self) {
-        let stop_tx = {
+    /// Returns the number of currently active screen streaming sessions.
+    #[must_use]
+    pub fn active_session_count(&self) -> usize {
+        self.sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    /// Returns the number of currently active virtual displays held by this subsystem.
+    #[must_use]
+    pub fn active_vdd_count(&self) -> usize {
+        self.active_vdds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    fn refresh_active_label(&self) {
+        let next = {
             let guard = self
-                .active
+                .sessions
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.as_ref().map(|s| s.stop_tx.clone())
+            match guard.len() {
+                0 => None,
+                1 => guard
+                    .values()
+                    .next()
+                    .map(|s| format!("{} ({})", s.peer_name, s.session_id)),
+                n => Some(format!("{n} active sessions")),
+            }
         };
-        if let Some(tx) = stop_tx {
+        let mut label = self
+            .active_label
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *label = next;
+    }
+
+    /// Forces all active screen sessions to stop (invoked from the Windows tray "Disconnect screen").
+    pub fn disconnect_active(&self) {
+        let senders: Vec<watch::Sender<bool>> = {
+            let guard = self
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.values().map(|s| s.stop_tx.clone()).collect()
+        };
+        for tx in senders {
             let _ = tx.send(true);
         }
         self.clear_virtual_display();
     }
 
-    /// Destroys any active virtual display held by this subsystem.
-    pub fn clear_virtual_display(&self) {
-        let mut slot = self
-            .active_vdd
+    /// Removes a specific virtual display by its Windows device name (e.g. `\\.\DISPLAY3`).
+    pub fn remove_virtual_display(&self, monitor_name: &str) -> bool {
+        let mut slots = self
+            .active_vdds
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *slot = None;
+        if let Some(pos) = slots.iter().position(|g| g.monitor_name == monitor_name) {
+            slots.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Destroys all active virtual displays held by this subsystem.
+    pub fn clear_virtual_display(&self) {
+        let mut slots = self
+            .active_vdds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slots.clear();
     }
 
     /// Enumerates monitors and windows on the host.
@@ -235,61 +295,41 @@ impl ScreenSubsystem {
             .unwrap_or(natmux_proto::wire::screen::ScreenSourceKind::Monitor);
         let allow_control = source_kind != natmux_proto::wire::screen::ScreenSourceKind::Window;
 
-        // Enforce single active screen session per host. If the same peer is rapidly
-        // switching monitors/reconnecting while its previous session is still unwinding,
-        // signal it to stop and wait briefly before rejecting with Busy.
-        let mut already_active = true;
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(2000);
-        loop {
-            let same_peer_stop = {
-                let mut guard = self
-                    .active
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                match guard.as_ref() {
-                    None => {
-                        *guard = Some(ActiveScreenSession {
-                            session_id: session_id.clone(),
-                            peer_id: peer_id.to_owned(),
-                            allow_control,
-                            monitor_rect: (0, 0, 1920, 1080),
-                            stop_tx: stop_tx.clone(),
-                        });
-                        already_active = false;
-                        None
-                    }
-                    Some(existing) if existing.peer_id == peer_id => Some(existing.stop_tx.clone()),
-                    Some(_) => None,
-                }
-            };
-            if !already_active {
-                break;
+        // Allow up to MAX_CONCURRENT_SCREEN_SESSIONS parallel screen streams per host.
+        let at_limit = {
+            let mut guard = self
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.len() >= MAX_CONCURRENT_SCREEN_SESSIONS {
+                true
+            } else {
+                guard.insert(
+                    session_id.clone(),
+                    ActiveScreenSession {
+                        session_id: session_id.clone(),
+                        peer_id: peer_id.to_owned(),
+                        peer_name: peer_name.to_owned(),
+                        allow_control,
+                        monitor_rect: (0, 0, 1920, 1080),
+                        stop_tx: stop_tx.clone(),
+                    },
+                );
+                false
             }
-            let Some(prev_stop) = same_peer_stop else {
-                break;
-            };
-            let _ = prev_stop.send(true);
-            if tokio::time::Instant::now() >= deadline {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
-        }
-        if already_active {
+        };
+        if at_limit {
             send_screen_rejected(
                 send,
                 ErrorCode::Busy,
-                "an active screen session is already running on this host",
+                format!(
+                    "maximum concurrent screen sessions reached ({MAX_CONCURRENT_SCREEN_SESSIONS})"
+                ),
             )
             .await?;
             return Ok(());
         }
-        {
-            let mut label = self
-                .active_label
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *label = Some(format!("{peer_name} ({session_id})"));
-        }
+        self.refresh_active_label();
 
         struct SessionCleanup<'a> {
             subsystem: &'a ScreenSubsystem,
@@ -299,23 +339,15 @@ impl ScreenSubsystem {
         }
         impl Drop for SessionCleanup<'_> {
             fn drop(&mut self) {
-                let mut guard = self
-                    .subsystem
-                    .active
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if guard
-                    .as_ref()
-                    .is_some_and(|s| s.session_id == self.session_id)
                 {
-                    *guard = None;
+                    let mut guard = self
+                        .subsystem
+                        .sessions
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.remove(&self.session_id);
                 }
-                let mut label = self
-                    .subsystem
-                    .active_label
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                *label = None;
+                self.subsystem.refresh_active_label();
                 if let Some(audit) = &self.subsystem.audit {
                     audit.record(
                         Some(&self.peer_id),
@@ -394,14 +426,12 @@ impl ScreenSubsystem {
 
         let (allow_control, monitor_rect) = {
             let guard = self
-                .active
+                .sessions
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match guard.as_ref() {
-                Some(active) if active.session_id == header.session_id => {
-                    (active.allow_control, active.monitor_rect)
-                }
-                _ => {
+            match guard.get(&header.session_id) {
+                Some(active) => (active.allow_control, active.monitor_rect),
+                None => {
                     warn!(session_id = %header.session_id, "Input stream rejected: unknown or inactive screen session");
                     let _ = recv.stop(ErrorCode::NotFound);
                     return Ok(());
@@ -428,8 +458,8 @@ impl ScreenSubsystem {
                     match frame_res {
                         Ok(Some(raw)) => {
                             let still_active = {
-                                let guard = self.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                                guard.as_ref().is_some_and(|s| s.session_id == header.session_id)
+                                let guard = self.sessions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                                guard.contains_key(&header.session_id)
                             };
                             if !still_active {
                                 break;
@@ -454,16 +484,16 @@ impl ScreenSubsystem {
         Ok(())
     }
 
-    /// Applies an unreliable `MouseRel` QUIC datagram when bound to the active controllable session.
+    /// Applies an unreliable `MouseRel` QUIC datagram when bound to an active controllable session.
     pub fn handle_mouse_rel_datagram(&self, session_id: &str, dx: i32, dy: i32) {
         let active_rect = {
             let guard = self
-                .active
+                .sessions
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard
-                .as_ref()
-                .filter(|s| s.session_id == session_id && s.allow_control)
+                .get(session_id)
+                .filter(|s| s.allow_control)
                 .map(|s| s.monitor_rect)
         };
         if let Some(monitor_rect) = active_rect {
@@ -598,7 +628,7 @@ mod win_session {
                 .unwrap_or(false)
             && super::virtual_display::probe_virtual_display().available;
 
-        let mut auto_created_vdd = false;
+        let mut auto_created_vdd_name: Option<String> = None;
         let vdd_monitor_name = if start_req.use_virtual_display || headless_auto_vdd {
             let vdd_w = if start_req.viewport_width > 0 {
                 start_req.viewport_width
@@ -616,12 +646,45 @@ mod win_session {
                 60
             };
             let make_primary = start_req.virtual_make_primary || headless_auto_vdd;
+            let requested_existing_vdd = if start_req.use_virtual_display && !headless_auto_vdd {
+                start_req.source.as_ref().and_then(|src| {
+                    super::list_sources().ok().and_then(|list| {
+                        list.monitors
+                            .into_iter()
+                            .find(|m| {
+                                m.id == src.id
+                                    && super::virtual_display::is_virtual_monitor_device(&m.name)
+                            })
+                            .map(|m| m.name)
+                    })
+                })
+            } else {
+                None
+            };
             let res: Result<Option<String>, (ErrorCode, String)> = {
-                let mut vdd_slot = subsystem
-                    .active_vdd
+                let mut vdd_slots = subsystem
+                    .active_vdds
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if vdd_slot.is_none() {
+                if let Some(existing_name) = requested_existing_vdd.and_then(|name| {
+                    vdd_slots
+                        .iter()
+                        .find(|g| {
+                            name == g.monitor_name
+                                || name.starts_with(&format!("{} ", g.monitor_name))
+                        })
+                        .map(|g| g.monitor_name.clone())
+                }) {
+                    Ok(Some(existing_name))
+                } else if vdd_slots.len() >= super::MAX_VIRTUAL_DISPLAYS {
+                    Err((
+                        ErrorCode::Busy,
+                        format!(
+                            "maximum virtual displays reached ({})",
+                            super::MAX_VIRTUAL_DISPLAYS
+                        ),
+                    ))
+                } else {
                     if headless_auto_vdd {
                         info!(
                             width = vdd_w,
@@ -637,16 +700,15 @@ mod win_session {
                         make_primary,
                     ) {
                         Ok(guard) => {
+                            let mon_name = guard.monitor_name.clone();
                             if headless_auto_vdd {
-                                auto_created_vdd = true;
+                                auto_created_vdd_name = Some(mon_name.clone());
                             }
-                            *vdd_slot = Some(guard);
-                            Ok(vdd_slot.as_ref().map(|g| g.monitor_name.clone()))
+                            vdd_slots.push(guard);
+                            Ok(Some(mon_name))
                         }
                         Err(e) => Err(e),
                     }
-                } else {
-                    Ok(vdd_slot.as_ref().map(|g| g.monitor_name.clone()))
                 }
             };
             match res {
@@ -662,19 +724,19 @@ mod win_session {
 
         struct AutoVddCleanup<'a> {
             subsystem: &'a ScreenSubsystem,
-            active: bool,
+            monitor_name: Option<String>,
         }
         impl Drop for AutoVddCleanup<'_> {
             fn drop(&mut self) {
-                if self.active {
-                    info!("cleaning up auto-created headless virtual display");
-                    self.subsystem.clear_virtual_display();
+                if let Some(name) = self.monitor_name.take() {
+                    info!(monitor = %name, "cleaning up auto-created headless virtual display");
+                    self.subsystem.remove_virtual_display(&name);
                 }
             }
         }
         let _auto_vdd_cleanup = AutoVddCleanup {
             subsystem,
-            active: auto_created_vdd,
+            monitor_name: auto_created_vdd_name,
         };
 
         let source_ref = if let Some(ref mon_name) = vdd_monitor_name {
@@ -750,12 +812,10 @@ mod win_session {
 
         {
             let mut guard = subsystem
-                .active
+                .sessions
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(active) = guard.as_mut()
-                && active.session_id == session_id
-            {
+            if let Some(active) = guard.get_mut(session_id) {
                 active.monitor_rect = monitor_rect;
             }
         }
@@ -1378,5 +1438,56 @@ mod win_session {
                 std::thread::sleep(frame_interval - elapsed);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screen_subsystem_pool_tracks_multiple_sessions_and_disconnects_all() {
+        let sub = ScreenSubsystem::new(ScreenConfig::default());
+        assert_eq!(sub.active_session_count(), 0);
+        assert_eq!(sub.active_vdd_count(), 0);
+        assert!(sub.active_label_handle().lock().unwrap().is_none());
+
+        let (tx1, rx1) = watch::channel(false);
+        let (tx2, rx2) = watch::channel(false);
+        {
+            let mut guard = sub.sessions.lock().unwrap();
+            guard.insert(
+                "scr-1".to_owned(),
+                ActiveScreenSession {
+                    session_id: "scr-1".to_owned(),
+                    peer_id: "p1".to_owned(),
+                    peer_name: "Alice".to_owned(),
+                    allow_control: true,
+                    monitor_rect: (0, 0, 1920, 1080),
+                    stop_tx: tx1,
+                },
+            );
+            guard.insert(
+                "scr-2".to_owned(),
+                ActiveScreenSession {
+                    session_id: "scr-2".to_owned(),
+                    peer_id: "p2".to_owned(),
+                    peer_name: "Bob".to_owned(),
+                    allow_control: false,
+                    monitor_rect: (1920, 0, 1920, 1080),
+                    stop_tx: tx2,
+                },
+            );
+        }
+        sub.refresh_active_label();
+        assert_eq!(sub.active_session_count(), 2);
+        assert_eq!(
+            sub.active_label_handle().lock().unwrap().as_deref(),
+            Some("2 active sessions")
+        );
+
+        sub.disconnect_active();
+        assert!(*rx1.borrow());
+        assert!(*rx2.borrow());
     }
 }
