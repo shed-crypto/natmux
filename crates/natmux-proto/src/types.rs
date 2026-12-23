@@ -375,17 +375,27 @@ pub enum Role {
     Terminal,
     /// Automation and AI-agent role (`exec`, `fs.read`, `fs.write`).
     Agent,
+    /// Read-only support/diagnostics role (`exec`, `fs.read`, `screen.view`).
+    Diagnostic,
     /// Read-only screen observation (`screen.view`).
     Viewer,
 }
 
 impl Role {
     /// All predefined roles.
-    pub const ALL: &'static [Self] = &[Self::Admin, Self::Terminal, Self::Agent, Self::Viewer];
+    pub const ALL: &'static [Self] = &[
+        Self::Admin,
+        Self::Terminal,
+        Self::Agent,
+        Self::Diagnostic,
+        Self::Viewer,
+    ];
 
     const TERMINAL_CAPS: &'static [Capability] = &[Capability::Pty, Capability::Exec];
     const AGENT_CAPS: &'static [Capability] =
         &[Capability::Exec, Capability::FsRead, Capability::FsWrite];
+    const DIAGNOSTIC_CAPS: &'static [Capability] =
+        &[Capability::Exec, Capability::FsRead, Capability::ScreenView];
     const VIEWER_CAPS: &'static [Capability] = &[Capability::ScreenView];
 
     /// Returns the static slice of capabilities granted by this role.
@@ -395,6 +405,7 @@ impl Role {
             Self::Admin => Capability::ALL,
             Self::Terminal => Self::TERMINAL_CAPS,
             Self::Agent => Self::AGENT_CAPS,
+            Self::Diagnostic => Self::DIAGNOSTIC_CAPS,
             Self::Viewer => Self::VIEWER_CAPS,
         }
     }
@@ -412,6 +423,7 @@ impl Role {
             Self::Admin => "admin",
             Self::Terminal => "terminal",
             Self::Agent => "agent",
+            Self::Diagnostic => "diagnostic",
             Self::Viewer => "viewer",
         }
     }
@@ -425,6 +437,7 @@ impl FromStr for Role {
             "admin" => Ok(Self::Admin),
             "terminal" => Ok(Self::Terminal),
             "agent" => Ok(Self::Agent),
+            "diagnostic" => Ok(Self::Diagnostic),
             "viewer" => Ok(Self::Viewer),
             other => Err(ProtoError::UnknownRole(other.to_owned())),
         }

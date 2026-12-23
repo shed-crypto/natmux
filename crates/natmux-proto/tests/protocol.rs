@@ -352,6 +352,15 @@ fn stream_types_capabilities_roles_and_error_codes_mappings() {
     );
     assert!(!Role::Agent.has_capability(Capability::Pty));
 
+    assert_eq!(
+        Role::Diagnostic.capabilities(),
+        &[Capability::Exec, Capability::FsRead, Capability::ScreenView]
+    );
+    assert!(!Role::Diagnostic.has_capability(Capability::FsWrite));
+    assert!(!Role::Diagnostic.has_capability(Capability::ScreenControl));
+    assert!(!Role::Diagnostic.has_capability(Capability::Pty));
+    assert!(!Role::Diagnostic.has_capability(Capability::HostUpgrade));
+
     assert_eq!(Role::Viewer.capabilities(), &[Capability::ScreenView]);
     assert!(!Role::Viewer.has_capability(Capability::ScreenControl));
 
@@ -515,6 +524,8 @@ fn local_ipc_requests_and_responses_roundtrip() {
     let host_pair = HostPairRequest {
         role: "terminal".to_owned(),
         ttl_secs: Some(PAIR_TTL_SECS),
+        ephemeral: true,
+        session_ttl_secs: Some(1800),
     };
     assert_eq!(host_pair.parsed_role().unwrap(), Role::Terminal);
 
