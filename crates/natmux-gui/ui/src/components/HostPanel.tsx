@@ -3,7 +3,14 @@ import QRCode from "qrcode";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
-import { api, type HostOverview, type HostTicket, type PtyOutputEvent } from "../api/tauri";
+import {
+  api,
+  type HostOverview,
+  type HostTicket,
+  type PtyOutputEvent,
+  type SupportInviteInfo,
+  type SupportSessionStatus,
+} from "../api/tauri";
 import { useI18n } from "../i18n";
 
 interface MirrorTab {
@@ -28,8 +35,17 @@ function decodeBase64Bytes(b64: string): Uint8Array {
   return bytes;
 }
 
-export function HostPanel() {
+export function HostPanel({
+  onSupportChanged,
+}: {
+  onSupportChanged?: (status: SupportSessionStatus | null) => void;
+} = {}) {
   const { t } = useI18n();
+  const [supportInput, setSupportInput] = useState("");
+  const [supportRvUrl, setSupportRvUrl] = useState("");
+  const [supportBusy, setSupportBusy] = useState(false);
+  const [supportError, setSupportError] = useState<string | null>(null);
+  const [pendingInvite, setPendingInvite] = useState<SupportInviteInfo | null>(null);
   const [overview, setOverview] = useState<HostOverview | null>(null);
   const [ticket, setTicket] = useState<HostTicket | null>(null);
   const [qrUrl, setQrUrl] = useState<string | null>(null);
@@ -205,6 +221,144 @@ export function HostPanel() {
     setQrUrl(dataUrl);
   };
 
+  const inspectSupport = async () => {
+    setSupportError(null);
+    setSupportBusy(true);
+    try {
+      const info = await api.inspectSupportCode(supportInput.trim(), supportRvUrl.trim() || undefined);
+      setPendingInvite(info);
+    } catch (e) {
+      setSupportError(String(e));
+    } finally {
+      setSupportBusy(false);
+    }
+  };
+
+  const confirmSupportJoin = async () => {
+    if (!pendingInvite) return;
+    setSupportError(null);
+    setSupportBusy(true);
+    try {
+      const status = await api.joinSupportSession(
+        supportInput.trim(),
+        supportRvUrl.trim() || undefined,
+      );
+      setPendingInvite(null);
+      setSupportInput("");
+      onSupportChanged?.(status);
+    } catch (e) {
+      setSupportError(String(e));
+    } finally {
+      setSupportBusy(false);
+    }
+  };
+
+  const supportCard = (
+    <>
+      <div className="card" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+        <strong style={{ fontSize: 12 }}>{t("support.title")}</strong>
+        <span style={{ fontSize: 11, color: "var(--muted)" }}>{t("support.hint")}</span>
+        <div className="row" style={{ flexWrap: "wrap", gap: 6 }}>
+          <input
+            className="input"
+            style={{ flex: 2, minWidth: 160 }}
+            placeholder={t("support.codePlaceholder")}
+            value={supportInput}
+            onChange={(e) => setSupportInput(e.target.value)}
+          />
+          <input
+            className="input"
+            style={{ flex: 1, minWidth: 160 }}
+            placeholder={t("support.rendezvousPlaceholder")}
+            value={supportRvUrl}
+            onChange={(e) => setSupportRvUrl(e.target.value)}
+          />
+          <button
+            className="btn primary"
+            disabled={!supportInput.trim() || supportBusy}
+            onClick={() => void inspectSupport()}
+          >
+            {supportBusy ? "..." : t("support.connectBtn")}
+          </button>
+        </div>
+        {supportError && (
+          <span style={{ fontSize: 11, color: "var(--danger, #e5534b)" }}>{supportError}</span>
+        )}
+      </div>
+
+      {pendingInvite && (
+        <div
+          style={{
+            position: "fixed",
+            inset: 0,
+            background: "rgba(0,0,0,0.6)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            zIndex: 999,
+          }}
+        >
+          <div
+            className="card"
+            style={{
+              maxWidth: 440,
+              width: "92%",
+              display: "flex",
+              flexDirection: "column",
+              gap: 10,
+              borderColor: "var(--warn)",
+            }}
+          >
+            <strong style={{ fontSize: 14 }}>{t("support.consentTitle")}</strong>
+            <div style={{ fontSize: 12, display: "flex", flexDirection: "column", gap: 4 }}>
+              <div>
+                <span style={{ color: "var(--muted)" }}>{t("support.consentLabel")}: </span>
+                <strong>{pendingInvite.label}</strong>
+              </div>
+              <div>
+                <span style={{ color: "var(--muted)" }}>{t("support.consentOperator")}: </span>
+                <span style={{ fontFamily: "monospace", wordBreak: "break-all" }}>
+                  {pendingInvite.operator_id}
+                </span>
+              </div>
+              <div>
+                <span style={{ color: "var(--muted)" }}>{t("support.consentRole")}: </span>
+                <span className="badge warn">{pendingInvite.role}</span>
+              </div>
+              <div>
+                <span style={{ color: "var(--muted)" }}>{t("support.consentTtl")}: </span>
+                <span>
+                  {pendingInvite.session_ttl_secs
+                    ? `${Math.round(pendingInvite.session_ttl_secs / 60)} min`
+                    : t("support.consentUntilClosed")}
+                </span>
+              </div>
+            </div>
+            <div className="badge warn" style={{ fontSize: 11 }}>
+              {t("support.consentTemporary")}
+            </div>
+            <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
+              <button
+                className="btn"
+                disabled={supportBusy}
+                onClick={() => setPendingInvite(null)}
+              >
+                {t("support.cancelBtn")}
+              </button>
+              <button
+                className="btn primary"
+                disabled={supportBusy}
+                onClick={() => void confirmSupportJoin()}
+              >
+                {supportBusy ? "..." : t("support.allowBtn")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
+
   if (!overview?.running) {
     return (
       <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10, maxWidth: 560 }}>
@@ -248,12 +402,14 @@ export function HostPanel() {
             {t("host.autostartOs")}
           </label>
         </div>
+        <div style={{ width: "100%", maxWidth: 620, marginTop: 12 }}>{supportCard}</div>
       </div>
     );
   }
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 10, flex: 1, minHeight: 0 }}>
+      {supportCard}
       <div className="row card" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
         <div className="row" style={{ gap: 8 }}>
           <span className="badge ok">{t("host.active")}</span>

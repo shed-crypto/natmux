@@ -211,6 +211,10 @@ fn main() {
             commands::local_pty_write,
             commands::local_pty_resize,
             commands::local_pty_detach,
+            commands::inspect_support_code,
+            commands::join_support_session,
+            commands::stop_support_session,
+            commands::support_session_status,
         ])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Destroyed = event
@@ -230,6 +234,11 @@ fn main() {
                 let state = app_handle.state::<state::GuiState>();
                 let client = state.client.clone();
                 tauri::async_runtime::block_on(async move {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(500),
+                        commands::stop_support_session_inner(&state),
+                    )
+                    .await;
                     let _ = tokio::time::timeout(
                         std::time::Duration::from_millis(500),
                         commands::stop_screen_session_inner(&state, false),
