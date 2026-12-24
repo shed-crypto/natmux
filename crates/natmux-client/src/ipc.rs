@@ -26,7 +26,7 @@ pub(crate) async fn handle_ipc_connection(core: Arc<DaemonCore>, mut stream: Ipc
         Ok(Some(frame)) => frame,
         Ok(None) => return,
         Err(err) => {
-            let _ = send_error(&mut stream, err.error_code(), err.to_string()).await;
+            let _ = send_error(&mut stream, err.error_code(), err.wire_message()).await;
             return;
         }
     };
@@ -71,7 +71,7 @@ async fn dispatch_request(
         other => {
             let resp = match execute_management_rpc(&core, other).await {
                 Ok(resp) => resp,
-                Err(err) => LocalResponse::error(err.error_code(), err.to_string()),
+                Err(err) => LocalResponse::error(err.error_code(), err.wire_message()),
             };
             let _ = write_ipc_frame(&mut stream, &LocalIpcFrame::Response(resp)).await;
             let _ = stream.shutdown().await;
@@ -241,7 +241,7 @@ async fn handle_open_stream(
     {
         Ok(opened) => opened,
         Err(err) => {
-            let _ = send_error(&mut ipc_stream, err.error_code(), err.to_string()).await;
+            let _ = send_error(&mut ipc_stream, err.error_code(), err.wire_message()).await;
             return;
         }
     };
@@ -287,7 +287,7 @@ async fn handle_open_input_stream(
     {
         Ok(pair) => pair,
         Err(err) => {
-            let _ = send_error(&mut ipc_stream, err.error_code(), err.to_string()).await;
+            let _ = send_error(&mut ipc_stream, err.error_code(), err.wire_message()).await;
             return;
         }
     };
