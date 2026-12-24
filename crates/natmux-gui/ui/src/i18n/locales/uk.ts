@@ -210,4 +210,22 @@ export const uk = {
   "files.uploaded": "Завантажено {name} ({bytes} байт)",
   "files.downloading": "Скачування {name}...",
   "files.downloaded": "Скачано {name} ({bytes} байт)",
+
+  // Reverse Support Session
+  "support.title": "Підключитись до підтримки (код заявки)",
+  "support.hint": "Введіть короткий код (напр. 482-917) або токен запрошення (natmux-sup1...) для тимчасової сесії. Нічого не зберігається на цьому ПК.",
+  "support.codePlaceholder": "482-917 або natmux-sup1...",
+  "support.rendezvousPlaceholder": "URL rendezvous-сервера (необов'язково, для коротких кодів)",
+  "support.connectBtn": "Перевірити та підключити",
+  "support.consentTitle": "Дозволити тимчасову сесію підтримки?",
+  "support.consentLabel": "Заявка",
+  "support.consentOperator": "ID оператора",
+  "support.consentRole": "Рівень доступу",
+  "support.consentTtl": "Ліміт часу",
+  "support.consentUntilClosed": "До відключення",
+  "support.consentTemporary": "Ця сесія суворо тимчасова і НЕ зберігається на цьому ПК.",
+  "support.allowBtn": "Дозволити і підключити",
+  "support.cancelBtn": "Скасувати",
+  "support.activeBanner": "Активна сесія підтримки: {label} ({role})",
+  "support.stopBtn": "Стоп / Відключити",
 } as const;

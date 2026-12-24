@@ -214,4 +214,22 @@ export const en: Record<TranslationKey, string> = {
   "files.uploaded": "Uploaded {name} ({bytes} bytes)",
   "files.downloading": "Downloading {name}...",
   "files.downloaded": "Downloaded {name} ({bytes} bytes)",
+
+  // Reverse Support Session
+  "support.title": "Connect to Support (Ticket Code)",
+  "support.hint": "Enter a short code (e.g. 482-917) or invite token (natmux-sup1...) for a temporary session. Nothing is saved to this PC.",
+  "support.codePlaceholder": "482-917 or natmux-sup1...",
+  "support.rendezvousPlaceholder": "Rendezvous URL (optional, for short codes)",
+  "support.connectBtn": "Inspect & Connect",
+  "support.consentTitle": "Allow Temporary Support Session?",
+  "support.consentLabel": "Ticket",
+  "support.consentOperator": "Operator ID",
+  "support.consentRole": "Access level",
+  "support.consentTtl": "Time limit",
+  "support.consentUntilClosed": "Until disconnected",
+  "support.consentTemporary": "This session is strictly temporary and will NOT be saved to this PC.",
+  "support.allowBtn": "Allow & Connect",
+  "support.cancelBtn": "Cancel",
+  "support.activeBanner": "Active support session: {label} ({role})",
+  "support.stopBtn": "Stop / Disconnect",
 };

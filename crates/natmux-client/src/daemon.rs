@@ -9,15 +9,21 @@ use std::time::{Duration, Instant};
 use iroh::RelayUrl;
 use natmux_net::{
     ClientState, ConfigPaths, EndpointConfig, FramedBiStream, NatmuxEndpoint, PersonalAccount,
-    init_client_state,
+    SupportInvite, compute_support_offer_tag, format_short_code, generate_short_code,
+    init_client_state, normalize_short_code,
 };
 use natmux_proto::StreamType;
-use natmux_proto::constants::{DEFAULT_UPGRADE_CONFIRM_TIMEOUT_SECS, UPGRADE_CHUNK_BYTES};
+use natmux_proto::constants::{
+    DEFAULT_SUPPORT_OFFER_TTL_SECS, DEFAULT_UPGRADE_CONFIRM_TIMEOUT_SECS, PAIR_SECRET_LEN,
+    SUPPORT_OFFER_TAG_LEN, UPGRADE_CHUNK_BYTES,
+};
 use natmux_proto::types::ErrorCode;
 use natmux_proto::wire::control::OpenAccepted;
 use natmux_proto::wire::local_ipc::{
     AccountStatusResponse, DaemonStatusResponse, ListPeersResponse, PairByPasswordRequest,
-    PairResponse, PeerConnectionStatus, SavedPeerInfo, UpgradeHostRequest, UpgradeHostResponse,
+    PairResponse, PeerConnectionStatus, SavedPeerInfo, SupportOfferCancelRequest,
+    SupportOfferConnectedResponse, SupportOfferRequest, SupportOfferResponse,
+    SupportOfferWaitRequest, UpgradeHostRequest, UpgradeHostResponse,
 };
 use natmux_proto::wire::pty::PtySessionsList;
 use natmux_proto::wire::upgrade::{
@@ -171,6 +177,7 @@ impl ClientDaemon {
             shutdown_tx: shutdown_tx.clone(),
             shutdown_rx,
             upgrade_progress: std::sync::Mutex::new(None),
+            pending_offers: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         });
 
         let task = tokio::spawn(run_daemon_loop(core, listener));
@@ -197,6 +204,22 @@ pub(crate) struct DaemonCore {
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
     upgrade_progress: std::sync::Mutex<Option<UpgradeProgressState>>,
+    pending_offers: Arc<
+        tokio::sync::Mutex<
+            std::collections::HashMap<[u8; SUPPORT_OFFER_TAG_LEN], PendingSupportOffer>,
+        >,
+    >,
+}
+
+#[derive(Debug)]
+struct PendingSupportOffer {
+    offer_id: String,
+    secret: [u8; PAIR_SECRET_LEN],
+    alias: String,
+    role: natmux_proto::Role,
+    expires_at: Instant,
+    connected_tx: watch::Sender<Option<SupportOfferConnectedResponse>>,
+    connected_rx: watch::Receiver<Option<SupportOfferConnectedResponse>>,
 }
 
 #[derive(Debug, Clone)]
@@ -347,10 +370,179 @@ impl DaemonCore {
             });
         }
 
+        for (alias, endpoint_id) in self.pool.list_ephemeral_peers().await {
+            if saved.iter().any(|s| s.name == alias) {
+                continue;
+            }
+            saved.push(SavedPeerInfo {
+                name: alias,
+                endpoint_id: endpoint_id.to_string(),
+                relay_url: None,
+                direct_addrs: Vec::new(),
+                connected: true,
+            });
+        }
+
         Ok(ListPeersResponse {
             saved,
             discovered: Vec::new(),
         })
+    }
+
+    pub(crate) async fn handle_support_offer_create(
+        &self,
+        req: &SupportOfferRequest,
+    ) -> Result<SupportOfferResponse, ClientError> {
+        let role: natmux_proto::Role = req
+            .role
+            .parse()
+            .map_err(|_| ClientError::InvalidArgument(format!("invalid role `{}`", req.role)))?;
+        let ttl_secs = if req.offer_ttl_secs == 0 {
+            DEFAULT_SUPPORT_OFFER_TTL_SECS
+        } else {
+            req.offer_ttl_secs
+        };
+        let mut secret = [0u8; PAIR_SECRET_LEN];
+        use rand::RngCore as _;
+        rand::rngs::OsRng.fill_bytes(&mut secret);
+        let offer_tag = compute_support_offer_tag(&secret);
+        let offer_id = offer_tag
+            .iter()
+            .fold(String::with_capacity(32), |mut s, b| {
+                use std::fmt::Write as _;
+                let _ = write!(s, "{b:02x}");
+                s
+            });
+        let raw_code = generate_short_code();
+        let norm_code = normalize_short_code(&raw_code)?;
+        let short_code = format_short_code(&norm_code);
+        let alias = req
+            .alias
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| format!("support-{norm_code}"), ToOwned::to_owned);
+
+        let relay_only = req.relay_only || self.state.read().await.config.relay_only;
+        let endpoint_addr = self.pool.endpoint().addr();
+        let mut relay_url = None;
+        let mut direct_addrs = Vec::new();
+        for addr in endpoint_addr.addrs {
+            match addr {
+                iroh::TransportAddr::Relay(url) if relay_url.is_none() => relay_url = Some(url),
+                iroh::TransportAddr::Ip(sock) if !relay_only && !sock.ip().is_unspecified() => {
+                    direct_addrs.push(sock);
+                }
+                _ => {}
+            }
+        }
+
+        let invite = SupportInvite {
+            operator_endpoint_id: self.pool.client_endpoint_id(),
+            relay_url,
+            direct_addrs,
+            offer_secret: secret,
+            role,
+            session_ttl_secs: req.session_ttl_secs,
+            label: req.label.clone(),
+        };
+        let invite_token = invite.encode()?;
+        let expires_at = Instant::now() + Duration::from_secs(ttl_secs);
+        let expires_at_unix_secs = std::time::SystemTime::now()
+            .checked_add(Duration::from_secs(ttl_secs))
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+
+        let (connected_tx, connected_rx) = watch::channel(None);
+        {
+            let mut offers = self.pending_offers.lock().await;
+            let now = Instant::now();
+            offers.retain(|_, o| o.expires_at > now);
+            offers.insert(
+                offer_tag,
+                PendingSupportOffer {
+                    offer_id: offer_id.clone(),
+                    secret,
+                    alias: alias.clone(),
+                    role,
+                    expires_at,
+                    connected_tx,
+                    connected_rx,
+                },
+            );
+        }
+        self.record_activity();
+        self.idle_notify.notify_one();
+
+        Ok(SupportOfferResponse {
+            offer_id,
+            short_code,
+            invite_token,
+            alias,
+            expires_at_unix_secs,
+        })
+    }
+
+    pub(crate) async fn handle_support_offer_wait(
+        &self,
+        req: &SupportOfferWaitRequest,
+    ) -> Result<SupportOfferConnectedResponse, ClientError> {
+        let (mut rx, expires_at) = {
+            let offers = self.pending_offers.lock().await;
+            let Some((_, offer)) = offers.iter().find(|(_, o)| o.offer_id == req.offer_id) else {
+                return Err(ClientError::PeerNotFound(format!(
+                    "support offer `{}` not found or already redeemed",
+                    req.offer_id
+                )));
+            };
+            if let Some(done) = offer.connected_rx.borrow().clone() {
+                return Ok(done);
+            }
+            (offer.connected_rx.clone(), offer.expires_at)
+        };
+
+        let remaining = expires_at.saturating_duration_since(Instant::now());
+        let budget = if req.timeout_secs > 0 {
+            remaining.min(Duration::from_secs(req.timeout_secs))
+        } else {
+            remaining
+        };
+        let deadline = tokio::time::Instant::now() + budget;
+        loop {
+            if let Some(done) = rx.borrow().clone() {
+                return Ok(done);
+            }
+            match tokio::time::timeout_at(deadline, rx.changed()).await {
+                Ok(Ok(())) => continue,
+                Ok(Err(_)) => {
+                    return Err(ClientError::RemoteRejected {
+                        code: ErrorCode::Unauthorized,
+                        message: "support offer was cancelled or expired".to_owned(),
+                    });
+                }
+                Err(_) => {
+                    return Err(ClientError::RemoteRejected {
+                        code: ErrorCode::NotFound,
+                        message: "timed out waiting for peer to join support offer".to_owned(),
+                    });
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn handle_support_offer_cancel(
+        &self,
+        req: &SupportOfferCancelRequest,
+    ) -> Result<(), ClientError> {
+        let mut offers = self.pending_offers.lock().await;
+        let tag = offers
+            .iter()
+            .find(|(_, o)| o.offer_id == req.offer_id)
+            .map(|(k, _)| *k);
+        if let Some(tag) = tag {
+            offers.remove(&tag);
+        }
+        Ok(())
     }
 
     pub(crate) async fn handle_pair(
@@ -889,6 +1081,15 @@ async fn run_daemon_loop(
                     }
                 }
             }
+            incoming = core.pool.endpoint().accept() => {
+                let Some(incoming) = incoming else {
+                    break;
+                };
+                let c = Arc::clone(&core);
+                clients.spawn(async move {
+                    handle_incoming_support_connection(c, incoming).await;
+                });
+            }
             Some(_) = clients.join_next(), if !clients.is_empty() => {}
         }
     }
@@ -905,15 +1106,93 @@ async fn run_daemon_loop(
     Ok(())
 }
 
+async fn handle_incoming_support_connection(
+    core: Arc<DaemonCore>,
+    incoming: iroh::endpoint::Incoming,
+) {
+    let conn = match core.pool.endpoint().finish_incoming(incoming).await {
+        Ok(c) => c,
+        Err(err) => {
+            debug!(error = %err, "incoming reverse support QUIC handshake failed");
+            return;
+        }
+    };
+    let mut uni = match tokio::time::timeout(Duration::from_secs(5), conn.accept_uni_stream()).await
+    {
+        Ok(Ok(u)) if u.stream_type() == StreamType::Support => u,
+        _ => {
+            conn.close_with_error(ErrorCode::Unauthorized, "expected support offer tag stream");
+            return;
+        }
+    };
+    let tag_bytes = match tokio::time::timeout(Duration::from_secs(5), uni.recv_raw()).await {
+        Ok(Ok(Some(raw))) if raw.payload.len() == SUPPORT_OFFER_TAG_LEN => {
+            let mut tag = [0u8; SUPPORT_OFFER_TAG_LEN];
+            tag.copy_from_slice(&raw.payload);
+            tag
+        }
+        _ => {
+            conn.close_with_error(ErrorCode::Unauthorized, "invalid support offer tag");
+            return;
+        }
+    };
+
+    let matched = {
+        let mut offers = core.pending_offers.lock().await;
+        let now = Instant::now();
+        offers.retain(|_, o| o.expires_at > now);
+        offers.get(&tag_bytes).map(|o| {
+            (
+                o.offer_id.clone(),
+                o.secret,
+                o.alias.clone(),
+                o.role,
+                o.connected_tx.clone(),
+            )
+        })
+    };
+    let Some((offer_id, secret, alias, role, connected_tx)) = matched else {
+        conn.close_with_error(ErrorCode::Unauthorized, "unknown or expired support offer");
+        return;
+    };
+
+    match core
+        .pool
+        .accept_reverse_connection(alias.clone(), conn.clone(), secret)
+        .await
+    {
+        Ok((_pooled, welcome)) => {
+            let info = SupportOfferConnectedResponse {
+                offer_id,
+                alias,
+                endpoint_id: conn.remote_id().to_string(),
+                host_name: welcome.host_name,
+                role: role.as_str().to_owned(),
+                caps: welcome.caps,
+            };
+            let _ = connected_tx.send(Some(info));
+            core.pending_offers.lock().await.remove(&tag_bytes);
+            core.record_activity();
+        }
+        Err(err) => {
+            debug!(error = %err, "reverse support handshake failed");
+            conn.close_with_error(ErrorCode::Unauthorized, "reverse support handshake failed");
+        }
+    }
+}
+
 async fn run_idle_monitor(core: Arc<DaemonCore>) {
     let mut shutdown_rx = core.subscribe_shutdown();
     loop {
         if *shutdown_rx.borrow() {
             break;
         }
-        if core.active_count.load(Ordering::Acquire) > 0 {
+        if core.active_count.load(Ordering::Acquire) > 0
+            || !core.pending_offers.lock().await.is_empty()
+        {
             tokio::select! {
                 _ = core.idle_notify.notified() => continue,
+                _ = tokio::time::sleep(Duration::from_secs(5)) => continue,
                 _ = shutdown_rx.changed() => break,
             }
         }

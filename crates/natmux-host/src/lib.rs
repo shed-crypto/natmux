@@ -35,12 +35,13 @@ pub use fs::{FsPeerPolicy, FsSubsystem};
 pub use ipc::{
     HostIpcContext, HostIpcEndpoint, HostIpcServer, LocalAttachedPtyStream, host_attach_pty,
     host_clear_password, host_ipc_endpoint, host_is_running, host_list_sessions, host_pair,
-    host_pair_with_options, host_peers_list, host_pending_confirmations, host_pty_events, host_respond_confirmation,
-    host_revoke_peer, host_set_password, host_set_peer_role, host_stop, send_host_request,
+    host_pair_with_options, host_peers_list, host_pending_confirmations, host_pty_events,
+    host_respond_confirmation, host_revoke_peer, host_set_password, host_set_peer_role, host_stop,
+    send_host_request,
 };
 pub use process_tree::{ProcessTreeGuard, is_process_alive, wait_until_process_exits};
 pub use pty::{PtySession, PtySessionRegistry, PtySubsystem};
-pub use runtime::{HostRuntime, HostShutdownHandle};
+pub use runtime::{HostRuntime, HostShutdownHandle, run_reverse_support};
 pub use screen::ScreenSubsystem;
 pub use service::{
     SERVICE_DISPLAY_NAME, SERVICE_NAME, ServiceStatusInfo, default_service_config_dir,

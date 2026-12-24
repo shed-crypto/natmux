@@ -73,9 +73,22 @@ impl PairingManager {
         ephemeral: bool,
         session_ttl: Option<Duration>,
     ) -> CreatedPairing {
-        let ttl = ttl.unwrap_or_else(|| Duration::from_secs(PAIR_TTL_SECS));
         let mut secret = [0u8; PAIR_SECRET_LEN];
         OsRng.fill_bytes(&mut secret);
+        self.create_fixed_ticket_with_options(secret, role, ttl, ephemeral, session_ttl)
+    }
+
+    /// Registers a caller-supplied 128-bit pairing secret (used for reverse support offers)
+    /// so it reuses the same constant-time verification, TTL, and single-use burn rules.
+    pub fn create_fixed_ticket_with_options(
+        &self,
+        secret: [u8; PAIR_SECRET_LEN],
+        role: Role,
+        ttl: Option<Duration>,
+        ephemeral: bool,
+        session_ttl: Option<Duration>,
+    ) -> CreatedPairing {
+        let ttl = ttl.unwrap_or_else(|| Duration::from_secs(PAIR_TTL_SECS));
 
         let now_instant = Instant::now();
         let expires_at = now_instant + ttl;

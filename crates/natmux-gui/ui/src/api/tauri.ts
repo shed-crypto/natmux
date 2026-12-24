@@ -179,6 +179,22 @@ export interface HostTicket {
   role: string;
 }
 
+export interface SupportInviteInfo {
+  operator_id: string;
+  role: string;
+  label: string;
+  session_ttl_secs: number | null;
+  invite_token: string;
+}
+
+export interface SupportSessionStatus {
+  active: boolean;
+  label: string;
+  operator_id: string;
+  role: string;
+  session_ttl_secs: number | null;
+}
+
 export const api = {
   listPeers: (includeLan: boolean) => invoke<PeersList>("list_peers", { includeLan }),
   peerStatus: (targetHost: string) => invoke<PeerStatus>("peer_status", { targetHost }),
@@ -350,6 +366,21 @@ export const api = {
   localPtyResize: (sessionId: string, cols: number, rows: number) =>
     invoke<void>("local_pty_resize", { sessionId, cols, rows }),
   localPtyDetach: (sessionId: string) => invoke<void>("local_pty_detach", { sessionId }),
+
+  inspectSupportCode: (codeOrInvite: string, rendezvousUrl?: string) =>
+    invoke<SupportInviteInfo>("inspect_support_code", {
+      codeOrInvite,
+      rendezvousUrl: rendezvousUrl || null,
+    }),
+  joinSupportSession: (codeOrInvite: string, rendezvousUrl?: string) =>
+    invoke<SupportSessionStatus>("join_support_session", {
+      codeOrInvite,
+      rendezvousUrl: rendezvousUrl || null,
+    }),
+  stopSupportSession: () => invoke<void>("stop_support_session"),
+  supportSessionStatus: () => invoke<SupportSessionStatus | null>("support_session_status"),
+  onSupportSessionEnded: (cb: (reason: string) => void): Promise<UnlistenFn> =>
+    listen<string>("support-session-ended", (e) => cb(e.payload)),
 
   onScreenEvent: (cb: (ev: ScreenEvent) => void): Promise<UnlistenFn> =>
     listen<ScreenEvent>("screen-event", (e) => cb(e.payload)),

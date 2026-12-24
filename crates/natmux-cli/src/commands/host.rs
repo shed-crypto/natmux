@@ -8,10 +8,9 @@ use bytes::Bytes;
 use natmux_host::{
     ApplyUpgradeArgs, AutostartSpec, AutostartTarget, HostRuntime, LocalAttachedPtyStream,
     default_service_config_dir, disable_autostart, enable_autostart, host_attach_pty,
-    host_clear_password, host_peers_list, host_pending_confirmations,
-    host_respond_confirmation, host_revoke_peer, host_set_password, host_set_peer_role, host_stop,
-    install_service, query_service_status, run_apply_upgrade, run_service_main, spawn_background,
-    uninstall_service,
+    host_clear_password, host_peers_list, host_pending_confirmations, host_respond_confirmation,
+    host_revoke_peer, host_set_password, host_set_peer_role, host_stop, install_service,
+    query_service_status, run_apply_upgrade, run_service_main, spawn_background, uninstall_service,
 };
 use natmux_net::{EndpointConfig, init_host_state, parse_duration, render_qr_compact};
 use natmux_proto::constants::{MAX_PTY_FRAME, PAIR_TTL_SECS};

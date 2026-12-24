@@ -12,6 +12,18 @@ pub const TICKET_PREFIX: &str = "natmux1";
 /// Human-readable prefix for exported personal account master tokens.
 pub const ACCOUNT_TOKEN_PREFIX: &str = "natmux-acc1";
 
+/// Human-readable prefix for serialized reverse support invite tokens.
+pub const SUPPORT_INVITE_PREFIX: &str = "natmux-sup1";
+
+/// Default lifetime in seconds for an unredeemed reverse support offer (2 hours).
+pub const DEFAULT_SUPPORT_OFFER_TTL_SECS: u64 = 7200;
+
+/// Default maximum session duration in seconds for a reverse support session (1 hour).
+pub const DEFAULT_SUPPORT_SESSION_TTL_SECS: u64 = 3600;
+
+/// Length in bytes of the opaque support offer routing tag derived from `offer_secret`.
+pub const SUPPORT_OFFER_TAG_LEN: usize = 16;
+
 /// Default UDP port on which `natmux host` listens for direct QUIC connections.
 pub const DEFAULT_LISTEN_PORT: u16 = 47800;
 

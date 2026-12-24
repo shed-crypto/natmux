@@ -1,5 +1,11 @@
 import { useEffect, useRef, useState } from "react";
-import { api, type AccountStatus, type PeerStatus, type PeersList } from "./api/tauri";
+import {
+  api,
+  type AccountStatus,
+  type PeerStatus,
+  type PeersList,
+  type SupportSessionStatus,
+} from "./api/tauri";
 import { ScreenViewer } from "./components/ScreenViewer";
 import { TerminalTabs } from "./components/TerminalTabs";
 import { FileManager } from "./components/FileManager";
@@ -373,7 +379,16 @@ function MainLauncherWindow({ theme, toggleTheme }: { theme: ThemeMode; toggleTh
   const [copiedField, setCopiedField] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [daemonDisconnected, setDaemonDisconnected] = useState(false);
+  const [supportStatus, setSupportStatus] = useState<SupportSessionStatus | null>(null);
   const daemonFailCountRef = useRef(0);
+
+  useEffect(() => {
+    void api.supportSessionStatus().then(setSupportStatus).catch(() => {});
+    const unlisten = api.onSupportSessionEnded(() => setSupportStatus(null));
+    return () => {
+      void unlisten.then((u) => u());
+    };
+  }, []);
 
   const copyText = (field: string, value: string | null | undefined) => {
     if (!value) return;
@@ -520,6 +535,44 @@ function MainLauncherWindow({ theme, toggleTheme }: { theme: ThemeMode; toggleTh
 
       <main className="main-area">
         <div className="content">
+          {supportStatus?.active && (
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 10,
+                padding: "8px 12px",
+                borderRadius: 6,
+                background: "#b42318",
+                color: "#ffffff",
+                fontWeight: 600,
+                fontSize: 12,
+              }}
+            >
+              <span>
+                {t("support.activeBanner", {
+                  label: supportStatus.label,
+                  role: supportStatus.role,
+                })}
+              </span>
+              <button
+                className="btn"
+                style={{
+                  background: "#ffffff",
+                  color: "#b42318",
+                  borderColor: "#ffffff",
+                  fontWeight: 700,
+                }}
+                onClick={async () => {
+                  await api.stopSupportSession();
+                  setSupportStatus(null);
+                }}
+              >
+                {t("support.stopBtn")}
+              </button>
+            </div>
+          )}
           {daemonDisconnected && (
             <div className="badge warn" style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
               <span>{t("app.daemonDisconnected")}</span>
@@ -535,7 +588,7 @@ function MainLauncherWindow({ theme, toggleTheme }: { theme: ThemeMode; toggleTh
           )}
 
           {section === "local_host" ? (
-            <HostPanel />
+            <HostPanel onSupportChanged={setSupportStatus} />
           ) : section === "account" ? (
             <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10, maxWidth: 560 }}>
               <strong>{t("account.title")}</strong>

@@ -2315,3 +2315,141 @@ pub async fn install_remote_virtual_display(
     }
     Ok(out.trim().to_owned())
 }
+
+#[derive(Debug, Serialize)]
+pub struct SupportInviteDto {
+    pub operator_id: String,
+    pub role: String,
+    pub label: String,
+    pub session_ttl_secs: Option<u64>,
+    pub invite_token: String,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct SupportStatusDto {
+    pub active: bool,
+    pub label: String,
+    pub operator_id: String,
+    pub role: String,
+    pub session_ttl_secs: Option<u64>,
+}
+
+#[tauri::command]
+pub async fn inspect_support_code(
+    code_or_invite: String,
+    rendezvous_url: Option<String>,
+) -> Result<SupportInviteDto, String> {
+    let raw = code_or_invite.trim();
+    if raw.is_empty() {
+        return Err("Support code or invite token is empty".to_owned());
+    }
+    let invite_token = if natmux_net::is_short_code(raw) {
+        let rv = rendezvous_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Short code requires a rendezvous server URL".to_owned())?;
+        let bytes = natmux_net::rendezvous_get(rv, raw, true)
+            .await
+            .map_err(err_str)?;
+        String::from_utf8(bytes)
+            .map_err(|_| "Rendezvous returned invalid UTF-8 invite".to_owned())?
+    } else {
+        raw.to_owned()
+    };
+    let invite = natmux_net::SupportInvite::decode(&invite_token).map_err(err_str)?;
+    Ok(SupportInviteDto {
+        operator_id: invite.operator_endpoint_id.to_string(),
+        role: invite.role.as_str().to_owned(),
+        label: invite.label,
+        session_ttl_secs: invite.session_ttl_secs,
+        invite_token,
+    })
+}
+
+#[tauri::command]
+pub async fn join_support_session(
+    app: AppHandle,
+    state: State<'_, GuiState>,
+    code_or_invite: String,
+    rendezvous_url: Option<String>,
+) -> Result<SupportStatusDto, String> {
+    stop_support_session_inner(&state).await;
+    let raw = code_or_invite.trim();
+    let invite_token = if natmux_net::is_short_code(raw) {
+        let rv = rendezvous_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Short code requires a rendezvous server URL".to_owned())?;
+        let bytes = natmux_net::rendezvous_get(rv, raw, false)
+            .await
+            .map_err(err_str)?;
+        String::from_utf8(bytes)
+            .map_err(|_| "Rendezvous returned invalid UTF-8 invite".to_owned())?
+    } else {
+        raw.to_owned()
+    };
+    let invite = natmux_net::SupportInvite::decode(&invite_token).map_err(err_str)?;
+    let status = SupportStatusDto {
+        active: true,
+        label: invite.label.clone(),
+        operator_id: invite.operator_endpoint_id.to_string(),
+        role: invite.role.as_str().to_owned(),
+        session_ttl_secs: invite.session_ttl_secs,
+    };
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    *state.active_support.lock().await = Some(crate::state::ActiveSupportSession {
+        shutdown_tx: shutdown_tx.clone(),
+        label: status.label.clone(),
+        operator_id: status.operator_id.clone(),
+        role: status.role.clone(),
+        session_ttl_secs: status.session_ttl_secs,
+    });
+    let paths = state.paths.clone();
+    let app_handle = app.clone();
+    tokio::spawn(async move {
+        let res = natmux_host::run_reverse_support(&paths, &invite, false, shutdown_rx).await;
+        let gui_state = app_handle.state::<GuiState>();
+        let mut guard = gui_state.active_support.lock().await;
+        if guard
+            .as_ref()
+            .is_some_and(|s| s.shutdown_tx.same_channel(&shutdown_tx))
+        {
+            *guard = None;
+        }
+        drop(guard);
+        let reason = match res {
+            Ok(()) => "closed".to_owned(),
+            Err(e) => e.to_string(),
+        };
+        let _ = app_handle.emit("support-session-ended", reason);
+    });
+    Ok(status)
+}
+
+pub(crate) async fn stop_support_session_inner(state: &GuiState) {
+    if let Some(session) = state.active_support.lock().await.take() {
+        let _ = session.shutdown_tx.send(true);
+    }
+}
+
+#[tauri::command]
+pub async fn stop_support_session(state: State<'_, GuiState>) -> Result<(), String> {
+    stop_support_session_inner(&state).await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn support_session_status(
+    state: State<'_, GuiState>,
+) -> Result<Option<SupportStatusDto>, String> {
+    let guard = state.active_support.lock().await;
+    Ok(guard.as_ref().map(|s| SupportStatusDto {
+        active: true,
+        label: s.label.clone(),
+        operator_id: s.operator_id.clone(),
+        role: s.role.clone(),
+        session_ttl_secs: s.session_ttl_secs,
+    }))
+}

@@ -40,6 +40,8 @@ pub enum StreamType {
     Audio = 9,
     /// Bidirectional remote host self-upgrade stream (v0.4).
     Upgrade = 10,
+    /// Unidirectional reverse support offer routing stream (v0.6).
+    Support = 11,
 }
 
 impl StreamType {
@@ -55,6 +57,7 @@ impl StreamType {
         Self::Input,
         Self::Audio,
         Self::Upgrade,
+        Self::Support,
     ];
 
     /// Returns the wire byte identifier for this stream type.
@@ -77,6 +80,7 @@ impl StreamType {
             Self::Input => "input",
             Self::Audio => "audio",
             Self::Upgrade => "upgrade",
+            Self::Support => "support",
         }
     }
 
@@ -96,6 +100,7 @@ impl StreamType {
             Self::Fs => Some(PRIORITY_FS),
             Self::Audio => None,
             Self::Upgrade => Some(PRIORITY_UPGRADE),
+            Self::Support => Some(PRIORITY_CONTROL),
         }
     }
 
@@ -103,7 +108,9 @@ impl StreamType {
     #[must_use]
     pub const fn max_frame_size(self) -> usize {
         match self {
-            Self::Control | Self::Exec | Self::Input | Self::Audio => MAX_CONTROL_FRAME,
+            Self::Control | Self::Exec | Self::Input | Self::Audio | Self::Support => {
+                MAX_CONTROL_FRAME
+            }
             Self::Pty => MAX_PTY_FRAME,
             Self::Fs => MAX_FS_CHUNK,
             Self::Screen => MAX_SCREEN_FRAME,
@@ -120,7 +127,7 @@ impl StreamType {
     #[must_use]
     pub const fn required_capability(self) -> Option<Capability> {
         match self {
-            Self::Control | Self::Fs => None,
+            Self::Control | Self::Fs | Self::Support => None,
             Self::Pty => Some(Capability::Pty),
             Self::Exec => Some(Capability::Exec),
             Self::Screen | Self::Video => Some(Capability::ScreenView),
@@ -153,6 +160,7 @@ impl TryFrom<u8> for StreamType {
             8 => Ok(Self::Input),
             9 => Ok(Self::Audio),
             10 => Ok(Self::Upgrade),
+            11 => Ok(Self::Support),
             other => Err(ProtoError::UnknownStreamType(other)),
         }
     }

@@ -267,7 +267,7 @@ fn unknown_protobuf_fields_and_future_variants_are_tolerated() {
     );
 
     // Unknown stream type bytes and frame tags return typed errors.
-    for invalid in [0u8, 11, 255] {
+    for invalid in [0u8, 12, 255] {
         assert_eq!(
             StreamType::try_from(invalid).unwrap_err(),
             ProtoError::UnknownStreamType(invalid)

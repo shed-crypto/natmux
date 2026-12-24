@@ -27,6 +27,20 @@ pub struct ActiveClipboardSync {
     pub next_seq: u64,
 }
 
+/// Active temporary reverse-support session initiated by this PC.
+pub struct ActiveSupportSession {
+    /// Shutdown signal cancelling the outbound reverse-support session immediately.
+    pub shutdown_tx: tokio::sync::watch::Sender<bool>,
+    /// Human-readable ticket label shown in the red active-session banner.
+    pub label: String,
+    /// Remote operator Ed25519 endpoint ID.
+    pub operator_id: String,
+    /// Role granted to the operator for this ephemeral session.
+    pub role: String,
+    /// Optional session TTL in seconds.
+    pub session_ttl_secs: Option<u64>,
+}
+
 /// Shared Tauri state injected across all `#[tauri::command]` handlers.
 pub struct GuiState {
     /// Resolved configuration paths (`NATMUX_CONFIG_DIR` or platform default).
@@ -45,6 +59,8 @@ pub struct GuiState {
     pub active_audio: Mutex<Option<mpsc::Sender<AudioFrame>>>,
     /// Active clipboard synchronization stream.
     pub active_clipboard: Mutex<Option<ActiveClipboardSync>>,
+    /// Active temporary reverse-support session initiated by this PC.
+    pub active_support: Mutex<Option<ActiveSupportSession>>,
     /// Last clipboard hash received from the remote host (echo suppression).
     pub last_remote_clip_hash: StdMutex<Option<[u8; 32]>>,
     /// Generation counter to cancel stale clipboard polling tasks.
@@ -96,6 +112,7 @@ impl GuiState {
             active_screen: Mutex::new(None),
             active_audio: Mutex::new(None),
             active_clipboard: Mutex::new(None),
+            active_support: Mutex::new(None),
             last_remote_clip_hash: StdMutex::new(None),
             clipboard_gen: AtomicU64::new(0),
             screen_gen: AtomicU64::new(0),
