@@ -128,6 +128,7 @@ pub struct ConnectionPool {
     client_name: String,
     connect_timeout: Duration,
     conns: Arc<RwLock<HashMap<EndpointId, Arc<PooledHostConn>>>>,
+    ephemeral_aliases: Arc<RwLock<HashMap<String, EndpointId>>>,
     connect_locks: Arc<Mutex<HashMap<EndpointId, Arc<Mutex<()>>>>>,
 }
 
@@ -153,6 +154,7 @@ impl ConnectionPool {
             client_name: client_name.into(),
             connect_timeout,
             conns: Arc::new(RwLock::new(HashMap::new())),
+            ephemeral_aliases: Arc::new(RwLock::new(HashMap::new())),
             connect_locks: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -205,6 +207,19 @@ impl ConnectionPool {
         if let Some((alias, peer)) = state.peers.get(target_host) {
             return Ok((Some(alias.to_owned()), peer.clone()));
         }
+        drop(state);
+        if let Some(endpoint_id) = self.ephemeral_aliases.read().await.get(target_host).copied() {
+            return Ok((
+                Some(target_host.to_owned()),
+                SavedPeer {
+                    endpoint_id,
+                    relay_url: None,
+                    direct_addrs: Vec::new(),
+                    updated_at_unix_secs: None,
+                    account_synced: false,
+                },
+            ));
+        }
         if let Ok(endpoint_id) = target_host.parse::<EndpointId>() {
             return Ok((
                 None,
@@ -218,6 +233,63 @@ impl ConnectionPool {
             ));
         }
         Err(ClientError::PeerNotFound(target_host.to_owned()))
+    }
+
+    /// Returns active ephemeral reverse-support peer aliases and their endpoint IDs.
+    pub async fn list_ephemeral_peers(&self) -> Vec<(String, EndpointId)> {
+        let entries: Vec<(String, EndpointId)> = self
+            .ephemeral_aliases
+            .read()
+            .await
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        let mut live = Vec::with_capacity(entries.len());
+        for (alias, id) in entries {
+            if self.is_connected(&id).await {
+                live.push((alias, id));
+            }
+        }
+        live
+    }
+
+    /// Completes the client-side `Hello`/`Welcome` handshake over an inbound reverse-support
+    /// QUIC connection and registers it under a transient in-memory alias (never persisted).
+    pub async fn accept_reverse_connection(
+        &self,
+        alias: String,
+        conn: NatmuxConnection,
+        offer_secret: [u8; natmux_proto::constants::PAIR_SECRET_LEN],
+    ) -> Result<(Arc<PooledHostConn>, Welcome), ClientError> {
+        let endpoint_id = conn.remote_id();
+        let outcome = client_handshake_with_options(
+            &conn,
+            &self.client_name,
+            Vec::new(),
+            ClientHandshakeOptions {
+                pair_secret: Some(offer_secret),
+                ..Default::default()
+            },
+            self.connect_timeout,
+        )
+        .await?;
+        let welcome = outcome.welcome.clone();
+        let pooled = self
+            .store_connection(conn.clone(), outcome.welcome, outcome.control_stream)
+            .await;
+        self.ephemeral_aliases
+            .write()
+            .await
+            .insert(alias.clone(), endpoint_id);
+        let aliases = Arc::clone(&self.ephemeral_aliases);
+        tokio::spawn(async move {
+            let _ = conn.closed().await;
+            let mut guard = aliases.write().await;
+            if guard.get(&alias) == Some(&endpoint_id) {
+                guard.remove(&alias);
+            }
+        });
+        Ok((pooled, welcome))
     }
 
     /// Returns a live pooled connection for `peer`, transparently dialing and handshaking if needed.

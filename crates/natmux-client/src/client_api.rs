@@ -13,7 +13,9 @@ use natmux_proto::wire::local_ipc::{
     ListPeersResponse, LocalIpcFrame, LocalRequest, LocalResponse, OpenStreamRequest,
     PairByPasswordRequest, PairRequest, PairResponse, RemoteSessionsListRequest, RenameRequest,
     SetAddrRequest, ShutdownRequest, StatusRequest, StreamOpenedResponse, SubscribeVideoRequest,
-    UpgradeHostRequest, UpgradeHostResponse, VideoBridgeResponse, local_request, local_response,
+    SupportOfferCancelRequest, SupportOfferConnectedResponse, SupportOfferRequest,
+    SupportOfferResponse, SupportOfferWaitRequest, UpgradeHostRequest, UpgradeHostResponse,
+    VideoBridgeResponse, local_request, local_response,
 };
 use natmux_proto::wire::pty::PtySessionsList;
 use natmux_proto::wire::screen::{
@@ -271,6 +273,46 @@ impl DaemonClient {
             local_response::Kind::UpgradeHost(resp) => Ok(resp),
             other => Err(unexpected_kind("UpgradeHost", &other)),
         }
+    }
+
+    /// Creates a pending reverse support offer on the client daemon.
+    pub async fn support_offer_create(
+        &self,
+        req: SupportOfferRequest,
+    ) -> Result<SupportOfferResponse, ClientError> {
+        let local_req = LocalRequest::new(local_request::Kind::SupportOfferCreate(req));
+        match self.rpc(local_req).await? {
+            local_response::Kind::SupportOffer(resp) => Ok(resp),
+            other => Err(unexpected_kind("SupportOffer", &other)),
+        }
+    }
+
+    /// Waits for a remote peer to redeem a pending reverse support offer.
+    pub async fn support_offer_wait(
+        &self,
+        offer_id: &str,
+        timeout_secs: u64,
+    ) -> Result<SupportOfferConnectedResponse, ClientError> {
+        let local_req = LocalRequest::new(local_request::Kind::SupportOfferWait(
+            SupportOfferWaitRequest {
+                offer_id: offer_id.to_owned(),
+                timeout_secs,
+            },
+        ));
+        match self.rpc(local_req).await? {
+            local_response::Kind::SupportOfferConnected(resp) => Ok(resp),
+            other => Err(unexpected_kind("SupportOfferConnected", &other)),
+        }
+    }
+
+    /// Cancels an unredeemed reverse support offer on the client daemon.
+    pub async fn support_offer_cancel(&self, offer_id: &str) -> Result<(), ClientError> {
+        let local_req = LocalRequest::new(local_request::Kind::SupportOfferCancel(
+            SupportOfferCancelRequest {
+                offer_id: offer_id.to_owned(),
+            },
+        ));
+        expect_ok(self.rpc(local_req).await?)
     }
 
     /// Opens a proxied bidirectional `Screen` control stream to `target_host`.
@@ -660,6 +702,8 @@ fn unexpected_kind(expected: &str, actual: &local_response::Kind) -> ClientError
         local_response::Kind::HostPtyEvents(_) => "HostPtyEvents",
         local_response::Kind::UpgradeHost(_) => "UpgradeHost",
         local_response::Kind::HostUpgradeStatus(_) => "HostUpgradeStatus",
+        local_response::Kind::SupportOffer(_) => "SupportOffer",
+        local_response::Kind::SupportOfferConnected(_) => "SupportOfferConnected",
     };
     ClientError::UnexpectedIpcResponse(format!(
         "expected `{expected}` response, got `{actual_name}`"

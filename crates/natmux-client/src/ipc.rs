@@ -183,6 +183,20 @@ async fn execute_management_rpc(
             let resp = core.upgrade_host(&req).await?;
             Ok(LocalResponse::new(local_response::Kind::UpgradeHost(resp)))
         }
+        local_request::Kind::SupportOfferCreate(req) => {
+            let resp = core.handle_support_offer_create(&req).await?;
+            Ok(LocalResponse::new(local_response::Kind::SupportOffer(resp)))
+        }
+        local_request::Kind::SupportOfferWait(req) => {
+            let resp = core.handle_support_offer_wait(&req).await?;
+            Ok(LocalResponse::new(
+                local_response::Kind::SupportOfferConnected(resp),
+            ))
+        }
+        local_request::Kind::SupportOfferCancel(req) => {
+            core.handle_support_offer_cancel(&req).await?;
+            Ok(LocalResponse::ok(Some("support offer cancelled".to_owned())))
+        }
         local_request::Kind::HostPendingConfirmations(_)
         | local_request::Kind::HostRespondConfirmation(_)
         | local_request::Kind::HostPtyEvents(_)

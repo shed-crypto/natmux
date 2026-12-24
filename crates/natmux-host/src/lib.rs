@@ -40,7 +40,7 @@ pub use ipc::{
 };
 pub use process_tree::{ProcessTreeGuard, is_process_alive, wait_until_process_exits};
 pub use pty::{PtySession, PtySessionRegistry, PtySubsystem};
-pub use runtime::{HostRuntime, HostShutdownHandle};
+pub use runtime::{HostRuntime, HostShutdownHandle, run_reverse_support};
 pub use screen::ScreenSubsystem;
 pub use service::{
     SERVICE_DISPLAY_NAME, SERVICE_NAME, ServiceStatusInfo, default_service_config_dir,
