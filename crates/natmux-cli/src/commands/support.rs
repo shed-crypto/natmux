@@ -212,10 +212,9 @@ async fn run_join(ctx: &Context, args: SupportJoinArgs) -> Result<i32, CliError>
                 )
             })?;
         let bytes = rendezvous_get(&rv_url, raw, false).await?;
-        String::from_utf8(bytes)
-            .map_err(|_| {
-                CliError::InvalidArgument("rendezvous returned invalid UTF-8 invite".to_owned())
-            })?
+        String::from_utf8(bytes).map_err(|_| {
+            CliError::InvalidArgument("rendezvous returned invalid UTF-8 invite".to_owned())
+        })?
     } else {
         raw.to_owned()
     };

@@ -208,7 +208,13 @@ impl ConnectionPool {
             return Ok((Some(alias.to_owned()), peer.clone()));
         }
         drop(state);
-        if let Some(endpoint_id) = self.ephemeral_aliases.read().await.get(target_host).copied() {
+        if let Some(endpoint_id) = self
+            .ephemeral_aliases
+            .read()
+            .await
+            .get(target_host)
+            .copied()
+        {
             return Ok((
                 Some(target_host.to_owned()),
                 SavedPeer {

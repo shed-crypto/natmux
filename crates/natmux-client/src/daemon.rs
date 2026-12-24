@@ -204,7 +204,11 @@ pub(crate) struct DaemonCore {
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
     upgrade_progress: std::sync::Mutex<Option<UpgradeProgressState>>,
-    pending_offers: Arc<tokio::sync::Mutex<std::collections::HashMap<[u8; SUPPORT_OFFER_TAG_LEN], PendingSupportOffer>>>,
+    pending_offers: Arc<
+        tokio::sync::Mutex<
+            std::collections::HashMap<[u8; SUPPORT_OFFER_TAG_LEN], PendingSupportOffer>,
+        >,
+    >,
 }
 
 #[derive(Debug)]
@@ -402,11 +406,13 @@ impl DaemonCore {
         use rand::RngCore as _;
         rand::rngs::OsRng.fill_bytes(&mut secret);
         let offer_tag = compute_support_offer_tag(&secret);
-        let offer_id = offer_tag.iter().fold(String::with_capacity(32), |mut s, b| {
-            use std::fmt::Write as _;
-            let _ = write!(s, "{b:02x}");
-            s
-        });
+        let offer_id = offer_tag
+            .iter()
+            .fold(String::with_capacity(32), |mut s, b| {
+                use std::fmt::Write as _;
+                let _ = write!(s, "{b:02x}");
+                s
+            });
         let raw_code = generate_short_code();
         let norm_code = normalize_short_code(&raw_code)?;
         let short_code = format_short_code(&norm_code);
@@ -1111,8 +1117,7 @@ async fn handle_incoming_support_connection(
             return;
         }
     };
-    let mut uni = match tokio::time::timeout(Duration::from_secs(5), conn.accept_uni_stream())
-        .await
+    let mut uni = match tokio::time::timeout(Duration::from_secs(5), conn.accept_uni_stream()).await
     {
         Ok(Ok(u)) if u.stream_type() == StreamType::Support => u,
         _ => {

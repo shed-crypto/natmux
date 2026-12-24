@@ -195,7 +195,9 @@ async fn execute_management_rpc(
         }
         local_request::Kind::SupportOfferCancel(req) => {
             core.handle_support_offer_cancel(&req).await?;
-            Ok(LocalResponse::ok(Some("support offer cancelled".to_owned())))
+            Ok(LocalResponse::ok(Some(
+                "support offer cancelled".to_owned(),
+            )))
         }
         local_request::Kind::HostPendingConfirmations(_)
         | local_request::Kind::HostRespondConfirmation(_)

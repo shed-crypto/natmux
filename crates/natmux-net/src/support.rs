@@ -260,7 +260,9 @@ impl SupportInvite {
 
 /// Derives the 16-byte opaque offer routing tag from a 128-bit `offer_secret`.
 #[must_use]
-pub fn compute_support_offer_tag(offer_secret: &[u8; PAIR_SECRET_LEN]) -> [u8; SUPPORT_OFFER_TAG_LEN] {
+pub fn compute_support_offer_tag(
+    offer_secret: &[u8; PAIR_SECRET_LEN],
+) -> [u8; SUPPORT_OFFER_TAG_LEN] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"natmux-support-offer-tag-v1");
     hasher.update(offer_secret);
@@ -678,7 +680,9 @@ fn parse_http_base_url(base_url: &str) -> Result<(String, String), NetError> {
         None => (rest.to_owned(), String::new()),
     };
     if host_port.is_empty() {
-        return Err(NetError::InvalidTicket("missing rendezvous host".to_owned()));
+        return Err(NetError::InvalidTicket(
+            "missing rendezvous host".to_owned(),
+        ));
     }
     Ok((host_port, prefix))
 }
