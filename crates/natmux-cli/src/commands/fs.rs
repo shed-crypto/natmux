@@ -1,14 +1,19 @@
 //! Remote file transfer (`natmux cp`) and directory listing (`natmux ls`) commands.
 
+use std::io::{IsTerminal, Write};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use natmux_client::{CopyOptions, cp_download, cp_upload, remote_ls};
+use natmux_client::{
+    CopyOptions, ProgressCallback, cp_download_with_progress, cp_upload_with_progress, remote_ls,
+};
 use serde::Serialize;
 
 use crate::cli::{CpArgs, LsArgs};
 use crate::context::Context;
 use crate::error::CliError;
-use crate::output::emit;
+use crate::output::{OutputFormat, emit};
 
 #[derive(Debug, Serialize)]
 struct CpJsonReport {
@@ -58,6 +63,69 @@ pub fn parse_remote_spec(spec: &str) -> Option<(&str, &str)> {
     Some((host, remote_path))
 }
 
+/// Normalizes Windows-style backslash separators (`\`) to canonical forward slashes (`/`).
+#[must_use]
+pub fn normalize_remote_path(path: &str) -> String {
+    path.replace('\\', "/")
+}
+
+fn make_stderr_progress(format: OutputFormat) -> (Option<ProgressCallback>, Arc<Mutex<bool>>) {
+    let printed = Arc::new(Mutex::new(false));
+    if format != OutputFormat::Text || !std::io::stderr().is_terminal() {
+        return (None, printed);
+    }
+    let started = Instant::now();
+    let last_draw = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
+    let printed_cb = Arc::clone(&printed);
+    let cb: ProgressCallback = Arc::new(move |p| {
+        let is_done = p.total_bytes.is_some_and(|t| p.transferred_bytes >= t);
+        let mut last = last_draw
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !is_done && last.elapsed() < Duration::from_millis(150) {
+            return;
+        }
+        *last = Instant::now();
+        drop(last);
+
+        let elapsed = started.elapsed().as_secs_f64().max(0.001);
+        let done_mib = p.transferred_bytes as f64 / (1024.0 * 1024.0);
+        let speed_mib = done_mib / elapsed;
+        let line = if let Some(total) = p.total_bytes.filter(|&t| t > 0) {
+            let pct = ((p.transferred_bytes as f64 / total as f64) * 100.0).min(100.0);
+            let total_mib = total as f64 / (1024.0 * 1024.0);
+            let eta_secs = if speed_mib > 0.01 && total > p.transferred_bytes {
+                ((total - p.transferred_bytes) as f64 / (1024.0 * 1024.0)) / speed_mib
+            } else {
+                0.0
+            };
+            format!(
+                "\r[cp] {pct:5.1}% ({done_mib:.1} / {total_mib:.1} MiB, {speed_mib:.1} MiB/s, ETA {eta_secs:.0}s)   "
+            )
+        } else {
+            format!("\r[cp] {done_mib:.1} MiB ({speed_mib:.1} MiB/s)   ")
+        };
+        let mut stderr = std::io::stderr();
+        let _ = stderr.write_all(line.as_bytes());
+        let _ = stderr.flush();
+        *printed_cb
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+    });
+    (Some(cb), printed)
+}
+
+fn finish_stderr_progress(printed: &Arc<Mutex<bool>>) {
+    if *printed
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    {
+        let mut stderr = std::io::stderr();
+        let _ = stderr.write_all(b"\n");
+        let _ = stderr.flush();
+    }
+}
+
 /// Copies files or directories between the local filesystem and a paired remote host.
 pub async fn cp(ctx: &Context, args: CpArgs) -> Result<i32, CliError> {
     let opts = CopyOptions {
@@ -77,14 +145,25 @@ pub async fn cp(ctx: &Context, args: CpArgs) -> Result<i32, CliError> {
         (None, None) => Err(CliError::InvalidArgument(
             "at least one of <src> or <dst> must use `<host>:<path>` syntax".to_owned(),
         )),
-        (None, Some((peer, remote_path))) => {
+        (None, Some((peer, raw_remote_path))) => {
+            let remote_path = normalize_remote_path(raw_remote_path);
             let client = ctx.daemon().await?;
-            let report =
-                cp_upload(&client, Path::new(&args.src), peer, remote_path, opts).await?;
+            let (progress, printed) = make_stderr_progress(ctx.format);
+            let report = cp_upload_with_progress(
+                &client,
+                Path::new(&args.src),
+                peer,
+                &remote_path,
+                opts,
+                progress,
+            )
+            .await;
+            finish_stderr_progress(&printed);
+            let report = report?;
             let json = CpJsonReport {
                 direction: "upload",
                 peer: peer.to_owned(),
-                remote_path: remote_path.to_owned(),
+                remote_path: remote_path.clone(),
                 local_path: args.src.clone(),
                 files_transferred: report.files_transferred,
                 files_skipped: report.files_skipped,
@@ -101,14 +180,25 @@ pub async fn cp(ctx: &Context, args: CpArgs) -> Result<i32, CliError> {
             emit(ctx.format, &json, text)?;
             Ok(0)
         }
-        (Some((peer, remote_path)), None) => {
+        (Some((peer, raw_remote_path)), None) => {
+            let remote_path = normalize_remote_path(raw_remote_path);
             let client = ctx.daemon().await?;
-            let report =
-                cp_download(&client, peer, remote_path, Path::new(&args.dst), opts).await?;
+            let (progress, printed) = make_stderr_progress(ctx.format);
+            let report = cp_download_with_progress(
+                &client,
+                peer,
+                &remote_path,
+                Path::new(&args.dst),
+                opts,
+                progress,
+            )
+            .await;
+            finish_stderr_progress(&printed);
+            let report = report?;
             let json = CpJsonReport {
                 direction: "download",
                 peer: peer.to_owned(),
-                remote_path: remote_path.to_owned(),
+                remote_path: remote_path.clone(),
                 local_path: args.dst.clone(),
                 files_transferred: report.files_transferred,
                 files_skipped: report.files_skipped,
@@ -130,15 +220,16 @@ pub async fn cp(ctx: &Context, args: CpArgs) -> Result<i32, CliError> {
 
 /// Lists directory entries on a paired remote host (`natmux ls <host>:<path>`).
 pub async fn ls(ctx: &Context, args: LsArgs) -> Result<i32, CliError> {
-    let (peer, remote_path) = parse_remote_spec(&args.target).ok_or_else(|| {
+    let (peer, raw_remote_path) = parse_remote_spec(&args.target).ok_or_else(|| {
         CliError::InvalidArgument(format!(
             "target `{}` must be in `<host>:<path>` form",
             args.target
         ))
     })?;
+    let remote_path = normalize_remote_path(raw_remote_path);
 
     let client = ctx.daemon().await?;
-    let resp = remote_ls(&client, peer, remote_path, args.cursor, args.limit).await?;
+    let resp = remote_ls(&client, peer, &remote_path, args.cursor, args.limit).await?;
 
     let entries: Vec<LsEntryJson> = resp
         .entries
@@ -204,5 +295,18 @@ mod tests {
         assert_eq!(parse_remote_spec("D:/data/out.bin"), None);
         assert_eq!(parse_remote_spec("./local.txt"), None);
         assert_eq!(parse_remote_spec("/var/log/syslog"), None);
+    }
+
+    #[test]
+    fn normalize_remote_path_replaces_backslashes() {
+        assert_eq!(
+            normalize_remote_path(r"F:\wtr_export.zip"),
+            "F:/wtr_export.zip"
+        );
+        assert_eq!(
+            normalize_remote_path(r"~/Desktop\sub\file.txt"),
+            "~/Desktop/sub/file.txt"
+        );
+        assert_eq!(normalize_remote_path("a/b/c"), "a/b/c");
     }
 }

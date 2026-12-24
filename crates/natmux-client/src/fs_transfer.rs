@@ -4,6 +4,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 use natmux_proto::constants::{FS_PART_SUFFIX, MAX_FS_CHUNK, MAX_PARALLEL_FS_TRANSFERS};
@@ -40,6 +41,44 @@ pub struct TransferReport {
     pub files_skipped: usize,
     /// Total file payload bytes transmitted over QUIC during this run.
     pub bytes_transferred: u64,
+}
+
+/// Incremental progress snapshot reported during `cp` uploads and downloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransferProgress {
+    /// Cumulative bytes transferred so far (including resumed offsets when applicable).
+    pub transferred_bytes: u64,
+    /// Total expected payload size in bytes, when known.
+    pub total_bytes: Option<u64>,
+}
+
+/// Callback invoked as file chunks are sent or received during `cp`.
+pub type ProgressCallback = Arc<dyn Fn(TransferProgress) + Send + Sync>;
+
+struct ProgressTracker {
+    transferred: AtomicU64,
+    total_bytes: Option<u64>,
+    callback: Option<ProgressCallback>,
+}
+
+impl ProgressTracker {
+    fn new(total_bytes: Option<u64>, callback: Option<ProgressCallback>) -> Arc<Self> {
+        Arc::new(Self {
+            transferred: AtomicU64::new(0),
+            total_bytes,
+            callback,
+        })
+    }
+
+    fn add(&self, delta: u64) {
+        let now = self.transferred.fetch_add(delta, Ordering::Relaxed) + delta;
+        if let Some(cb) = &self.callback {
+            cb(TransferProgress {
+                transferred_bytes: now,
+                total_bytes: self.total_bytes,
+            });
+        }
+    }
 }
 
 /// Queries metadata for `remote_path` on `peer`, returning `Ok(None)` when absent.
@@ -224,6 +263,18 @@ pub async fn cp_upload(
     remote_path: &str,
     opts: CopyOptions,
 ) -> Result<TransferReport, ClientError> {
+    cp_upload_with_progress(client, local_path, peer, remote_path, opts, None).await
+}
+
+/// Uploads a local file or directory while reporting incremental byte progress via `on_progress`.
+pub async fn cp_upload_with_progress(
+    client: &DaemonClient,
+    local_path: &Path,
+    peer: &str,
+    remote_path: &str,
+    opts: CopyOptions,
+    on_progress: Option<ProgressCallback>,
+) -> Result<TransferReport, ClientError> {
     let meta = std::fs::symlink_metadata(local_path)
         .map_err(|e| ClientError::io("stat local upload source", e))?;
     if meta.is_dir() {
@@ -233,7 +284,7 @@ pub async fn cp_upload(
                 local_path.display()
             )));
         }
-        return upload_directory(client, local_path, peer, remote_path, opts).await;
+        return upload_directory(client, local_path, peer, remote_path, opts, on_progress).await;
     }
 
     let final_remote = match remote_stat(client, peer, remote_path).await? {
@@ -249,7 +300,8 @@ pub async fn cp_upload(
         _ => remote_path.to_owned(),
     };
 
-    upload_single_file(client, local_path, peer, &final_remote, opts).await
+    let tracker = ProgressTracker::new(Some(meta.len()), on_progress);
+    upload_single_file(client, local_path, peer, &final_remote, opts, tracker).await
 }
 
 /// Downloads a remote file or directory (`opts.recursive`) from `peer:remote_path` to `local_path`
@@ -260,6 +312,18 @@ pub async fn cp_download(
     remote_path: &str,
     local_path: &Path,
     opts: CopyOptions,
+) -> Result<TransferReport, ClientError> {
+    cp_download_with_progress(client, peer, remote_path, local_path, opts, None).await
+}
+
+/// Downloads a remote file or directory while reporting incremental byte progress via `on_progress`.
+pub async fn cp_download_with_progress(
+    client: &DaemonClient,
+    peer: &str,
+    remote_path: &str,
+    local_path: &Path,
+    opts: CopyOptions,
+    on_progress: Option<ProgressCallback>,
 ) -> Result<TransferReport, ClientError> {
     let Some(entry) = remote_stat(client, peer, remote_path).await? else {
         return Err(ClientError::RemoteRejected {
@@ -274,7 +338,7 @@ pub async fn cp_download(
                 "remote `{remote_path}` is a directory; pass `-r` to copy directories"
             )));
         }
-        return download_directory(client, peer, remote_path, local_path, opts).await;
+        return download_directory(client, peer, remote_path, local_path, opts, on_progress).await;
     }
 
     let final_local = if local_path.is_dir() {
@@ -287,7 +351,17 @@ pub async fn cp_download(
         local_path.to_path_buf()
     };
 
-    download_single_file(client, peer, remote_path, entry.size, &final_local, opts).await
+    let tracker = ProgressTracker::new(Some(entry.size), on_progress);
+    download_single_file(
+        client,
+        peer,
+        remote_path,
+        entry.size,
+        &final_local,
+        opts,
+        tracker,
+    )
+    .await
 }
 
 async fn upload_directory(
@@ -296,6 +370,7 @@ async fn upload_directory(
     peer: &str,
     remote_root: &str,
     opts: CopyOptions,
+    on_progress: Option<ProgressCallback>,
 ) -> Result<TransferReport, ClientError> {
     remote_mkdir(client, peer, remote_root).await?;
     let mut dirs = vec![(local_root.to_path_buf(), remote_root.to_owned())];
@@ -330,18 +405,32 @@ async fn upload_directory(
         }
     }
 
+    let total_bytes: u64 = file_tasks
+        .iter()
+        .filter_map(|(src, _)| std::fs::metadata(src).ok().map(|m| m.len()))
+        .sum();
+    let tracker = ProgressTracker::new(Some(total_bytes), on_progress);
     let sem = Arc::new(Semaphore::new(MAX_PARALLEL_FS_TRANSFERS));
     let mut join_set = JoinSet::new();
     for (src, dst) in file_tasks {
         let client_cloned = client.clone();
         let peer_owned = peer.to_owned();
         let sem_cloned = Arc::clone(&sem);
+        let tracker_cloned = Arc::clone(&tracker);
         join_set.spawn(async move {
             let _permit = sem_cloned
                 .acquire_owned()
                 .await
                 .map_err(|e| ClientError::DaemonUnavailable(e.to_string()))?;
-            upload_single_file(&client_cloned, &src, &peer_owned, &dst, opts).await
+            upload_single_file(
+                &client_cloned,
+                &src,
+                &peer_owned,
+                &dst,
+                opts,
+                tracker_cloned,
+            )
+            .await
         });
     }
 
@@ -364,6 +453,7 @@ async fn download_directory(
     remote_root: &str,
     local_root: &Path,
     opts: CopyOptions,
+    on_progress: Option<ProgressCallback>,
 ) -> Result<TransferReport, ClientError> {
     std::fs::create_dir_all(local_root)
         .map_err(|e| ClientError::io("create local download dir", e))?;
@@ -398,18 +488,30 @@ async fn download_directory(
         }
     }
 
+    let total_bytes: u64 = files.iter().map(|(_, size, _)| *size).sum();
+    let tracker = ProgressTracker::new(Some(total_bytes), on_progress);
     let sem = Arc::new(Semaphore::new(MAX_PARALLEL_FS_TRANSFERS));
     let mut join_set = JoinSet::new();
     for (src, size, dst) in files {
         let client_cloned = client.clone();
         let peer_owned = peer.to_owned();
         let sem_cloned = Arc::clone(&sem);
+        let tracker_cloned = Arc::clone(&tracker);
         join_set.spawn(async move {
             let _permit = sem_cloned
                 .acquire_owned()
                 .await
                 .map_err(|e| ClientError::DaemonUnavailable(e.to_string()))?;
-            download_single_file(&client_cloned, &peer_owned, &src, size, &dst, opts).await
+            download_single_file(
+                &client_cloned,
+                &peer_owned,
+                &src,
+                size,
+                &dst,
+                opts,
+                tracker_cloned,
+            )
+            .await
         });
     }
 
@@ -432,6 +534,7 @@ async fn upload_single_file(
     peer: &str,
     remote_path: &str,
     opts: CopyOptions,
+    tracker: Arc<ProgressTracker>,
 ) -> Result<TransferReport, ClientError> {
     if opts.no_clobber && remote_stat(client, peer, remote_path).await?.is_some() {
         return Ok(TransferReport {
@@ -517,10 +620,14 @@ async fn upload_single_file(
         if n_read == 0 {
             break;
         }
+        if resume_offset > 0 {
+            tracker.add(resume_offset);
+        }
         let chunk = Bytes::copy_from_slice(&buf[..n_read]);
         let frame = FsFrame::DataChunk(chunk).encode_to_bytes()?;
         stream.send_encoded(&frame).await?;
         sent = sent.saturating_add(n_read as u64);
+        tracker.add(n_read as u64);
     }
 
     let done = FsFrame::Done(FsDone {
@@ -552,6 +659,7 @@ async fn download_single_file(
     remote_size: u64,
     local_path: &Path,
     opts: CopyOptions,
+    tracker: Arc<ProgressTracker>,
 ) -> Result<TransferReport, ClientError> {
     if opts.no_clobber && local_path.exists() {
         return Ok(TransferReport {
@@ -625,6 +733,9 @@ async fn download_single_file(
         .map_err(|e| ClientError::DaemonUnavailable(e.to_string()))??
     };
 
+    if resume_offset > 0 {
+        tracker.add(resume_offset);
+    }
     let mut received = 0u64;
     let remote_done: FsDone;
     loop {
@@ -634,7 +745,9 @@ async fn download_single_file(
             .ok_or(natmux_net::NetError::UnexpectedEof)?;
         match FsFrame::from_raw(raw)? {
             FsFrame::DataChunk(chunk) => {
-                received = received.saturating_add(chunk.len() as u64);
+                let chunk_len = chunk.len() as u64;
+                received = received.saturating_add(chunk_len);
+                tracker.add(chunk_len);
                 part_file = tokio::task::spawn_blocking(move || -> Result<File, ClientError> {
                     part_file
                         .write_all(&chunk)

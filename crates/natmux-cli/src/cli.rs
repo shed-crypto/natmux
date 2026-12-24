@@ -340,6 +340,10 @@ pub struct ForgetArgs {
 pub struct StatusArgs {
     /// Target saved host alias or endpoint ID.
     pub host: String,
+
+    /// Optional status check timeout (e.g. `5s`, `15s`).
+    #[arg(long, value_name = "DURATION")]
+    pub timeout: Option<String>,
 }
 
 /// Arguments for `natmux shell`.
@@ -366,6 +370,10 @@ pub struct ShellArgs {
 pub struct SessionsArgs {
     /// Target saved host alias or endpoint ID.
     pub host: String,
+
+    /// Terminate the specified remote PTY session ID instead of listing sessions.
+    #[arg(long, value_name = "SESSION_ID")]
+    pub kill: Option<String>,
 }
 
 /// Arguments for `natmux cp`.
@@ -1042,6 +1050,25 @@ mod tests {
                 assert_eq!(join.code_or_invite, "482-917");
                 assert!(join.yes);
                 assert_eq!(join.rendezvous.as_deref(), Some("http://127.0.0.1:8787"));
+            }
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["natmux", "status", "home-pc", "--timeout", "5s"]).unwrap();
+        match cli.command {
+            Commands::Status(args) => {
+                assert_eq!(args.host, "home-pc");
+                assert_eq!(args.timeout.as_deref(), Some("5s"));
+            }
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
+
+        let cli =
+            Cli::try_parse_from(["natmux", "sessions", "home-pc", "--kill", "pty-1"]).unwrap();
+        match cli.command {
+            Commands::Sessions(args) => {
+                assert_eq!(args.host, "home-pc");
+                assert_eq!(args.kill.as_deref(), Some("pty-1"));
             }
             other => panic!("unexpected parsed command: {other:?}"),
         }

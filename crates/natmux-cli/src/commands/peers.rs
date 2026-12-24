@@ -292,7 +292,16 @@ impl StatusReport {
 /// Connects (lazily) to a saved host and reports path kind, latency, and address hints.
 pub async fn status(ctx: &Context, args: StatusArgs) -> Result<i32, CliError> {
     let client = ctx.daemon().await?;
-    let report = StatusReport::from_response(client.status(&args.host).await?)?;
+    let resp = match args.timeout.as_deref() {
+        Some(raw) => {
+            let dur = natmux_net::parse_duration(raw)?;
+            tokio::time::timeout(dur, client.status(&args.host))
+                .await
+                .map_err(|_| CliError::Client(natmux_client::ClientError::Timeout(dur)))??
+        }
+        None => client.status(&args.host).await?,
+    };
+    let report = StatusReport::from_response(resp)?;
     emit(ctx.format, &report, report.render())?;
     Ok(0)
 }
