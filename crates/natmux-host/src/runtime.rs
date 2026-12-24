@@ -1289,6 +1289,7 @@ async fn lookup_peer_capability(
     let Some(entry) = guard
         .peers
         .iter()
+        .chain(guard.ephemeral_peers.iter())
         .find(|e| e.endpoint_id.as_bytes() == peer_key)
     else {
         return Err((
