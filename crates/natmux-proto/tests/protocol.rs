@@ -35,10 +35,10 @@ use natmux_proto::wire::pty::{
     PtyExit, PtyFrame, PtyOpen, PtyResize, PtySessionInfo, PtySessionsList, PtySnapshot,
 };
 use natmux_proto::wire::screen::{
-    CursorPosition, CursorShape, CursorVisibility, MonitorInfo, ScreenFrame, ScreenMode,
-    ScreenOpen, ScreenSnapshot, ScreenSnapshotRequest, ScreenSourceKind, ScreenSourceRef,
-    ScreenSourcesList, ScreenStartRequest, ScreenStop, ScreenViewportUpdate, WindowInfo,
-    screen_open,
+    CursorPosition, CursorShape, CursorVisibility, MonitorInfo, PrivacyModeState,
+    PrivacyModeToggle, ScreenFrame, ScreenMode, ScreenOpen, ScreenSnapshot, ScreenSnapshotRequest,
+    ScreenSourceKind, ScreenSourceRef, ScreenSourcesList, ScreenStartRequest, ScreenStop,
+    ScreenViewportUpdate, WindowInfo, screen_open,
 };
 use natmux_proto::wire::video::{VideoFrame, VideoFrameChunk, VideoStreamHeader};
 use natmux_proto::{
@@ -1077,6 +1077,11 @@ fn screen_video_input_clipboard_and_v03_local_ipc_roundtrips() {
         }),
         ScreenFrame::RequestKeyframe,
         ScreenFrame::SendSas,
+        ScreenFrame::SetPrivacyMode(PrivacyModeToggle { enabled: true }),
+        ScreenFrame::PrivacyState(PrivacyModeState {
+            active: true,
+            detail: String::new(),
+        }),
         ScreenFrame::CursorShape(CursorShape {
             cursor_id: 7,
             width: 32,

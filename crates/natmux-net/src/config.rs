@@ -609,6 +609,10 @@ pub struct ScreenConfig {
     /// Maximum target capture/encode framerate.
     #[serde(default = "default_screen_max_fps")]
     pub max_fps: u32,
+    /// Opt-in permission allowing `admin` peers to enable host privacy mode
+    /// (black curtain + local input block with emergency unlock). Disabled by default.
+    #[serde(default)]
+    pub allow_privacy_mode: bool,
 }
 
 impl Default for ScreenConfig {
@@ -616,6 +620,7 @@ impl Default for ScreenConfig {
         Self {
             relay_max_bitrate_mbps: default_relay_max_bitrate_mbps(),
             max_fps: default_screen_max_fps(),
+            allow_privacy_mode: false,
         }
     }
 }
