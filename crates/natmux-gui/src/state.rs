@@ -11,12 +11,14 @@ use natmux_proto::wire::audio::AudioFrame;
 use natmux_proto::wire::pty::PtyFrame;
 use tokio::sync::{Mutex, mpsc};
 
-/// Active remote screen session state held by the GUI backend.
+/// Active remote screen session state held by a GUI viewer window.
 pub struct ActiveGuiScreen {
     /// Write half of the `Screen` bidirectional control stream.
     pub screen_send: ClientIpcSend,
     /// Optional write half of the `Input` unidirectional stream (when `allow_control` is true).
     pub input_send: Option<ClientIpcSend>,
+    /// Monotonic generation ID to ignore stale `stopped` events after restart/switch.
+    pub gen_id: u64,
 }
 
 /// Active clipboard synchronization stream handle.
@@ -53,8 +55,10 @@ pub struct GuiState {
     pub remote_ptys: Mutex<HashMap<String, mpsc::Sender<PtyFrame>>>,
     /// Active local host-attached PTY writers (`mirror_pty_to_gui`) keyed by `session_id`.
     pub local_ptys: Mutex<HashMap<String, mpsc::Sender<PtyFrame>>>,
-    /// Active remote screen control + input streams.
-    pub active_screen: Mutex<Option<ActiveGuiScreen>>,
+    /// Active remote screen control + input streams keyed by Tauri window label.
+    pub active_screens: Mutex<HashMap<String, ActiveGuiScreen>>,
+    /// Window label that currently owns global keyboard/mouse hook forwarding.
+    pub focused_screen_window: StdMutex<Option<String>>,
     /// Active remote audio control channel.
     pub active_audio: Mutex<Option<mpsc::Sender<AudioFrame>>>,
     /// Active clipboard synchronization stream.
@@ -67,6 +71,7 @@ pub struct GuiState {
     pub clipboard_gen: AtomicU64,
     /// Generation counter to ignore `stopped` events from replaced screen sessions.
     pub screen_gen: AtomicU64,
+    next_window_seq: AtomicU64,
     next_tab_seq: AtomicU64,
 }
 
@@ -109,13 +114,15 @@ impl GuiState {
             client,
             remote_ptys: Mutex::new(HashMap::new()),
             local_ptys: Mutex::new(HashMap::new()),
-            active_screen: Mutex::new(None),
+            active_screens: Mutex::new(HashMap::new()),
+            focused_screen_window: StdMutex::new(None),
             active_audio: Mutex::new(None),
             active_clipboard: Mutex::new(None),
             active_support: Mutex::new(None),
             last_remote_clip_hash: StdMutex::new(None),
             clipboard_gen: AtomicU64::new(0),
             screen_gen: AtomicU64::new(0),
+            next_window_seq: AtomicU64::new(2),
             next_tab_seq: AtomicU64::new(1),
         })
     }
@@ -124,6 +131,12 @@ impl GuiState {
     pub fn next_tab_id(&self) -> String {
         let seq = self.next_tab_seq.fetch_add(1, Ordering::Relaxed);
         format!("tab-{seq}")
+    }
+
+    /// Allocates a unique label for an additional simultaneous viewer window.
+    pub fn next_session_window_label(&self) -> String {
+        let seq = self.next_window_seq.fetch_add(1, Ordering::Relaxed);
+        format!("session-{seq}")
     }
 
     /// Ensures the local `natmux` client daemon is running and returns a [`DaemonClient`] reference.

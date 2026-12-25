@@ -218,12 +218,13 @@ fn main() {
         ])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Destroyed = event
-                && window.label() == "session"
+                && window.label().starts_with("session")
             {
+                let label = window.label().to_owned();
                 let app = window.app_handle().clone();
                 tauri::async_runtime::spawn(async move {
                     let state = app.state::<state::GuiState>();
-                    commands::stop_screen_session_inner(&state, false).await;
+                    commands::stop_screen_session_for_window(&state, &label, false).await;
                 });
             }
         })
@@ -241,7 +242,7 @@ fn main() {
                     .await;
                     let _ = tokio::time::timeout(
                         std::time::Duration::from_millis(500),
-                        commands::stop_screen_session_inner(&state, false),
+                        commands::stop_all_screen_sessions(&state),
                     )
                     .await;
                     let _ = tokio::time::timeout(

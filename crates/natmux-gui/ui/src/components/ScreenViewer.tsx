@@ -20,6 +20,7 @@ import {
 
 interface Props {
   targetHost: string;
+  initialSourceId?: string;
   upgrading?: boolean;
   reconnectSeq?: number;
 }
@@ -91,7 +92,12 @@ function rgbaBase64ToDataUrl(b64: string, width: number, height: number): string
 
 type CursorImg = { url: string; hx: number; hy: number; w: number; h: number };
 
-export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }: Props) {
+export function ScreenViewer({
+  targetHost,
+  initialSourceId,
+  upgrading = false,
+  reconnectSeq = 0,
+}: Props) {
   const { t } = useI18n();
   const stageRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -159,6 +165,14 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
       return 60;
     }
   });
+  const [vddPlacement, setVddPlacement] = useState<"right" | "left" | "above" | "below">(() => {
+    try {
+      const v = localStorage.getItem("natmux_vdd_place_v1");
+      if (v === "left" || v === "above" || v === "below") return v;
+    } catch {}
+    return "right";
+  });
+  const autoStartedInitialRef = useRef(false);
   const [virtualMakePrimary, setVirtualMakePrimary] = useState(true);
   const [vddActive, setVddActive] = useState(false);
   const [installingRemoteVdd, setInstallingRemoteVdd] = useState(false);
@@ -223,6 +237,16 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
       setError(null);
       const list = await api.listScreenSources(targetHost);
       setSources(list);
+      if (initialSourceId && !autoStartedInitialRef.current) {
+        const match = list.monitors.find((m) => m.id === initialSourceId);
+        if (match) {
+          autoStartedInitialRef.current = true;
+          const srcStr = `monitor:${match.id}`;
+          setSelectedSource(srcStr);
+          void startSessionFor(srcStr, Boolean(match.is_virtual));
+          return;
+        }
+      }
       if (list.monitors.length > 0 && !selectedSource) {
         setSelectedSource(`monitor:${list.monitors[0].id}`);
       }
@@ -739,6 +763,7 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
           useVdd,
           virtualMakePrimary,
           vddFps,
+          vddPlacement,
         );
       } catch (firstErr) {
         if (String(firstErr).includes("Busy")) {
@@ -754,6 +779,7 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
             useVdd,
             virtualMakePrimary,
             vddFps,
+            vddPlacement,
           );
         } else {
           throw firstErr;
@@ -1037,6 +1063,26 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
                         </button>
                       );
                     })}
+                  </div>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginTop: 8 }}>
+                    {orderedMonitors.map((m, idx) => (
+                      <button
+                        key={`pop-${m.id}`}
+                        type="button"
+                        className="btn"
+                        style={{ padding: "2px 6px", fontSize: 10 }}
+                        title={`${t("screen.openNewWindow")}: ${m.name}`}
+                        onClick={() => {
+                          setOpenMenu(null);
+                          void api.openSessionWindow(targetHost, {
+                            newWindow: true,
+                            sourceId: m.id,
+                          });
+                        }}
+                      >
+                        {monitorLabel(m, idx)} ↗
+                      </button>
+                    ))}
                   </div>
                 </div>
               );
@@ -1397,6 +1443,25 @@ export function ScreenViewer({ targetHost, upgrading = false, reconnectSeq = 0 }
                     >
                       <option value={60}>60 Hz</option>
                       <option value={120}>120 Hz</option>
+                    </select>
+                  </div>
+                  <div className="popover-row">
+                    <span>{t("screen.virtPlacement")}</span>
+                    <select
+                      className="select"
+                      value={vddPlacement}
+                      onChange={(e) => {
+                        const val = e.target.value as "right" | "left" | "above" | "below";
+                        setVddPlacement(val);
+                        try {
+                          localStorage.setItem("natmux_vdd_place_v1", val);
+                        } catch {}
+                      }}
+                    >
+                      <option value="right">{t("screen.placeRight")}</option>
+                      <option value="left">{t("screen.placeLeft")}</option>
+                      <option value="above">{t("screen.placeAbove")}</option>
+                      <option value="below">{t("screen.placeBelow")}</option>
                     </select>
                   </div>
                 </>
