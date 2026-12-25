@@ -153,6 +153,9 @@ pub struct ScreenStartRequest {
     /// Requested refresh rate in Hz for the virtual display (`60` when `0`, `v0.5`).
     #[prost(uint32, tag = "7")]
     pub virtual_fps: u32,
+    /// Placement side relative to existing monitors (`""`/`"right"`, `"left"`, `"above"`, `"below"`).
+    #[prost(string, tag = "8")]
+    pub virtual_placement: String,
 }
 
 /// Request to capture a single PNG screenshot of a monitor or window.

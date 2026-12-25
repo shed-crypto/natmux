@@ -34,17 +34,93 @@ pub struct VirtualDisplayGuard {
     pub monitor_name: String,
 }
 
+/// Side relative to existing monitors where a new virtual display is placed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VirtualDisplayPlacement {
+    /// To the right of all existing monitors (default).
+    #[default]
+    Right,
+    /// To the left of all existing monitors.
+    Left,
+    /// Above all existing monitors.
+    Above,
+    /// Below all existing monitors.
+    Below,
+}
+
+impl VirtualDisplayPlacement {
+    /// Parses a placement string (`"right"`, `"left"`, `"above"`, `"below"`), defaulting to [`Self::Right`].
+    #[must_use]
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "left" => Self::Left,
+            "above" | "top" => Self::Above,
+            "below" | "bottom" => Self::Below,
+            _ => Self::Right,
+        }
+    }
+}
+
+/// Computes the top-left desktop coordinates `(x, y)` for a new virtual display of size
+/// `width x height` placed on `placement` relative to `existing` monitor rects `(x, y, w, h)`.
+#[must_use]
+pub fn compute_virtual_placement_coords(
+    existing: &[(i32, i32, u32, u32)],
+    width: u32,
+    height: u32,
+    placement: VirtualDisplayPlacement,
+) -> (i32, i32) {
+    if existing.is_empty() {
+        return (0, 0);
+    }
+    let min_x = existing.iter().map(|&(x, _, _, _)| x).min().unwrap_or(0);
+    let min_y = existing.iter().map(|&(_, y, _, _)| y).min().unwrap_or(0);
+    let max_x = existing
+        .iter()
+        .map(|&(x, _, w, _)| x.saturating_add(w as i32))
+        .max()
+        .unwrap_or(0);
+    let max_y = existing
+        .iter()
+        .map(|&(_, y, _, h)| y.saturating_add(h as i32))
+        .max()
+        .unwrap_or(0);
+    match placement {
+        VirtualDisplayPlacement::Right => (max_x, 0),
+        VirtualDisplayPlacement::Left => (min_x.saturating_sub(width as i32), 0),
+        VirtualDisplayPlacement::Above => (0, min_y.saturating_sub(height as i32)),
+        VirtualDisplayPlacement::Below => (0, max_y),
+    }
+}
+
 impl VirtualDisplayGuard {
-    /// Creates a temporary virtual display sized to `width x height @ fps` Hz.
+    /// Creates a temporary virtual display sized to `width x height @ fps` Hz placed on the right.
     pub fn create(
         width: u32,
         height: u32,
         fps: u32,
         make_primary: bool,
     ) -> Result<Self, (natmux_proto::ErrorCode, String)> {
+        Self::create_with_placement(
+            width,
+            height,
+            fps,
+            make_primary,
+            VirtualDisplayPlacement::Right,
+        )
+    }
+
+    /// Creates a temporary virtual display placed relative to existing monitors according to `placement`.
+    pub fn create_with_placement(
+        width: u32,
+        height: u32,
+        fps: u32,
+        make_primary: bool,
+        placement: VirtualDisplayPlacement,
+    ) -> Result<Self, (natmux_proto::ErrorCode, String)> {
         #[cfg(windows)]
         {
-            let active = win_vdd::create_display(width, height, fps, make_primary)?;
+            let active = win_vdd::create_display(width, height, fps, make_primary, placement)?;
             let monitor_name = active.monitor_name.clone();
             Ok(Self {
                 inner: Some(active),
@@ -53,7 +129,7 @@ impl VirtualDisplayGuard {
         }
         #[cfg(not(windows))]
         {
-            let _ = (width, height, fps, make_primary);
+            let _ = (width, height, fps, make_primary, placement);
             Err((
                 natmux_proto::ErrorCode::Unsupported,
                 "virtual display is only supported on Windows hosts".to_owned(),
@@ -145,6 +221,7 @@ mod win_vdd {
         height: u32,
         fps: u32,
         make_primary: bool,
+        placement: super::VirtualDisplayPlacement,
     ) -> Result<ActiveVirtualDisplay, (ErrorCode, String)> {
         let Some(dev_path) = find_device_interface(&PARSEC_VDD_GUID) else {
             return Err((
@@ -262,7 +339,14 @@ mod win_vdd {
         let target_w = width.clamp(640, 3840);
         let target_h = height.clamp(480, 2160);
         let target_fps = if fps == 0 { 60 } else { fps.clamp(30, 120) };
-        apply_display_mode(&monitor_name, target_w, target_h, target_fps, make_primary);
+        apply_display_mode(
+            &monitor_name,
+            target_w,
+            target_h,
+            target_fps,
+            make_primary,
+            placement,
+        );
         // Give Windows DWM/DXGI a moment to finish attaching and switching primary before capture starts.
         std::thread::sleep(Duration::from_millis(300));
 
@@ -384,6 +468,7 @@ mod win_vdd {
         height: u32,
         fps: u32,
         make_primary: bool,
+        placement: super::VirtualDisplayPlacement,
     ) {
         let wide: Vec<u16> = OsStr::new(monitor_name)
             .encode_wide()
@@ -398,6 +483,28 @@ mod win_vdd {
         dm.dmPelsHeight = height;
         dm.dmDisplayFrequency = fps;
         dm.dmFields |= DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+        if !make_primary {
+            let mut existing_rects = Vec::new();
+            for mon in snapshot_active_monitors() {
+                if mon.name == monitor_name {
+                    continue;
+                }
+                let mw: Vec<u16> = OsStr::new(&mon.name).encode_wide().chain(Some(0)).collect();
+                let mut mdm: DEVMODEW = unsafe { zeroed() };
+                mdm.dmSize = size_of::<DEVMODEW>() as u16;
+                if unsafe { EnumDisplaySettingsW(mw.as_ptr(), ENUM_CURRENT_SETTINGS, &mut mdm) }
+                    != 0
+                {
+                    let pos = unsafe { mdm.Anonymous1.Anonymous2.dmPosition };
+                    existing_rects.push((pos.x, pos.y, mdm.dmPelsWidth, mdm.dmPelsHeight));
+                }
+            }
+            let (tx, ty) =
+                super::compute_virtual_placement_coords(&existing_rects, width, height, placement);
+            dm.Anonymous1.Anonymous2.dmPosition.x = tx;
+            dm.Anonymous1.Anonymous2.dmPosition.y = ty;
+            dm.dmFields |= DM_POSITION;
+        }
         let rc = unsafe {
             ChangeDisplaySettingsExW(
                 wide.as_ptr(),
@@ -1027,6 +1134,47 @@ mod tests {
         assert_eq!(
             classify_vdd_install_error("custom failure"),
             "custom failure"
+        );
+    }
+
+    #[test]
+    fn placement_parse_and_coord_math_cover_all_sides() {
+        assert_eq!(
+            VirtualDisplayPlacement::parse("left"),
+            VirtualDisplayPlacement::Left
+        );
+        assert_eq!(
+            VirtualDisplayPlacement::parse("above"),
+            VirtualDisplayPlacement::Above
+        );
+        assert_eq!(
+            VirtualDisplayPlacement::parse("below"),
+            VirtualDisplayPlacement::Below
+        );
+        assert_eq!(
+            VirtualDisplayPlacement::parse("unknown"),
+            VirtualDisplayPlacement::Right
+        );
+        assert_eq!(
+            compute_virtual_placement_coords(&[], 1920, 1080, VirtualDisplayPlacement::Left),
+            (0, 0)
+        );
+        let mons = [(0, 0, 1920, 1080), (1920, 0, 2560, 1440)];
+        assert_eq!(
+            compute_virtual_placement_coords(&mons, 1920, 1080, VirtualDisplayPlacement::Right),
+            (4480, 0)
+        );
+        assert_eq!(
+            compute_virtual_placement_coords(&mons, 1920, 1080, VirtualDisplayPlacement::Left),
+            (-1920, 0)
+        );
+        assert_eq!(
+            compute_virtual_placement_coords(&mons, 1920, 1080, VirtualDisplayPlacement::Above),
+            (0, -1080)
+        );
+        assert_eq!(
+            compute_virtual_placement_coords(&mons, 1920, 1080, VirtualDisplayPlacement::Below),
+            (0, 1440)
         );
     }
 }
