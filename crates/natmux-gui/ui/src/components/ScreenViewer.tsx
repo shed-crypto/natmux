@@ -113,6 +113,7 @@ export function ScreenViewer({
   const [bitrateKbps, setBitrateKbps] = useState(0);
   const [resLabel, setResLabel] = useState("-");
   const [error, setError] = useState<string | null>(null);
+  const [privacyActive, setPrivacyActive] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
@@ -286,7 +287,17 @@ export function ScreenViewer({
           cursorCacheRef.current.set(ev.cursor_id, cached);
         }
         if (cached) setCursorImg(cached);
+      } else if (ev.kind === "privacy_state") {
+        setPrivacyActive(ev.active);
+        if (ev.active) {
+          showNotice(t("screen.privacyEnabledNotice"));
+        } else if (ev.detail && ev.detail !== "disabled") {
+          setError(ev.detail);
+        } else {
+          showNotice(t("screen.privacyDisabledNotice"));
+        }
       } else if (ev.kind === "stopped") {
+        setPrivacyActive(false);
         if (switchingRef.current || ev.reason === "switch") {
           return;
         }
@@ -1234,6 +1245,18 @@ export function ScreenViewer({
               >
                 {t("screen.pasteAsKeystrokes")}
               </button>
+              <button
+                className={`btn ${privacyActive ? "warn" : ""}`}
+                title={t("screen.privacyTitle")}
+                onClick={() => {
+                  setOpenMenu(null);
+                  void api.screenSetPrivacyMode(!privacyActive).catch((err) => {
+                    setError(err instanceof Error ? err.message : String(err));
+                  });
+                }}
+              >
+                {privacyActive ? t("screen.privacyDisable") : t("screen.privacyEnable")}
+              </button>
             </div>
           )}
         </div>
@@ -1537,6 +1560,11 @@ export function ScreenViewer({
           </div>
         </div>
         <span className="status-text">
+          {privacyActive && (
+            <span className="badge warn" style={{ marginRight: 6 }}>
+              {t("screen.privacyActiveBadge")}
+            </span>
+          )}
           {session
             ? `${resLabel} · ${fps} FPS · ${bitrateKbps >= 1000 ? `${(bitrateKbps / 1000).toFixed(1)} Mbps` : `${bitrateKbps} kbps`}`
             : t("screen.waiting")}

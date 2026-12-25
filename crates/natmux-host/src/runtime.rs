@@ -1208,6 +1208,7 @@ async fn dispatch_screen_stream(
             open,
             &peer_ctx.id,
             &peer_ctx.name,
+            peer_ctx.role,
             conn,
             send,
             recv,

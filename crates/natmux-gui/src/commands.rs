@@ -150,6 +150,10 @@ pub enum ScreenEventPayload {
     Stopped {
         reason: String,
     },
+    PrivacyState {
+        active: bool,
+        detail: String,
+    },
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -593,6 +597,10 @@ pub async fn start_screen_session(
                     visible: cv.visible,
                 }),
                 ScreenFrame::Stop(st) => Some(ScreenEventPayload::Stopped { reason: st.reason }),
+                ScreenFrame::PrivacyState(ps) => Some(ScreenEventPayload::PrivacyState {
+                    active: ps.active,
+                    detail: ps.detail,
+                }),
                 ScreenFrame::Close => Some(ScreenEventPayload::Stopped {
                     reason: "session closed".to_owned(),
                 }),
@@ -767,6 +775,27 @@ pub async fn screen_send_sas(
     let mut guard = state.active_screens.lock().await;
     if let Some(active) = guard.get_mut(window.label()) {
         let bytes = ScreenFrame::SendSas.encode_to_bytes().map_err(err_str)?;
+        active
+            .screen_send
+            .send_encoded(&bytes)
+            .await
+            .map_err(err_str)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn screen_set_privacy_mode(
+    window: tauri::WebviewWindow,
+    state: State<'_, GuiState>,
+    enabled: bool,
+) -> Result<(), String> {
+    let mut guard = state.active_screens.lock().await;
+    if let Some(active) = guard.get_mut(window.label()) {
+        let bytes =
+            ScreenFrame::SetPrivacyMode(natmux_proto::wire::screen::PrivacyModeToggle { enabled })
+                .encode_to_bytes()
+                .map_err(err_str)?;
         active
             .screen_send
             .send_encoded(&bytes)

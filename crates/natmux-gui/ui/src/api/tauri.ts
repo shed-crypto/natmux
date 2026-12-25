@@ -88,7 +88,8 @@ export type ScreenEvent =
     }
   | { kind: "cursor_pos"; x: number; y: number }
   | { kind: "cursor_visibility"; visible: boolean }
-  | { kind: "stopped"; reason: string };
+  | { kind: "stopped"; reason: string }
+  | { kind: "privacy_state"; active: boolean; detail: string };
 
 export interface PtyOutputEvent {
   tab_id: string;
@@ -243,6 +244,8 @@ export const api = {
     invoke<void>("screen_viewport_update", { width, height, mode: mode ?? null }),
   screenRequestKeyframe: () => invoke<void>("screen_request_keyframe"),
   screenSendSas: () => invoke<void>("screen_send_sas"),
+  screenSetPrivacyMode: (enabled: boolean) =>
+    invoke<void>("screen_set_privacy_mode", { enabled }),
 
   sendInputKey: (hidUsage: number, pressed: boolean) =>
     invoke<void>("send_input_key", { hidUsage, pressed }),

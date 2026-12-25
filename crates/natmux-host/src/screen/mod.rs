@@ -4,6 +4,7 @@ pub mod capture;
 pub mod crisp;
 pub mod encoder;
 pub mod input;
+pub mod privacy;
 pub mod virtual_display;
 
 use std::collections::HashMap;
@@ -11,12 +12,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use natmux_net::{FramedRecvStream, FramedSendStream, NatmuxConnection, ScreenConfig};
-use natmux_proto::ErrorCode;
 use natmux_proto::wire::control::{OpenAccepted, OpenRejected};
 use natmux_proto::wire::input::InputFrame;
 use natmux_proto::wire::screen::{
     ScreenFrame, ScreenOpen, ScreenSnapshot, ScreenSourceRef, ScreenSourcesList, screen_open,
 };
+use natmux_proto::{ErrorCode, Role};
 use tokio::sync::watch;
 use tracing::{debug, warn};
 
@@ -190,6 +191,7 @@ impl ScreenSubsystem {
         open: ScreenOpen,
         peer_id: &str,
         peer_name: &str,
+        peer_role: Role,
         conn: NatmuxConnection,
         mut send: FramedSendStream,
         mut recv: FramedRecvStream,
@@ -261,6 +263,7 @@ impl ScreenSubsystem {
                     start_req,
                     peer_id,
                     peer_name,
+                    peer_role,
                     conn,
                     &mut send,
                     &mut recv,
@@ -278,6 +281,7 @@ impl ScreenSubsystem {
         start_req: natmux_proto::wire::screen::ScreenStartRequest,
         peer_id: &str,
         peer_name: &str,
+        peer_role: Role,
         conn: NatmuxConnection,
         send: &mut FramedSendStream,
         recv: &mut FramedRecvStream,
@@ -372,6 +376,7 @@ impl ScreenSubsystem {
             let _ = (
                 stream_id,
                 start_req,
+                peer_role,
                 conn,
                 recv,
                 shutdown,
@@ -397,6 +402,7 @@ impl ScreenSubsystem {
                 allow_control,
                 peer_id,
                 peer_name,
+                peer_role,
                 conn,
                 send,
                 recv,
@@ -529,13 +535,13 @@ mod win_session {
     use std::time::{Duration, Instant};
 
     use natmux_net::{FramedRecvStream, FramedSendStream, NatmuxConnection};
-    use natmux_proto::ErrorCode;
     use natmux_proto::StreamType;
     use natmux_proto::wire::control::OpenAccepted;
     use natmux_proto::wire::screen::{
         CursorPosition, ScreenFrame, ScreenSourceKind, ScreenStartRequest, ScreenStop,
     };
     use natmux_proto::wire::video::{VideoFrame, VideoFrameChunk, VideoStreamHeader};
+    use natmux_proto::ErrorCode;
     use tokio::sync::{mpsc, watch};
     use tracing::{debug, info, warn};
     use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFShutdown, MFStartup};
@@ -588,6 +594,7 @@ mod win_session {
         allow_control: bool,
         peer_id: &str,
         peer_name: &str,
+        peer_role: natmux_proto::Role,
         conn: NatmuxConnection,
         send: &mut FramedSendStream,
         recv: &mut FramedRecvStream,
@@ -855,6 +862,9 @@ mod win_session {
         )
         .await?;
 
+        let mut privacy_guard: Option<super::privacy::PrivacyModeGuard> = None;
+        let mut privacy_escaped_rx: Option<watch::Receiver<bool>> = None;
+
         loop {
             if *stop_watch.borrow() {
                 break;
@@ -871,6 +881,38 @@ mod win_session {
                 changed = stop_watch.changed() => {
                     if changed.is_err() || *stop_watch.borrow() {
                         break;
+                    }
+                }
+                esc = async {
+                    match privacy_escaped_rx.as_mut() {
+                        Some(rx) => rx.changed().await.ok().map(|()| *rx.borrow()),
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if esc == Some(true) {
+                        privacy_guard = None;
+                        privacy_escaped_rx = None;
+                        if let Some(audit) = &subsystem.audit {
+                            audit.record(
+                                Some(peer_id),
+                                Some(peer_name),
+                                AuditEventKind::StreamOpen {
+                                    stream_type: "screen.privacy".to_owned(),
+                                    detail: format!("{session_id} unlocked_by_local_operator"),
+                                },
+                            );
+                        }
+                        let _ = send
+                            .send_encoded(
+                                &ScreenFrame::PrivacyState(
+                                    natmux_proto::wire::screen::PrivacyModeState {
+                                        active: false,
+                                        detail: "unlocked by local operator".to_owned(),
+                                    },
+                                )
+                                .encode_to_bytes()?,
+                            )
+                            .await;
                     }
                 }
                 Some(item) = video_rx.recv() => {
@@ -927,8 +969,79 @@ mod win_session {
                                 }
                                 ScreenFrame::SendSas => {
                                     if allow_control {
+                                        if let Some(audit) = &subsystem.audit {
+                                            audit.record(
+                                                Some(peer_id),
+                                                Some(peer_name),
+                                                AuditEventKind::StreamOpen {
+                                                    stream_type: "screen.sas".to_owned(),
+                                                    detail: session_id.to_owned(),
+                                                },
+                                            );
+                                        }
                                         let _ = crate::service::send_sas();
                                     }
+                                }
+                                ScreenFrame::SetPrivacyMode(toggle) => {
+                                    let (active, detail) = if toggle.enabled {
+                                        if privacy_guard.is_some() {
+                                            (true, String::new())
+                                        } else if let Err((_, msg)) =
+                                            super::privacy::check_privacy_mode_policy(
+                                                subsystem.config.allow_privacy_mode,
+                                                peer_role,
+                                            )
+                                        {
+                                            (false, msg)
+                                        } else {
+                                            match super::privacy::PrivacyModeGuard::activate() {
+                                                Ok((guard, rx)) => {
+                                                    privacy_guard = Some(guard);
+                                                    privacy_escaped_rx = Some(rx);
+                                                    if let Some(audit) = &subsystem.audit {
+                                                        audit.record(
+                                                            Some(peer_id),
+                                                            Some(peer_name),
+                                                            AuditEventKind::StreamOpen {
+                                                                stream_type: "screen.privacy"
+                                                                    .to_owned(),
+                                                                detail: format!(
+                                                                    "{session_id} enabled"
+                                                                ),
+                                                            },
+                                                        );
+                                                    }
+                                                    (true, String::new())
+                                                }
+                                                Err((_, msg)) => (false, msg),
+                                            }
+                                        }
+                                    } else {
+                                        privacy_guard = None;
+                                        privacy_escaped_rx = None;
+                                        if let Some(audit) = &subsystem.audit {
+                                            audit.record(
+                                                Some(peer_id),
+                                                Some(peer_name),
+                                                AuditEventKind::StreamOpen {
+                                                    stream_type: "screen.privacy".to_owned(),
+                                                    detail: format!("{session_id} disabled"),
+                                                },
+                                            );
+                                        }
+                                        (false, "disabled".to_owned())
+                                    };
+                                    let _ = send
+                                        .send_encoded(
+                                            &ScreenFrame::PrivacyState(
+                                                natmux_proto::wire::screen::PrivacyModeState {
+                                                    active,
+                                                    detail,
+                                                },
+                                            )
+                                            .encode_to_bytes()?,
+                                        )
+                                        .await;
                                 }
                                 ScreenFrame::Stop(stop) => {
                                     if stop.reason != "switch" {
@@ -979,6 +1092,32 @@ mod win_session {
         Ok(())
     }
 
+    fn recover_desktop_capture(
+        monitor_idx: usize,
+        out_w: u32,
+        out_h: u32,
+        max_fps: u32,
+        bitrate_bps: u32,
+        stop_rx: &watch::Receiver<bool>,
+    ) -> Option<(DesktopCapturer, Option<H264Encoder>)> {
+        // Handle Default <-> Winlogon/UAC desktop switches seamlessly (up to 5s).
+        for _ in 0..25 {
+            if *stop_rx.borrow() {
+                return None;
+            }
+            let _ = crate::service::switch_to_active_input_desktop();
+            if let Ok(mut cap) = DesktopCapturer::new(monitor_idx, out_w, out_h) {
+                let _ = cap.resize_output(out_w, out_h);
+                let (dev, _, nv12_desc, _) = cap.encoder_target();
+                let new_enc =
+                    H264Encoder::new(dev, nv12_desc, out_w, out_h, max_fps, bitrate_bps).ok();
+                return Some((cap, new_enc));
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        None
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn capture_encode_loop(
         source: Option<natmux_proto::wire::screen::ScreenSourceRef>,
@@ -1019,7 +1158,7 @@ mod win_session {
             None => (ScreenSourceKind::Monitor, "monitor:0"),
         };
 
-        let (mut capturer, src_w, src_h, monitor_rect) = match kind {
+        let (mut capturer, src_w, src_h, monitor_rect, monitor_idx_opt) = match kind {
             ScreenSourceKind::Monitor | ScreenSourceKind::Unspecified => {
                 let idx = match parse_monitor_index(id) {
                     Ok(i) => i,
@@ -1028,13 +1167,14 @@ mod win_session {
                         return;
                     }
                 };
+                let _ = crate::service::switch_to_active_input_desktop();
                 match DesktopCapturer::new(idx, vp_w, vp_h) {
                     Ok(cap) => {
                         let rect = cap.monitor_rect();
                         let (ow, oh) = select_downscale_dimensions(rect.2, rect.3, vp_w, vp_h);
                         let mut cap = cap;
                         let _ = cap.resize_output(ow, oh);
-                        (CaptureSource::Desktop(cap), ow, oh, rect)
+                        (CaptureSource::Desktop(cap), ow, oh, rect, Some(idx))
                     }
                     Err(err) => {
                         let _ = init_tx.send(Err((ErrorCode::Internal, err.to_string())));
@@ -1055,7 +1195,7 @@ mod win_session {
                         let (sw, sh) = cap.source_size();
                         let (ow, oh) = select_downscale_dimensions(sw, sh, vp_w, vp_h);
                         let _ = cap.rebuild_sizes(sw, sh, ow, oh);
-                        (CaptureSource::Window(cap), ow, oh, (0, 0, sw, sh))
+                        (CaptureSource::Window(cap), ow, oh, (0, 0, sw, sh), None)
                     }
                     Err(err) => {
                         let _ = init_tx.send(Err((ErrorCode::Internal, err.to_string())));
@@ -1271,6 +1411,24 @@ mod win_session {
                     CaptureSource::Desktop(c) => match c.capture_bgra(30, &mut bgra_buf) {
                         Ok(got) => got,
                         Err(_) => {
+                            if let Some(idx) = monitor_idx_opt
+                                && let Some((new_cap, new_enc)) = recover_desktop_capture(
+                                    idx,
+                                    cur_out_w,
+                                    cur_out_h,
+                                    max_fps,
+                                    bitrate_ctrl.bitrate_bps(),
+                                    &stop_rx,
+                                )
+                            {
+                                capturer = CaptureSource::Desktop(new_cap);
+                                if let Some(e) = new_enc {
+                                    encoder = Some(e);
+                                }
+                                crisp_enc.reset();
+                                pending_full_crisp = true;
+                                continue;
+                            }
                             let _ = screen_ev_tx.try_send(ScreenFrame::Stop(ScreenStop {
                                 reason: "desktop duplication lost".to_owned(),
                             }));
@@ -1330,6 +1488,24 @@ mod win_session {
                 CaptureSource::Desktop(c) => match c.capture_nv12(30) {
                     Ok(got) => got,
                     Err(_) => {
+                        if let Some(idx) = monitor_idx_opt
+                            && let Some((new_cap, new_enc)) = recover_desktop_capture(
+                                idx,
+                                cur_out_w,
+                                cur_out_h,
+                                max_fps,
+                                bitrate_ctrl.bitrate_bps(),
+                                &stop_rx,
+                            )
+                        {
+                            capturer = CaptureSource::Desktop(new_cap);
+                            if let Some(e) = new_enc {
+                                encoder = Some(e);
+                            }
+                            crisp_enc.reset();
+                            pending_full_crisp = true;
+                            continue;
+                        }
                         let _ = screen_ev_tx.try_send(ScreenFrame::Stop(ScreenStop {
                             reason: "desktop duplication lost".to_owned(),
                         }));

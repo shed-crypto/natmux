@@ -22,6 +22,8 @@ const TAG_CURSOR_VISIBILITY: u8 = 0x0A;
 const TAG_STOP: u8 = 0x0B;
 const TAG_CLOSE: u8 = 0x0C;
 const TAG_SEND_SAS: u8 = 0x0D;
+const TAG_SET_PRIVACY: u8 = 0x0E;
+const TAG_PRIVACY_STATE: u8 = 0x0F;
 
 /// Capture source category.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, prost::Enumeration)]
@@ -295,6 +297,25 @@ pub struct ScreenStop {
     pub reason: String,
 }
 
+/// Request from an authorized admin client to toggle host privacy mode (black curtain + local input block).
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct PrivacyModeToggle {
+    /// `true` to enable privacy mode, `false` to restore the physical screen and local input.
+    #[prost(bool, tag = "1")]
+    pub enabled: bool,
+}
+
+/// Host status update reporting whether privacy mode is currently active.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct PrivacyModeState {
+    /// Whether the privacy curtain and local input lock are currently active.
+    #[prost(bool, tag = "1")]
+    pub active: bool,
+    /// Optional human-readable detail (e.g. denial reason or emergency unlock notice).
+    #[prost(string, tag = "2")]
+    pub detail: String,
+}
+
 /// Typed `Screen` stream frame envelope.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum ScreenFrame {
@@ -322,6 +343,10 @@ pub enum ScreenFrame {
     Stop(ScreenStop),
     /// Request host service to inject Secure Attention Sequence (`Ctrl+Alt+Del`, v0.4).
     SendSas,
+    /// Toggle host privacy mode (admin + opt-in host config required, v0.6).
+    SetPrivacyMode(PrivacyModeToggle),
+    /// Host acknowledgement/notification of privacy mode state (v0.6).
+    PrivacyState(PrivacyModeState),
     /// Clean stream close.
     Close,
 }
@@ -346,6 +371,12 @@ impl ScreenFrame {
             }
             Self::Stop(m) => encode_proto_frame(TAG_STOP, m, MAX_SCREEN_FRAME, dst),
             Self::SendSas => encode_frame(TAG_SEND_SAS, &[], MAX_SCREEN_FRAME, dst),
+            Self::SetPrivacyMode(m) => {
+                encode_proto_frame(TAG_SET_PRIVACY, m, MAX_SCREEN_FRAME, dst)
+            }
+            Self::PrivacyState(m) => {
+                encode_proto_frame(TAG_PRIVACY_STATE, m, MAX_SCREEN_FRAME, dst)
+            }
             Self::Close => encode_frame(TAG_CLOSE, &[], MAX_SCREEN_FRAME, dst),
         }
     }
@@ -370,6 +401,8 @@ impl ScreenFrame {
             TAG_CURSOR_VISIBILITY => Ok(Self::CursorVisibility(decode_proto_payload(raw.payload)?)),
             TAG_STOP => Ok(Self::Stop(decode_proto_payload(raw.payload)?)),
             TAG_SEND_SAS => Ok(Self::SendSas),
+            TAG_SET_PRIVACY => Ok(Self::SetPrivacyMode(decode_proto_payload(raw.payload)?)),
+            TAG_PRIVACY_STATE => Ok(Self::PrivacyState(decode_proto_payload(raw.payload)?)),
             TAG_CLOSE => Ok(Self::Close),
             tag => Err(ProtoError::UnknownFrameTag {
                 stream: StreamType::Screen,

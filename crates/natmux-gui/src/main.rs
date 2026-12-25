@@ -160,6 +160,7 @@ fn main() {
             commands::screen_viewport_update,
             commands::screen_request_keyframe,
             commands::screen_send_sas,
+            commands::screen_set_privacy_mode,
             commands::send_input_key,
             commands::send_input_mouse_abs,
             commands::send_input_mouse_button,

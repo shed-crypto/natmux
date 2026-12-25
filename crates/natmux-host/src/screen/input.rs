@@ -189,6 +189,10 @@ impl InputInjector {
 
     /// Applies a decoded [`InputFrame`] to the host desktop session.
     pub fn apply(&mut self, frame: InputFrame, monitor_rect: (i32, i32, u32, u32)) {
+        #[cfg(windows)]
+        {
+            let _ = crate::service::switch_to_active_input_desktop();
+        }
         match frame {
             InputFrame::Key(ev) => self.inject_key(ev),
             InputFrame::MouseAbs(ev) => self.inject_mouse_abs(ev, monitor_rect),
