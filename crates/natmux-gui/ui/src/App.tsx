@@ -56,10 +56,12 @@ type MainSection = "computers" | "local_host" | "account";
 
 function SessionWindow({
   initialHost,
+  initialSource,
   theme,
   toggleTheme,
 }: {
   initialHost: string;
+  initialSource?: string;
   theme: ThemeMode;
   toggleTheme: () => void;
 }) {
@@ -331,6 +333,7 @@ function SessionWindow({
                 <ScreenViewer
                   key={activeHost}
                   targetHost={activeHost}
+                  initialSourceId={activeHost === initialHost ? initialSource : undefined}
                   upgrading={upgrading}
                   reconnectSeq={reconnectSeq}
                 />
@@ -869,10 +872,16 @@ export function App() {
   const params = new URLSearchParams(window.location.search);
   const winKind = params.get("window");
   const initialHost = params.get("host") ?? "";
+  const initialSource = params.get("source") ?? undefined;
   return (
     <I18nProvider>
       {winKind === "session" ? (
-        <SessionWindow initialHost={initialHost} theme={theme} toggleTheme={toggleTheme} />
+        <SessionWindow
+          initialHost={initialHost}
+          initialSource={initialSource}
+          theme={theme}
+          toggleTheme={toggleTheme}
+        />
       ) : (
         <MainLauncherWindow theme={theme} toggleTheme={toggleTheme} />
       )}

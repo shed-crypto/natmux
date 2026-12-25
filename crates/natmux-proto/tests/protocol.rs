@@ -1032,6 +1032,7 @@ fn screen_video_input_clipboard_and_v03_local_ipc_roundtrips() {
                 use_virtual_display: true,
                 virtual_make_primary: true,
                 virtual_fps: 60,
+                virtual_placement: "left".to_owned(),
             })),
         }),
         ScreenFrame::Open(ScreenOpen {

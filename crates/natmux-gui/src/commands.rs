@@ -450,6 +450,7 @@ pub async fn list_screen_sources(
 #[allow(clippy::too_many_arguments)]
 pub async fn start_screen_session(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, GuiState>,
     target_host: String,
     source_kind: String,
@@ -460,8 +461,10 @@ pub async fn start_screen_session(
     use_virtual_display: Option<bool>,
     virtual_make_primary: Option<bool>,
     virtual_fps: Option<u32>,
+    virtual_placement: Option<String>,
 ) -> Result<ScreenSessionDto, String> {
-    stop_screen_session_inner(&state, true).await;
+    let win_label = window.label().to_owned();
+    stop_screen_session_for_window(&state, &win_label, true).await;
     let client = state.ensure_daemon().await?;
     let kind = if source_kind == "window" {
         ScreenSourceKind::Window
@@ -481,6 +484,7 @@ pub async fn start_screen_session(
             use_virtual_display: use_virtual_display.unwrap_or(false),
             virtual_make_primary: virtual_make_primary.unwrap_or(false),
             virtual_fps: virtual_fps.unwrap_or(60),
+            virtual_placement: virtual_placement.unwrap_or_default(),
         })),
     };
     let (opened, screen_stream) = client
@@ -527,14 +531,19 @@ pub async fn start_screen_session(
 
     let (screen_send, mut screen_recv) = screen_stream.into_split();
     {
-        let mut guard = state.active_screen.lock().await;
-        *guard = Some(ActiveGuiScreen {
-            screen_send,
-            input_send,
-        });
+        let mut guard = state.active_screens.lock().await;
+        guard.insert(
+            win_label.clone(),
+            ActiveGuiScreen {
+                screen_send,
+                input_send,
+                gen_id,
+            },
+        );
     }
 
     let app_events = app.clone();
+    let event_win_label = win_label.clone();
     tokio::spawn(async move {
         let mut cursor_shapes: HashMap<u64, (u32, u32, u32, u32, String)> = HashMap::new();
         while let Ok(Some(raw)) = screen_recv.recv_raw().await {
@@ -591,16 +600,19 @@ pub async fn start_screen_session(
             };
             if let Some(p) = payload {
                 let stop = matches!(p, ScreenEventPayload::Stopped { .. });
-                if stop
-                    && app_events
+                if stop {
+                    let is_current = app_events
                         .state::<GuiState>()
-                        .screen_gen
-                        .load(std::sync::atomic::Ordering::SeqCst)
-                        != gen_id
-                {
-                    break;
+                        .active_screens
+                        .lock()
+                        .await
+                        .get(&event_win_label)
+                        .is_some_and(|s| s.gen_id == gen_id);
+                    if !is_current {
+                        break;
+                    }
                 }
-                let _ = app_events.emit("screen-event", p);
+                let _ = app_events.emit_to(&event_win_label, "screen-event", p);
                 if stop {
                     break;
                 }
@@ -620,54 +632,94 @@ pub async fn start_screen_session(
 
 #[tauri::command]
 pub async fn stop_screen_session(
+    window: tauri::WebviewWindow,
     state: State<'_, GuiState>,
     keep_vdd: Option<bool>,
 ) -> Result<(), String> {
-    stop_screen_session_inner(&state, keep_vdd.unwrap_or(false)).await;
+    stop_screen_session_for_window(&state, window.label(), keep_vdd.unwrap_or(false)).await;
     Ok(())
 }
 
-pub(crate) async fn stop_screen_session_inner(state: &GuiState, keep_vdd: bool) {
-    state
-        .screen_gen
-        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+pub(crate) async fn stop_screen_session_for_window(
+    state: &GuiState,
+    window_label: &str,
+    keep_vdd: bool,
+) {
+    let should_release_hook = {
+        let mut focused = state
+            .focused_screen_window
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if focused.as_deref() == Some(window_label) {
+            *focused = None;
+            true
+        } else {
+            false
+        }
+    };
+    if should_release_hook {
+        crate::win32::set_keyboard_capture(false, "right_ctrl");
+        crate::win32::set_relative_mouse(false);
+    }
+    let prev = state.active_screens.lock().await.remove(window_label);
+    if let Some(mut active) = prev {
+        close_active_gui_screen(&mut active, keep_vdd).await;
+    }
+}
+
+pub(crate) async fn stop_all_screen_sessions(state: &GuiState) {
+    *state
+        .focused_screen_window
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     crate::win32::set_keyboard_capture(false, "right_ctrl");
     crate::win32::set_relative_mouse(false);
-    let prev = state.active_screen.lock().await.take();
-    if let Some(mut active) = prev {
-        if let Some(mut inp) = active.input_send {
-            if let Ok(bytes) = InputFrame::ReleaseAll.encode_to_bytes() {
-                let _ = inp.send_encoded(&bytes).await;
-            }
-            if let Ok(bytes) = InputFrame::Close.encode_to_bytes() {
-                let _ = inp.send_encoded(&bytes).await;
-            }
-            let _ = inp.finish().await;
-        }
-        if let Ok(bytes) = ScreenFrame::Stop(ScreenStop {
-            reason: if keep_vdd {
-                "switch".to_owned()
-            } else {
-                "client closed".to_owned()
-            },
-        })
-        .encode_to_bytes()
-        {
-            let _ = active.screen_send.send_encoded(&bytes).await;
-        }
-        let _ = active.screen_send.finish().await;
+    let drained: Vec<ActiveGuiScreen> = state
+        .active_screens
+        .lock()
+        .await
+        .drain()
+        .map(|(_, v)| v)
+        .collect();
+    for mut active in drained {
+        close_active_gui_screen(&mut active, false).await;
     }
+}
+
+async fn close_active_gui_screen(active: &mut ActiveGuiScreen, keep_vdd: bool) {
+    if let Some(mut inp) = active.input_send.take() {
+        if let Ok(bytes) = InputFrame::ReleaseAll.encode_to_bytes() {
+            let _ = inp.send_encoded(&bytes).await;
+        }
+        if let Ok(bytes) = InputFrame::Close.encode_to_bytes() {
+            let _ = inp.send_encoded(&bytes).await;
+        }
+        let _ = inp.finish().await;
+    }
+    if let Ok(bytes) = ScreenFrame::Stop(ScreenStop {
+        reason: if keep_vdd {
+            "switch".to_owned()
+        } else {
+            "client closed".to_owned()
+        },
+    })
+    .encode_to_bytes()
+    {
+        let _ = active.screen_send.send_encoded(&bytes).await;
+    }
+    let _ = active.screen_send.finish().await;
 }
 
 #[tauri::command]
 pub async fn screen_viewport_update(
+    window: tauri::WebviewWindow,
     state: State<'_, GuiState>,
     width: u32,
     height: u32,
     mode: Option<String>,
 ) -> Result<(), String> {
-    let mut guard = state.active_screen.lock().await;
-    if let Some(active) = guard.as_mut() {
+    let mut guard = state.active_screens.lock().await;
+    if let Some(active) = guard.get_mut(window.label()) {
         let mode_val = match mode.as_deref() {
             Some(m) => parse_screen_mode(Some(m), ScreenMode::Unspecified) as i32,
             None => 0,
@@ -677,8 +729,8 @@ pub async fn screen_viewport_update(
             height,
             mode: mode_val,
         })
-            .encode_to_bytes()
-            .map_err(err_str)?;
+        .encode_to_bytes()
+        .map_err(err_str)?;
         active
             .screen_send
             .send_encoded(&bytes)
@@ -689,9 +741,12 @@ pub async fn screen_viewport_update(
 }
 
 #[tauri::command]
-pub async fn screen_request_keyframe(state: State<'_, GuiState>) -> Result<(), String> {
-    let mut guard = state.active_screen.lock().await;
-    if let Some(active) = guard.as_mut() {
+pub async fn screen_request_keyframe(
+    window: tauri::WebviewWindow,
+    state: State<'_, GuiState>,
+) -> Result<(), String> {
+    let mut guard = state.active_screens.lock().await;
+    if let Some(active) = guard.get_mut(window.label()) {
         let bytes = ScreenFrame::RequestKeyframe
             .encode_to_bytes()
             .map_err(err_str)?;
@@ -705,9 +760,12 @@ pub async fn screen_request_keyframe(state: State<'_, GuiState>) -> Result<(), S
 }
 
 #[tauri::command]
-pub async fn screen_send_sas(state: State<'_, GuiState>) -> Result<(), String> {
-    let mut guard = state.active_screen.lock().await;
-    if let Some(active) = guard.as_mut() {
+pub async fn screen_send_sas(
+    window: tauri::WebviewWindow,
+    state: State<'_, GuiState>,
+) -> Result<(), String> {
+    let mut guard = state.active_screens.lock().await;
+    if let Some(active) = guard.get_mut(window.label()) {
         let bytes = ScreenFrame::SendSas.encode_to_bytes().map_err(err_str)?;
         active
             .screen_send
@@ -718,9 +776,34 @@ pub async fn screen_send_sas(state: State<'_, GuiState>) -> Result<(), String> {
     Ok(())
 }
 
-async fn send_input_frame(state: &GuiState, frame: InputFrame) -> Result<(), String> {
-    let mut guard = state.active_screen.lock().await;
-    if let Some(active) = guard.as_mut()
+async fn send_input_frame_for_window(
+    state: &GuiState,
+    window_label: &str,
+    frame: InputFrame,
+) -> Result<(), String> {
+    let mut guard = state.active_screens.lock().await;
+    if let Some(active) = guard.get_mut(window_label)
+        && let Some(inp) = active.input_send.as_mut()
+    {
+        let bytes = frame.encode_to_bytes().map_err(err_str)?;
+        inp.send_encoded(&bytes).await.map_err(err_str)?;
+    }
+    Ok(())
+}
+
+async fn send_input_frame_focused(state: &GuiState, frame: InputFrame) -> Result<(), String> {
+    let target = state
+        .focused_screen_window
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let mut guard = state.active_screens.lock().await;
+    let active = match target.as_deref() {
+        Some(lbl) => guard.get_mut(lbl),
+        None if guard.len() == 1 => guard.values_mut().next(),
+        None => None,
+    };
+    if let Some(active) = active
         && let Some(inp) = active.input_send.as_mut()
     {
         let bytes = frame.encode_to_bytes().map_err(err_str)?;
@@ -731,21 +814,29 @@ async fn send_input_frame(state: &GuiState, frame: InputFrame) -> Result<(), Str
 
 #[tauri::command]
 pub async fn send_input_key(
+    window: tauri::WebviewWindow,
     state: State<'_, GuiState>,
     hid_usage: u32,
     pressed: bool,
 ) -> Result<(), String> {
-    send_input_frame(&state, InputFrame::Key(KeyEvent { hid_usage, pressed })).await
+    send_input_frame_for_window(
+        &state,
+        window.label(),
+        InputFrame::Key(KeyEvent { hid_usage, pressed }),
+    )
+    .await
 }
 
 #[tauri::command]
 pub async fn send_input_mouse_abs(
+    window: tauri::WebviewWindow,
     state: State<'_, GuiState>,
     x_norm: u32,
     y_norm: u32,
 ) -> Result<(), String> {
-    send_input_frame(
+    send_input_frame_for_window(
         &state,
+        window.label(),
         InputFrame::MouseAbs(MouseAbsEvent { x_norm, y_norm }),
     )
     .await
@@ -753,12 +844,14 @@ pub async fn send_input_mouse_abs(
 
 #[tauri::command]
 pub async fn send_input_mouse_button(
+    window: tauri::WebviewWindow,
     state: State<'_, GuiState>,
     button: u32,
     pressed: bool,
 ) -> Result<(), String> {
-    send_input_frame(
+    send_input_frame_for_window(
         &state,
+        window.label(),
         InputFrame::MouseButton(MouseButtonEvent { button, pressed }),
     )
     .await
@@ -766,12 +859,14 @@ pub async fn send_input_mouse_button(
 
 #[tauri::command]
 pub async fn send_input_mouse_wheel(
+    window: tauri::WebviewWindow,
     state: State<'_, GuiState>,
     delta_x: i32,
     delta_y: i32,
 ) -> Result<(), String> {
-    send_input_frame(
+    send_input_frame_for_window(
         &state,
+        window.label(),
         InputFrame::MouseWheel(MouseWheelEvent { delta_x, delta_y }),
     )
     .await
@@ -779,13 +874,15 @@ pub async fn send_input_mouse_wheel(
 
 #[tauri::command]
 pub async fn send_input_lock_state(
+    window: tauri::WebviewWindow,
     state: State<'_, GuiState>,
     caps_lock: bool,
     num_lock: bool,
     scroll_lock: bool,
 ) -> Result<(), String> {
-    send_input_frame(
+    send_input_frame_for_window(
         &state,
+        window.label(),
         InputFrame::LockState(LockStateEvent {
             caps_lock,
             num_lock,
@@ -796,37 +893,65 @@ pub async fn send_input_lock_state(
 }
 
 #[tauri::command]
-pub async fn send_input_release_all(state: State<'_, GuiState>) -> Result<(), String> {
-    send_input_frame(&state, InputFrame::ReleaseAll).await
+pub async fn send_input_release_all(
+    window: tauri::WebviewWindow,
+    state: State<'_, GuiState>,
+) -> Result<(), String> {
+    send_input_frame_for_window(&state, window.label(), InputFrame::ReleaseAll).await
 }
 
 #[tauri::command]
 pub async fn set_keyboard_capture(
+    window: tauri::WebviewWindow,
     state: State<'_, GuiState>,
     enabled: bool,
     escape_mode: String,
 ) -> Result<(), String> {
     crate::win32::set_keyboard_capture(enabled, &escape_mode);
     if !enabled {
-        let _ = send_input_frame(&state, InputFrame::ReleaseAll).await;
+        {
+            let mut focused = state
+                .focused_screen_window
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if focused.as_deref() == Some(window.label()) {
+                *focused = None;
+            }
+        }
+        let _ = send_input_frame_for_window(&state, window.label(), InputFrame::ReleaseAll).await;
     } else {
+        *state
+            .focused_screen_window
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(window.label().to_owned());
         crate::win32::keyboard_hook_status()?;
     }
     Ok(())
 }
 
 #[tauri::command]
-pub async fn set_relative_mouse(enabled: bool) -> Result<(), String> {
+pub async fn set_relative_mouse(
+    window: tauri::WebviewWindow,
+    state: State<'_, GuiState>,
+    enabled: bool,
+) -> Result<(), String> {
+    if enabled {
+        *state
+            .focused_screen_window
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(window.label().to_owned());
+    }
     crate::win32::set_relative_mouse(enabled);
     Ok(())
 }
 
 pub async fn forward_hook_key(state: &GuiState, hid_usage: u32, pressed: bool) {
-    let _ = send_input_frame(state, InputFrame::Key(KeyEvent { hid_usage, pressed })).await;
+    let _ =
+        send_input_frame_focused(state, InputFrame::Key(KeyEvent { hid_usage, pressed })).await;
 }
 
 pub async fn forward_relative_mouse(state: &GuiState, dx: i32, dy: i32) {
-    let _ = send_input_frame(
+    let _ = send_input_frame_focused(
         state,
         InputFrame::MouseRel(natmux_proto::wire::MouseRelEvent { dx, dy }),
     )
@@ -834,7 +959,7 @@ pub async fn forward_relative_mouse(state: &GuiState, dx: i32, dy: i32) {
 }
 
 pub async fn forward_hook_release_all(state: &GuiState) {
-    let _ = send_input_frame(state, InputFrame::ReleaseAll).await;
+    let _ = send_input_frame_focused(state, InputFrame::ReleaseAll).await;
 }
 
 async fn send_clipboard_text_inner(state: &GuiState, text: String) -> Result<(), String> {
@@ -917,17 +1042,29 @@ async fn send_clipboard_image_inner(
 }
 
 #[tauri::command]
-pub async fn send_input_text(state: State<'_, GuiState>, text: String) -> Result<(), String> {
+pub async fn send_input_text(
+    window: tauri::WebviewWindow,
+    state: State<'_, GuiState>,
+    text: String,
+) -> Result<(), String> {
     if text.len() > MAX_TEXT_INPUT_BYTES {
         return Err(format!(
             "text exceeds maximum input length ({MAX_TEXT_INPUT_BYTES} bytes)"
         ));
     }
-    send_input_frame(&state, InputFrame::TextInput(TextInputEvent { text })).await
+    send_input_frame_for_window(
+        &state,
+        window.label(),
+        InputFrame::TextInput(TextInputEvent { text }),
+    )
+    .await
 }
 
 #[tauri::command]
-pub async fn paste_clipboard_as_keystrokes(state: State<'_, GuiState>) -> Result<usize, String> {
+pub async fn paste_clipboard_as_keystrokes(
+    window: tauri::WebviewWindow,
+    state: State<'_, GuiState>,
+) -> Result<usize, String> {
     let text = read_clipboard_text().map_err(err_str)?;
     let Some(text) = text else {
         return Ok(0);
@@ -941,7 +1078,12 @@ pub async fn paste_clipboard_as_keystrokes(state: State<'_, GuiState>) -> Result
         ));
     }
     let char_count = text.chars().count();
-    send_input_frame(&state, InputFrame::TextInput(TextInputEvent { text })).await?;
+    send_input_frame_for_window(
+        &state,
+        window.label(),
+        InputFrame::TextInput(TextInputEvent { text }),
+    )
+    .await?;
     Ok(char_count)
 }
 
@@ -1916,25 +2058,47 @@ fn fit_session_window_size(mon_log_w: f64, mon_log_h: f64, aspect_w: f64, aspect
 }
 
 #[tauri::command]
-pub async fn open_session_window(app: AppHandle, host: String) -> Result<(), String> {
-    if let Some(win) = app.get_webview_window("session") {
+pub async fn open_session_window(
+    app: AppHandle,
+    state: State<'_, GuiState>,
+    host: String,
+    new_window: Option<bool>,
+    source_id: Option<String>,
+) -> Result<(), String> {
+    let is_new = new_window.unwrap_or(false);
+    if !is_new && let Some(win) = app.get_webview_window("session") {
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
         let _ = app.emit_to("session", "session-open-host", host);
         return Ok(());
     }
-    let encoded: String = host
-        .bytes()
-        .map(|b| {
-            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
-                (b as char).to_string()
-            } else {
-                format!("%{b:02X}")
-            }
-        })
-        .collect();
-    let url = format!("index.html?window=session&host={encoded}");
+    let encode_q = |raw: &str| -> String {
+        raw.bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+                    (b as char).to_string()
+                } else {
+                    format!("%{b:02X}")
+                }
+            })
+            .collect()
+    };
+    let mut url = format!("index.html?window=session&host={}", encode_q(&host));
+    if let Some(src) = source_id.as_deref().filter(|s| !s.is_empty()) {
+        url.push_str("&source=");
+        url.push_str(&encode_q(src));
+    }
+    let label = if is_new {
+        state.next_session_window_label()
+    } else {
+        "session".to_owned()
+    };
+    let title = if let Some(src) = source_id.as_deref().filter(|s| !s.is_empty()) {
+        format!("natmux — {host} ({src})")
+    } else {
+        format!("natmux — {host}")
+    };
     let (mut win_w, mut win_h) = (984.0_f64, 680.0_f64);
     if let Ok(Some(mon)) = app.primary_monitor() {
         let scale = mon.scale_factor().max(1.0);
@@ -1943,8 +2107,8 @@ pub async fn open_session_window(app: AppHandle, host: String) -> Result<(), Str
         (win_w, win_h) = fit_session_window_size(log_w, log_h, 16.0, 9.0);
     }
     let mut builder =
-        tauri::WebviewWindowBuilder::new(&app, "session", tauri::WebviewUrl::App(url.into()))
-            .title("natmux — Сесія")
+        tauri::WebviewWindowBuilder::new(&app, &label, tauri::WebviewUrl::App(url.into()))
+            .title(&title)
             .inner_size(win_w, win_h)
             .min_inner_size(720.0, 460.0)
             .center();
@@ -1959,19 +2123,17 @@ pub async fn open_session_window(app: AppHandle, host: String) -> Result<(), Str
 #[tauri::command]
 pub async fn fit_session_window_aspect(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     width: u32,
     height: u32,
 ) -> Result<(), String> {
     if width == 0 || height == 0 {
         return Ok(());
     }
-    let Some(win) = app.get_webview_window("session") else {
-        return Ok(());
-    };
-    if win.is_maximized().unwrap_or(false) || win.is_fullscreen().unwrap_or(false) {
+    if window.is_maximized().unwrap_or(false) || window.is_fullscreen().unwrap_or(false) {
         return Ok(());
     }
-    let mon = win
+    let mon = window
         .current_monitor()
         .ok()
         .flatten()
@@ -1981,7 +2143,7 @@ pub async fn fit_session_window_aspect(
         let log_w = mon.size().width as f64 / scale;
         let log_h = mon.size().height as f64 / scale;
         let (win_w, win_h) = fit_session_window_size(log_w, log_h, width as f64, height as f64);
-        let _ = win.set_size(tauri::LogicalSize::new(win_w, win_h));
+        let _ = window.set_size(tauri::LogicalSize::new(win_w, win_h));
     }
     Ok(())
 }

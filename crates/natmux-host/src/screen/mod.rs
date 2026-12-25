@@ -693,11 +693,14 @@ mod win_session {
                             "0 active monitors detected on host; auto-enabling temporary virtual display"
                         );
                     }
-                    match super::virtual_display::VirtualDisplayGuard::create(
+                    match super::virtual_display::VirtualDisplayGuard::create_with_placement(
                         vdd_w,
                         vdd_h,
                         vdd_fps,
                         make_primary,
+                        super::virtual_display::VirtualDisplayPlacement::parse(
+                            &start_req.virtual_placement,
+                        ),
                     ) {
                         Ok(guard) => {
                             let mon_name = guard.monitor_name.clone();

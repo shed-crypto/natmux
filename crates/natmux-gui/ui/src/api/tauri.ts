@@ -223,6 +223,7 @@ export const api = {
     useVirtualDisplay?: boolean,
     virtualMakePrimary?: boolean,
     virtualFps?: number,
+    virtualPlacement?: "right" | "left" | "above" | "below",
   ) =>
     invoke<ScreenSession>("start_screen_session", {
       targetHost,
@@ -234,6 +235,7 @@ export const api = {
       useVirtualDisplay: useVirtualDisplay ?? false,
       virtualMakePrimary: virtualMakePrimary ?? false,
       virtualFps: virtualFps ?? 60,
+      virtualPlacement: virtualPlacement ?? "right",
     }),
   stopScreenSession: (keepVdd?: boolean) =>
     invoke<void>("stop_screen_session", { keepVdd: keepVdd ?? false }),
@@ -335,7 +337,15 @@ export const api = {
   hostStart: () => invoke<void>("host_start_cmd"),
   hostStop: () => invoke<void>("host_stop_cmd"),
   hostSetAutostart: (enabled: boolean) => invoke<void>("host_set_autostart_cmd", { enabled }),
-  openSessionWindow: (host: string) => invoke<void>("open_session_window", { host }),
+  openSessionWindow: (
+    host: string,
+    opts?: { newWindow?: boolean; sourceId?: string },
+  ) =>
+    invoke<void>("open_session_window", {
+      host,
+      newWindow: opts?.newWindow ?? false,
+      sourceId: opts?.sourceId ?? null,
+    }),
   fitSessionWindowAspect: (width: number, height: number) =>
     invoke<void>("fit_session_window_aspect", { width, height }),
   focusMainWindow: () => invoke<void>("focus_main_window"),
