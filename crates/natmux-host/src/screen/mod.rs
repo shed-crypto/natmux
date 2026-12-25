@@ -40,6 +40,7 @@ pub fn enable_per_monitor_dpi_aware_v2() {
 }
 
 const MAX_CONCURRENT_SCREEN_SESSIONS: usize = 16;
+#[cfg(windows)]
 const MAX_VIRTUAL_DISPLAYS: usize = 16;
 
 #[derive(Debug, Clone)]
@@ -535,13 +536,13 @@ mod win_session {
     use std::time::{Duration, Instant};
 
     use natmux_net::{FramedRecvStream, FramedSendStream, NatmuxConnection};
+    use natmux_proto::ErrorCode;
     use natmux_proto::StreamType;
     use natmux_proto::wire::control::OpenAccepted;
     use natmux_proto::wire::screen::{
         CursorPosition, ScreenFrame, ScreenSourceKind, ScreenStartRequest, ScreenStop,
     };
     use natmux_proto::wire::video::{VideoFrame, VideoFrameChunk, VideoStreamHeader};
-    use natmux_proto::ErrorCode;
     use tokio::sync::{mpsc, watch};
     use tracing::{debug, info, warn};
     use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFShutdown, MFStartup};
