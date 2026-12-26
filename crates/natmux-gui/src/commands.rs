@@ -550,6 +550,7 @@ pub async fn start_screen_session(
     let event_win_label = win_label.clone();
     tokio::spawn(async move {
         let mut cursor_shapes: HashMap<u64, (u32, u32, u32, u32, String)> = HashMap::new();
+        let mut stopped_emitted = false;
         while let Ok(Some(raw)) = screen_recv.recv_raw().await {
             let Ok(frame) = ScreenFrame::from_raw(raw) else {
                 break;
@@ -617,13 +618,33 @@ pub async fn start_screen_session(
                         .get(&event_win_label)
                         .is_some_and(|s| s.gen_id == gen_id);
                     if !is_current {
+                        stopped_emitted = true;
                         break;
                     }
+                    stopped_emitted = true;
                 }
                 let _ = app_events.emit_to(&event_win_label, "screen-event", p);
                 if stop {
                     break;
                 }
+            }
+        }
+        if !stopped_emitted {
+            let is_current = app_events
+                .state::<GuiState>()
+                .active_screens
+                .lock()
+                .await
+                .get(&event_win_label)
+                .is_some_and(|s| s.gen_id == gen_id);
+            if is_current {
+                let _ = app_events.emit_to(
+                    &event_win_label,
+                    "screen-event",
+                    ScreenEventPayload::Stopped {
+                        reason: "stream disconnected".to_owned(),
+                    },
+                );
             }
         }
     });
