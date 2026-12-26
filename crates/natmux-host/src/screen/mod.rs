@@ -735,9 +735,9 @@ mod win_session {
                             if headless_auto_vdd {
                                 auto_created_vdd_name = Some(mon_name.clone());
                             }
-                            let mut owners = HashSet::new();
+                            let mut owners = std::collections::HashSet::new();
                             owners.insert(session_id.to_owned());
-                            vdd_slots.push(ActiveVddSlot { guard, owners });
+                            vdd_slots.push(super::ActiveVddSlot { guard, owners });
                             Ok(Some(mon_name))
                         }
                         Err(e) => Err(e),

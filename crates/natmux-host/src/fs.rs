@@ -1392,7 +1392,7 @@ mod tests {
             peer_name: None,
         };
         let err = resolve_target_path("C:relative.txt", &admin).unwrap_err();
-        assert_eq!(err.0, ErrorCode::InvalidArgument);
+        assert_eq!(err.0, ErrorCode::Forbidden);
 
         #[cfg(windows)]
         {
