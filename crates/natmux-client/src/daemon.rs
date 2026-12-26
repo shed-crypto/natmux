@@ -1141,15 +1141,9 @@ async fn handle_incoming_support_connection(
         let mut offers = core.pending_offers.lock().await;
         let now = Instant::now();
         offers.retain(|_, o| o.expires_at > now);
-        offers.remove(&tag_bytes).map(|o| {
-            (
-                o.offer_id,
-                o.secret,
-                o.alias,
-                o.role,
-                o.connected_tx,
-            )
-        })
+        offers
+            .remove(&tag_bytes)
+            .map(|o| (o.offer_id, o.secret, o.alias, o.role, o.connected_tx))
     };
     let Some((offer_id, secret, alias, role, connected_tx)) = matched else {
         conn.close_with_error(ErrorCode::Unauthorized, "unknown or expired support offer");

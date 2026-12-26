@@ -343,7 +343,9 @@ fn resolve_target_path(
                 if rest.len() > 2 && !rest[2..].starts_with('/') {
                     return Err((
                         ErrorCode::InvalidArgument,
-                        format!("drive-relative path `{raw_path}` is not allowed; use `{drive}/...`"),
+                        format!(
+                            "drive-relative path `{raw_path}` is not allowed; use `{drive}/...`"
+                        ),
                     ));
                 }
                 let drive_rest = rest[2..].strip_prefix('/').unwrap_or(&rest[2..]);
