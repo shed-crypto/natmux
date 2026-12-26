@@ -708,6 +708,14 @@ async fn execute_list(
         tokio::task::spawn_blocking(
             move || -> Result<(Vec<FsEntry>, Option<String>), (ErrorCode, String)> {
                 verify_existing_path_in_root(&target.candidate_path, &target.canonical_root)?;
+                let meta = std::fs::metadata(&target.candidate_path)
+                    .map_err(|err| (map_io_error_code(&err), err.to_string()))?;
+                if !meta.is_dir() {
+                    return Err((
+                        ErrorCode::InvalidArgument,
+                        format!("`{}` is not a directory", target.candidate_path.display()),
+                    ));
+                }
                 let dir_iter = std::fs::read_dir(&target.candidate_path)
                     .map_err(|err| (map_io_error_code(&err), err.to_string()))?;
                 let mut collected = Vec::new();

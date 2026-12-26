@@ -22,7 +22,7 @@ pub use config::{
     ConfigPaths, ExecPolicyConfig, FsConfig, HostConfig, HostLimits, HostState, HostUiConfig,
     MirrorPtyMode, PeersStore, RelayConfig, RelayModePreset, SavedPeer, ScreenConfig,
     ShellProfileConfig, ShellsConfig, init_client_state, init_host_state, parse_duration,
-    resolve_config_dir, write_atomic,
+    resolve_config_dir, validate_peer_alias, write_atomic,
 };
 pub use endpoint::{
     ActiveConnectionRegistry, ConnectionStatsSummary, EndpointConfig, FramedBiStream,

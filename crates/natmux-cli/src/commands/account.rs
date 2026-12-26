@@ -133,6 +133,7 @@ async fn status_account(ctx: &Context) -> Result<(), CliError> {
 }
 
 async fn logout_account(ctx: &Context) -> Result<(), CliError> {
+    let existed = ctx.paths.account_key().exists();
     let daemon = DaemonClient::new(ctx.paths.clone());
     match daemon.account_logout().await {
         Ok(()) => {}
@@ -142,7 +143,11 @@ async fn logout_account(ctx: &Context) -> Result<(), CliError> {
         Err(err) => return Err(err.into()),
     }
 
-    let msg = "logged out of personal account (removed account.key)".to_owned();
+    let msg = if existed {
+        "logged out of personal account (removed account.key)".to_owned()
+    } else {
+        "no personal account is currently logged in".to_owned()
+    };
     emit(
         ctx.format,
         &LogoutReport {

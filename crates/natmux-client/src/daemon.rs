@@ -416,15 +416,41 @@ impl DaemonCore {
         let raw_code = generate_short_code();
         let norm_code = normalize_short_code(&raw_code)?;
         let short_code = format_short_code(&norm_code);
-        let alias = req
+        let alias = match req
             .alias
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map_or_else(|| format!("support-{norm_code}"), ToOwned::to_owned);
+        {
+            Some(explicit) => {
+                natmux_net::validate_peer_alias(explicit)
+                    .map_err(|e| ClientError::InvalidArgument(e.to_string()))?;
+                explicit.to_owned()
+            }
+            None => format!("support-{norm_code}"),
+        };
 
         let relay_only = req.relay_only || self.state.read().await.config.relay_only;
-        let endpoint_addr = self.pool.endpoint().addr();
+        let mut endpoint_addr = self.pool.endpoint().addr();
+        if relay_only
+            && !endpoint_addr
+                .addrs
+                .iter()
+                .any(|a| matches!(a, iroh::TransportAddr::Relay(_)))
+        {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                endpoint_addr = self.pool.endpoint().addr();
+                if endpoint_addr
+                    .addrs
+                    .iter()
+                    .any(|a| matches!(a, iroh::TransportAddr::Relay(_)))
+                {
+                    break;
+                }
+            }
+        }
         let mut relay_url = None;
         let mut direct_addrs = Vec::new();
         for addr in endpoint_addr.addrs {
@@ -435,6 +461,12 @@ impl DaemonCore {
                 }
                 _ => {}
             }
+        }
+        if relay_only && relay_url.is_none() && direct_addrs.is_empty() {
+            return Err(ClientError::InvalidArgument(
+                "relay-only support offer requires an active relay connection; try again in a moment"
+                    .to_owned(),
+            ));
         }
 
         let invite = SupportInvite {
@@ -521,10 +553,7 @@ impl DaemonCore {
                     });
                 }
                 Err(_) => {
-                    return Err(ClientError::RemoteRejected {
-                        code: ErrorCode::NotFound,
-                        message: "timed out waiting for peer to join support offer".to_owned(),
-                    });
+                    return Err(ClientError::Timeout(budget));
                 }
             }
         }
@@ -676,11 +705,8 @@ impl DaemonCore {
         new_name: &str,
     ) -> Result<(), ClientError> {
         let trimmed = new_name.trim();
-        if trimmed.is_empty() {
-            return Err(ClientError::InvalidArgument(
-                "new peer name must not be empty".to_owned(),
-            ));
-        }
+        natmux_net::validate_peer_alias(trimmed)
+            .map_err(|e| ClientError::InvalidArgument(e.to_string()))?;
         let mut state = self.state.write().await;
         state.peers.rename(old_name, trimmed)?;
         state.peers.save(&state.paths.peers())?;
@@ -775,12 +801,19 @@ impl DaemonCore {
                 source,
             })?,
         };
-        let bytes = tokio::fs::read(&binary_path)
-            .await
-            .map_err(|source| ClientError::Io {
-                context: "read upgrade binary",
-                source,
-            })?;
+        let bytes = tokio::fs::read(&binary_path).await.map_err(|source| {
+            if source.kind() == std::io::ErrorKind::NotFound {
+                ClientError::RemoteRejected {
+                    code: ErrorCode::NotFound,
+                    message: format!("upgrade binary not found: {}", binary_path.display()),
+                }
+            } else {
+                ClientError::Io {
+                    context: "read upgrade binary",
+                    source,
+                }
+            }
+        })?;
         if bytes.is_empty() {
             return Err(ClientError::RemoteRejected {
                 code: ErrorCode::InvalidArgument,

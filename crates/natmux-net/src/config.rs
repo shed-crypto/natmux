@@ -785,6 +785,24 @@ impl ClientConfig {
     pub fn effective_address_lookup(&self) -> AddressLookupMode {
         self.address_lookup.unwrap_or_default()
     }
+
+    /// Applies environment variable overrides (`NATMUX_RELAY_ONLY`, `NATMUX_RELAY`,
+    /// `NATMUX_LAN_DISCOVERY`, `NATMUX_ADDRESS_LOOKUP`).
+    pub fn apply_env_overrides(&mut self) -> Result<(), NetError> {
+        if let Some(lan) = non_empty_env("NATMUX_LAN_DISCOVERY") {
+            self.lan_discovery = parse_bool_env("NATMUX_LAN_DISCOVERY", &lan)?;
+        }
+        if let Some(relay_only) = non_empty_env("NATMUX_RELAY_ONLY") {
+            self.relay_only = parse_bool_env("NATMUX_RELAY_ONLY", &relay_only)?;
+        }
+        if let Some(relay) = non_empty_env("NATMUX_RELAY") {
+            self.relay = Some(parse_relay_env(&relay));
+        }
+        if let Some(lookup) = non_empty_env("NATMUX_ADDRESS_LOOKUP") {
+            self.address_lookup = Some(parse_lookup_env(&lookup)?);
+        }
+        Ok(())
+    }
 }
 
 /// Authentication mechanism that originally authorized an [`AclEntry`].
@@ -1217,11 +1235,41 @@ pub struct ClientState {
     pub peers: PeersStore,
 }
 
+/// Validates a user-supplied peer alias so it cannot collide with `cp`/`ls` `<host>:<path>`
+/// syntax or Windows drive-letter prefixes (e.g. `c:~`).
+pub fn validate_peer_alias(alias: &str) -> Result<(), NetError> {
+    if alias.is_empty() || alias.trim() != alias {
+        return Err(NetError::InvalidConfig {
+            key: "alias".to_owned(),
+            reason: "peer alias must not be empty or have leading/trailing whitespace".to_owned(),
+        });
+    }
+    if alias
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, ':' | '/' | '\\'))
+    {
+        return Err(NetError::InvalidConfig {
+            key: "alias".to_owned(),
+            reason: format!("peer alias `{alias}` must not contain whitespace, `:`, `/`, or `\\`"),
+        });
+    }
+    if alias.len() == 1 && alias.as_bytes()[0].is_ascii_alphabetic() {
+        return Err(NetError::InvalidConfig {
+            key: "alias".to_owned(),
+            reason: format!(
+                "single-letter peer alias `{alias}` collides with Windows drive letters"
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Initializes host directories, identity key (`host.key`), `host.toml`, and `acl.toml`.
 pub fn init_host_state(paths: &ConfigPaths) -> Result<HostState, NetError> {
     paths.ensure_dir()?;
     let secret_key = load_or_generate_key(&paths.host_key())?;
-    let config = HostConfig::load_or_init(&paths.host_config())?;
+    let mut config = HostConfig::load_or_init(&paths.host_config())?;
+    config.apply_env_overrides()?;
     let acl = AclStore::load_or_init(&paths.acl())?;
     Ok(HostState {
         paths: paths.clone(),
@@ -1235,7 +1283,8 @@ pub fn init_host_state(paths: &ConfigPaths) -> Result<HostState, NetError> {
 pub fn init_client_state(paths: &ConfigPaths) -> Result<ClientState, NetError> {
     paths.ensure_dir()?;
     let secret_key = load_or_generate_key(&paths.client_key())?;
-    let config = ClientConfig::load_or_init(&paths.client_config())?;
+    let mut config = ClientConfig::load_or_init(&paths.client_config())?;
+    config.apply_env_overrides()?;
     let peers = PeersStore::load_or_init(&paths.peers())?;
     Ok(ClientState {
         paths: paths.clone(),
@@ -1407,5 +1456,18 @@ mod tests {
 
         assert!(acl.remove_ephemeral(&id));
         assert!(acl.find_by_id(&id).is_none());
+    }
+
+    #[test]
+    fn validate_peer_alias_rejects_ambiguous_names() {
+        for ok in ["office-pc", "laptop_2", "host.local", "домашній-пк"] {
+            assert!(validate_peer_alias(ok).is_ok(), "alias `{ok}` should pass");
+        }
+        for bad in ["", "  ", "bad name", "bad:name", "a/b", "a\\b", "c", "Z"] {
+            assert!(
+                validate_peer_alias(bad).is_err(),
+                "alias `{bad}` should fail"
+            );
+        }
     }
 }

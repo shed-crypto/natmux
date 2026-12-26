@@ -204,6 +204,7 @@ impl ActiveConnectionRegistry {
 pub struct NatmuxEndpoint {
     endpoint: Endpoint,
     alpn: Vec<u8>,
+    relay_only: bool,
     registry: Arc<ActiveConnectionRegistry>,
 }
 
@@ -217,7 +218,9 @@ impl NatmuxEndpoint {
             .relay_mode(cfg.relay_mode)
             .transport_config(transport_config);
 
-        if let Some(addr) = cfg.bind_addr {
+        if cfg.relay_only {
+            builder = builder.clear_ip_transports();
+        } else if let Some(addr) = cfg.bind_addr {
             builder = builder.bind_addr(addr)?;
         } else if let Some(port) = cfg.listen_port {
             builder = builder.bind_addr(SocketAddr::V4(SocketAddrV4::new(
@@ -237,6 +240,7 @@ impl NatmuxEndpoint {
         Ok(Self {
             endpoint,
             alpn: cfg.alpn,
+            relay_only: cfg.relay_only,
             registry: Arc::new(ActiveConnectionRegistry::new()),
         })
     }
@@ -278,7 +282,14 @@ impl NatmuxEndpoint {
         timeout: Duration,
     ) -> Result<NatmuxConnection, NetError> {
         let mut addr: EndpointAddr = addr.into();
-        if addr.id != self.endpoint.id() {
+        if self.relay_only {
+            addr = EndpointAddr::from_parts(
+                addr.id,
+                addr.addrs
+                    .into_iter()
+                    .filter(|tr| !matches!(tr, iroh::TransportAddr::Ip(_))),
+            );
+        } else if addr.id != self.endpoint.id() {
             let local_ips: std::collections::HashSet<std::net::IpAddr> =
                 self.endpoint.addr().ip_addrs().map(|s| s.ip()).collect();
             if !local_ips.is_empty() {

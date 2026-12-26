@@ -70,9 +70,11 @@ pub fn set_host_password(
 /// Clears the host password, increments `password_gen`, and revokes all
 /// `AuthSource::Password` ACL entries while keeping `Ticket` and `Account` peers intact.
 pub fn clear_host_password(cfg: &mut HostConfig, acl: &mut AclStore) -> (u64, Vec<EndpointId>) {
-    cfg.password_hash = None;
-    cfg.password_gen = cfg.password_gen.saturating_add(1);
+    let was_set = cfg.password_hash.take().is_some();
     let revoked = acl.revoke_password_peers(None);
+    if was_set || !revoked.is_empty() {
+        cfg.password_gen = cfg.password_gen.saturating_add(1);
+    }
     (cfg.password_gen, revoked)
 }
 
