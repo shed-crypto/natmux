@@ -78,7 +78,7 @@ mod win {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::ptr;
-    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock};
     use std::thread::JoinHandle;
 
@@ -109,6 +109,7 @@ mod win {
     const CURTAIN_TEXT: &str =
         "Remote admin session in progress — Press Ctrl+Alt+Del or Ctrl+Alt+Shift+P to unlock";
 
+    static CURTAIN_GEN: AtomicU64 = AtomicU64::new(0);
     static CURTAIN_CLAIMED: AtomicBool = AtomicBool::new(false);
     static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
     static CURTAIN_THREAD_ID: AtomicU32 = AtomicU32::new(0);
@@ -116,6 +117,7 @@ mod win {
     static ESCAPE_TX: OnceLock<Mutex<Option<watch::Sender<bool>>>> = OnceLock::new();
 
     pub struct PrivacyHandle {
+        gen_id: u64,
         hwnd: isize,
         thread_id: u32,
         join: Option<JoinHandle<()>>,
@@ -131,6 +133,7 @@ mod win {
                 "privacy mode is already active on this host".to_owned(),
             ));
         }
+        let gen_id = CURTAIN_GEN.fetch_add(1, Ordering::AcqRel) + 1;
 
         let (escaped_tx, escaped_rx) = watch::channel(false);
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(isize, u32), String>>(1);
@@ -160,6 +163,7 @@ mod win {
         match ready_rx.recv() {
             Ok(Ok((hwnd, thread_id))) => Ok((
                 PrivacyHandle {
+                    gen_id,
                     hwnd,
                     thread_id,
                     join: Some(join),
@@ -189,25 +193,30 @@ mod win {
     }
 
     pub fn deactivate(mut handle: PrivacyHandle) {
-        HOOK_ACTIVE.store(false, Ordering::Release);
-        if handle.hwnd != 0 {
-            unsafe {
-                let _ = PostMessageW(handle.hwnd as HWND, WM_CLOSE, 0, 0);
-            }
-        } else if handle.thread_id != 0 {
-            unsafe {
-                let _ = PostThreadMessageW(handle.thread_id, WM_QUIT, 0, 0);
+        let is_current = CURTAIN_GEN.load(Ordering::Acquire) == handle.gen_id;
+        if is_current {
+            HOOK_ACTIVE.store(false, Ordering::Release);
+            if handle.hwnd != 0 {
+                unsafe {
+                    let _ = PostMessageW(handle.hwnd as HWND, WM_CLOSE, 0, 0);
+                }
+            } else if handle.thread_id != 0 {
+                unsafe {
+                    let _ = PostThreadMessageW(handle.thread_id, WM_QUIT, 0, 0);
+                }
             }
         }
         if let Some(join) = handle.join.take() {
             let _ = join.join();
         }
-        if let Some(slot) = ESCAPE_TX.get() {
-            *slot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        if is_current {
+            if let Some(slot) = ESCAPE_TX.get() {
+                *slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            }
+            CURTAIN_CLAIMED.store(false, Ordering::Release);
         }
-        CURTAIN_CLAIMED.store(false, Ordering::Release);
     }
 
     fn wide(s: &str) -> Vec<u16> {

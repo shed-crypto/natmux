@@ -161,7 +161,7 @@ impl HostRuntime {
 
         let confirm = ConfirmationGate::new();
 
-        let ipc_server = HostIpcServer::bind(
+        let ipc_server = match HostIpcServer::bind(
             &state.paths,
             HostIpcContext {
                 endpoint: endpoint.clone(),
@@ -176,7 +176,13 @@ impl HostRuntime {
                 shutdown_tx: shutdown_tx.clone(),
                 upgrade: Some(upgrade.clone()),
             },
-        )?;
+        ) {
+            Ok(server) => server,
+            Err(err) => {
+                let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.close()).await;
+                return Err(err);
+            }
+        };
 
         Ok(Self {
             paths: state.paths,
@@ -521,29 +527,72 @@ pub async fn run_reverse_support(
         changed = shutdown_rx.changed() => {
             if changed.is_err() || *shutdown_rx.borrow() {
                 let _ = local_shutdown_tx.send(true);
-                let _ = endpoint.close().await;
+                let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.close()).await;
                 return Ok(());
             }
             unreachable!()
         }
-        res = endpoint.connect(invite.to_endpoint_addr(), Duration::from_secs(20)) => res?,
+        res = endpoint.connect(invite.to_endpoint_addr(), Duration::from_secs(20)) => match res {
+            Ok(conn) => conn,
+            Err(err) => {
+                let _ = local_shutdown_tx.send(true);
+                let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.close()).await;
+                return Err(err.into());
+            }
+        },
     };
 
-    let mut support_uni = conn.open_uni_stream(StreamType::Support).await?;
-    support_uni.send_raw(0x01, &invite.offer_tag()).await?;
-    support_uni.finish()?;
+    let mut support_uni = match conn.open_uni_stream(StreamType::Support).await {
+        Ok(u) => u,
+        Err(err) => {
+            let _ = local_shutdown_tx.send(true);
+            let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.close()).await;
+            let msg = err.to_string();
+            if msg.contains("unknown or expired support offer") {
+                return Err(HostError::IpcRejected {
+                    code: ErrorCode::Unauthorized,
+                    message: "unknown or expired support offer".to_owned(),
+                });
+            }
+            return Err(err.into());
+        }
+    };
+    if let Err(err) = support_uni.send_raw(0x01, &invite.offer_tag()).await {
+        let _ = local_shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.close()).await;
+        return Err(err.into());
+    }
+    if let Err(err) = support_uni.finish() {
+        let _ = local_shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.close()).await;
+        return Err(err.into());
+    }
 
     let peer = tokio::select! {
         changed = shutdown_rx.changed() => {
             if changed.is_err() || *shutdown_rx.borrow() {
                 conn.close(b"support session cancelled");
                 let _ = local_shutdown_tx.send(true);
-                let _ = endpoint.close().await;
+                let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.close()).await;
                 return Ok(());
             }
             unreachable!()
         }
-        res = host_handshake(conn.clone(), &gate) => res?,
+        res = host_handshake(conn.clone(), &gate) => match res {
+            Ok(peer) => peer,
+            Err(err) => {
+                let _ = local_shutdown_tx.send(true);
+                let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.close()).await;
+                let msg = err.to_string();
+                if msg.contains("unknown or expired support offer") {
+                    return Err(HostError::IpcRejected {
+                        code: ErrorCode::Unauthorized,
+                        message: "unknown or expired support offer".to_owned(),
+                    });
+                }
+                return Err(err.into());
+            }
+        },
     };
 
     audit.record(

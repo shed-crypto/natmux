@@ -1225,8 +1225,19 @@ mod win {
 
     impl PipeServerListener {
         pub fn bind(pipe_name: &str) -> Result<Self, HostError> {
-            let next_server = create_owner_only_named_pipe(pipe_name, true)
-                .map_err(|e| HostError::io(format!("create Named Pipe `{pipe_name}`"), e))?;
+            let next_server = create_owner_only_named_pipe(pipe_name, true).map_err(|e| {
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+                ) {
+                    HostError::IpcRejected {
+                        code: natmux_proto::ErrorCode::Busy,
+                        message: "host is already running for this config directory".to_owned(),
+                    }
+                } else {
+                    HostError::io(format!("create Named Pipe `{pipe_name}`"), e)
+                }
+            })?;
             Ok(Self {
                 pipe_name: pipe_name.to_owned(),
                 next_server,

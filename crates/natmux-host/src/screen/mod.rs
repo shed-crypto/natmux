@@ -1076,6 +1076,12 @@ mod win_session {
                                 ScreenFrame::Stop(stop) => {
                                     if stop.reason == "switch" {
                                         _auto_vdd_cleanup.release_on_drop = false;
+                                        let sub = subsystem.clone();
+                                        let stale_sid = session_id.to_owned();
+                                        tokio::spawn(async move {
+                                            tokio::time::sleep(Duration::from_secs(5)).await;
+                                            sub.release_virtual_displays_for_session(&stale_sid);
+                                        });
                                     } else {
                                         subsystem.release_virtual_displays_for_session(session_id);
                                     }
