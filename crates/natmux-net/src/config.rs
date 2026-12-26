@@ -893,6 +893,13 @@ impl AclStore {
             .find(|e| &e.endpoint_id == endpoint_id)
     }
 
+    /// Looks up a persistent authorized client in `acl.toml` by [`EndpointId`], excluding
+    /// transient ephemeral entries so they cannot bypass `session_ttl` via secretless reconnect.
+    #[must_use]
+    pub fn find_persistent_by_id(&self, endpoint_id: &EndpointId) -> Option<&AclEntry> {
+        self.peers.iter().find(|e| &e.endpoint_id == endpoint_id)
+    }
+
     /// Looks up an authorized client by display alias (persistent or ephemeral).
     #[must_use]
     pub fn find_by_name(&self, name: &str) -> Option<&AclEntry> {

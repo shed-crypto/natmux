@@ -7,7 +7,7 @@ pub mod input;
 pub mod privacy;
 pub mod virtual_display;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -43,6 +43,12 @@ const MAX_CONCURRENT_SCREEN_SESSIONS: usize = 16;
 #[cfg(windows)]
 const MAX_VIRTUAL_DISPLAYS: usize = 16;
 
+struct ActiveVddSlot {
+    #[allow(dead_code)]
+    guard: virtual_display::VirtualDisplayGuard,
+    owners: HashSet<String>,
+}
+
 #[derive(Debug, Clone)]
 struct ActiveScreenSession {
     session_id: String,
@@ -62,7 +68,7 @@ pub struct ScreenSubsystem {
     audit: Option<AuditLogger>,
     sessions: Arc<Mutex<HashMap<String, ActiveScreenSession>>>,
     active_label: Arc<Mutex<Option<String>>>,
-    active_vdds: Arc<Mutex<Vec<virtual_display::VirtualDisplayGuard>>>,
+    active_vdds: Arc<Mutex<Vec<ActiveVddSlot>>>,
     next_session_seq: Arc<AtomicU64>,
 }
 
@@ -154,12 +160,28 @@ impl ScreenSubsystem {
             .active_vdds
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(pos) = slots.iter().position(|g| g.monitor_name == monitor_name) {
+        if let Some(pos) = slots
+            .iter()
+            .position(|s| s.guard.monitor_name == monitor_name)
+        {
             slots.remove(pos);
             true
         } else {
             false
         }
+    }
+
+    /// Releases virtual display ownership for `session_id` and destroys any virtual displays
+    /// that no longer have active owning sessions.
+    pub fn release_virtual_displays_for_session(&self, session_id: &str) {
+        let mut slots = self
+            .active_vdds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for slot in slots.iter_mut() {
+            slot.owners.remove(session_id);
+        }
+        slots.retain(|slot| !slot.owners.is_empty());
     }
 
     /// Destroys all active virtual displays held by this subsystem.
@@ -674,16 +696,14 @@ mod win_session {
                     .active_vdds
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(existing_name) = requested_existing_vdd.and_then(|name| {
-                    vdd_slots
-                        .iter()
-                        .find(|g| {
-                            name == g.monitor_name
-                                || name.starts_with(&format!("{} ", g.monitor_name))
-                        })
-                        .map(|g| g.monitor_name.clone())
+                if let Some(existing_slot) = requested_existing_vdd.and_then(|name| {
+                    vdd_slots.iter_mut().find(|s| {
+                        name == s.guard.monitor_name
+                            || name.starts_with(&format!("{} ", s.guard.monitor_name))
+                    })
                 }) {
-                    Ok(Some(existing_name))
+                    existing_slot.owners.insert(session_id.to_owned());
+                    Ok(Some(existing_slot.guard.monitor_name.clone()))
                 } else if vdd_slots.len() >= super::MAX_VIRTUAL_DISPLAYS {
                     Err((
                         ErrorCode::Busy,
@@ -715,7 +735,9 @@ mod win_session {
                             if headless_auto_vdd {
                                 auto_created_vdd_name = Some(mon_name.clone());
                             }
-                            vdd_slots.push(guard);
+                            let mut owners = std::collections::HashSet::new();
+                            owners.insert(session_id.to_owned());
+                            vdd_slots.push(super::ActiveVddSlot { guard, owners });
                             Ok(Some(mon_name))
                         }
                         Err(e) => Err(e),
@@ -735,19 +757,26 @@ mod win_session {
 
         struct AutoVddCleanup<'a> {
             subsystem: &'a ScreenSubsystem,
+            session_id: String,
             monitor_name: Option<String>,
+            release_on_drop: bool,
         }
         impl Drop for AutoVddCleanup<'_> {
             fn drop(&mut self) {
                 if let Some(name) = self.monitor_name.take() {
                     info!(monitor = %name, "cleaning up auto-created headless virtual display");
-                    self.subsystem.remove_virtual_display(&name);
+                }
+                if self.release_on_drop {
+                    self.subsystem
+                        .release_virtual_displays_for_session(&self.session_id);
                 }
             }
         }
-        let _auto_vdd_cleanup = AutoVddCleanup {
+        let mut _auto_vdd_cleanup = AutoVddCleanup {
             subsystem,
+            session_id: session_id.to_owned(),
             monitor_name: auto_created_vdd_name,
+            release_on_drop: true,
         };
 
         let source_ref = if let Some(ref mon_name) = vdd_monitor_name {
@@ -1045,14 +1074,16 @@ mod win_session {
                                         .await;
                                 }
                                 ScreenFrame::Stop(stop) => {
-                                    if stop.reason != "switch" {
-                                        subsystem.clear_virtual_display();
+                                    if stop.reason == "switch" {
+                                        _auto_vdd_cleanup.release_on_drop = false;
+                                    } else {
+                                        subsystem.release_virtual_displays_for_session(session_id);
                                     }
                                     let _ = stop_tx.send(true);
                                     break;
                                 }
                                 ScreenFrame::Close => {
-                                    subsystem.clear_virtual_display();
+                                    subsystem.release_virtual_displays_for_session(session_id);
                                     let _ = stop_tx.send(true);
                                     break;
                                 }
@@ -1060,13 +1091,13 @@ mod win_session {
                             }
                         }
                         Ok(None) => {
-                            subsystem.clear_virtual_display();
+                            subsystem.release_virtual_displays_for_session(session_id);
                             let _ = stop_tx.send(true);
                             break;
                         }
                         Err(err) => {
                             warn!(error = %err, "Screen control stream error");
-                            subsystem.clear_virtual_display();
+                            subsystem.release_virtual_displays_for_session(session_id);
                             let _ = stop_tx.send(true);
                             break;
                         }
@@ -1423,9 +1454,7 @@ mod win_session {
                                 )
                             {
                                 capturer = CaptureSource::Desktop(new_cap);
-                                if let Some(e) = new_enc {
-                                    encoder = Some(e);
-                                }
+                                encoder = new_enc;
                                 crisp_enc.reset();
                                 pending_full_crisp = true;
                                 continue;

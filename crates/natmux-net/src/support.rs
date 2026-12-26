@@ -31,6 +31,8 @@ const RV_MAC_LEN: usize = 32;
 const RV_MAX_BODY_BYTES: usize = 16 * 1024;
 const RV_MAX_ENTRIES: usize = 1024;
 const RV_CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
+const RV_SERVER_IO_TIMEOUT: Duration = Duration::from_secs(10);
+const RV_SLOT_SALT: &[u8; 16] = b"natmux-rv-slotv2";
 
 /// Self-contained reverse support invite token (`natmux-sup1...`) allowing a client PC to
 /// dial out to an operator/bot without modifying `acl.toml`.
@@ -314,15 +316,22 @@ pub fn is_short_code(raw: &str) -> bool {
     normalize_short_code(raw).is_ok()
 }
 
-/// Derives the opaque rendezvous slot ID (32 hex chars) from a normalized short code.
+/// Derives the opaque rendezvous slot ID (32 hex chars) from a normalized short code using
+/// Argon2id with a fixed domain-separation salt to resist offline rainbow-table recovery.
 #[must_use]
 pub fn rendezvous_slot_id(normalized_code: &str) -> String {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"natmux-rv-slot-v1");
-    hasher.update(normalized_code.as_bytes());
-    let digest = hasher.finalize();
+    let mut raw_id = [0u8; 16];
+    if Argon2::default()
+        .hash_password_into(normalized_code.as_bytes(), RV_SLOT_SALT, &mut raw_id)
+        .is_err()
+    {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(RV_SLOT_SALT);
+        hasher.update(normalized_code.as_bytes());
+        raw_id.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
+    }
     let mut out = String::with_capacity(32);
-    for byte in &digest.as_bytes()[..16] {
+    for byte in &raw_id {
         use std::fmt::Write as _;
         let _ = write!(out, "{byte:02x}");
     }
@@ -471,7 +480,11 @@ impl RendezvousServer {
                     };
                     let slots = Arc::clone(&self.slots);
                     tokio::spawn(async move {
-                        let _ = handle_rv_conn(stream, slots).await;
+                        let _ = tokio::time::timeout(
+                            RV_SERVER_IO_TIMEOUT,
+                            handle_rv_conn(stream, slots),
+                        )
+                        .await;
                     });
                 }
             }
@@ -559,13 +572,15 @@ async fn handle_rv_conn(
                 .unwrap_or(DEFAULT_SUPPORT_OFFER_TTL_SECS)
                 .clamp(1, DEFAULT_SUPPORT_OFFER_TTL_SECS);
             let now = Instant::now();
-            let inserted = {
+            let status = {
                 let mut map = slots
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 map.retain(|_, v| v.expires_at > now);
-                if map.len() >= RV_MAX_ENTRIES && !map.contains_key(slot_id) {
-                    false
+                if map.contains_key(slot_id) {
+                    409
+                } else if map.len() >= RV_MAX_ENTRIES {
+                    503
                 } else {
                     map.insert(
                         slot_id.to_owned(),
@@ -574,13 +589,14 @@ async fn handle_rv_conn(
                             expires_at: now + Duration::from_secs(ttl_secs),
                         },
                     );
-                    true
+                    201
                 }
             };
-            if !inserted {
-                return write_http_response(&mut stream, 503, "Service Unavailable", b"").await;
+            match status {
+                409 => write_http_response(&mut stream, 409, "Conflict", b"").await,
+                503 => write_http_response(&mut stream, 503, "Service Unavailable", b"").await,
+                _ => write_http_response(&mut stream, 201, "Created", b"").await,
             }
-            write_http_response(&mut stream, 201, "Created", b"").await
         }
         "GET" => {
             let peek = parse_query_param(query, "peek").is_some_and(|v| v == "1" || v == "true");
@@ -860,11 +876,22 @@ mod tests {
         rendezvous_put(&base_url, "123-456", payload, 60)
             .await
             .unwrap();
+        let conflict = rendezvous_put(&base_url, "123-456", b"overwrite-attempt", 60)
+            .await
+            .unwrap_err();
+        assert!(
+            conflict.to_string().contains("409"),
+            "expected 409 Conflict, got: {conflict}"
+        );
         let peeked = rendezvous_get(&base_url, "123-456", true).await.unwrap();
         assert_eq!(peeked, payload);
         let fetched = rendezvous_get(&base_url, "123456", false).await.unwrap();
         assert_eq!(fetched, payload);
         assert!(rendezvous_get(&base_url, "123-456", false).await.is_err());
+        // Slot can be reused once burned.
+        rendezvous_put(&base_url, "123-456", payload, 60)
+            .await
+            .unwrap();
 
         let _ = tx.send(true);
         let _ = task.await;
