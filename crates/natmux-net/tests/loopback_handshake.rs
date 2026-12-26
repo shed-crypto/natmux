@@ -1368,3 +1368,96 @@ async fn quic_datagram_roundtrip_on_loopback() {
     client_ep.close().await;
     host_ep.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ephemeral_ticket_peer_cannot_open_second_secretless_connection() {
+    let host_dir = NodeDir::new("eph-host");
+    let client_dir = NodeDir::new("eph-client");
+    let host_paths = ConfigPaths::from_dir(host_dir.path());
+    let client_paths = ConfigPaths::from_dir(client_dir.path());
+
+    let host_state = init_host_state(&host_paths).unwrap();
+    let client_state = init_client_state(&client_paths).unwrap();
+
+    let host_ep = NatmuxEndpoint::bind(EndpointConfig::loopback(host_state.secret_key))
+        .await
+        .unwrap();
+    let client_ep = NatmuxEndpoint::bind(EndpointConfig::loopback(client_state.secret_key))
+        .await
+        .unwrap();
+
+    let shared_acl = Arc::new(RwLock::new(host_state.acl));
+    let pairing = Arc::new(PairingManager::new());
+    let ticket = pairing.create_ticket_with_options(
+        Role::Diagnostic,
+        None,
+        true,
+        Some(Duration::from_secs(60)),
+    );
+    let gate = HostHandshakeGate::from_host_config(
+        &host_state.config,
+        Arc::clone(&shared_acl),
+        Some(host_paths.acl()),
+        Arc::clone(&pairing),
+    );
+
+    // First connection using ephemeral ticket succeeds.
+    let g1 = gate.clone();
+    let h1 = host_ep.clone();
+    let host_task1 = tokio::spawn(async move {
+        let conn = h1.accept_connection(TEST_TIMEOUT).await?.unwrap();
+        host_handshake(conn, &g1).await
+    });
+    let conn1 = client_ep
+        .connect(host_ep.addr(), TEST_TIMEOUT)
+        .await
+        .unwrap();
+    client_handshake_with_options(
+        &conn1,
+        "eph-client",
+        vec![],
+        ClientHandshakeOptions {
+            pair_secret: Some(ticket.secret),
+            ..Default::default()
+        },
+        TEST_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    let peer1 = host_task1.await.unwrap().unwrap();
+    assert!(peer1.ephemeral);
+    assert_eq!(peer1.session_ttl, Some(Duration::from_secs(60)));
+
+    // Second secretless connection while first is active MUST be rejected.
+    let g2 = gate.clone();
+    let h2 = host_ep.clone();
+    let host_task2 = tokio::spawn(async move {
+        let conn = h2.accept_connection(TEST_TIMEOUT).await?.unwrap();
+        host_handshake(conn, &g2).await
+    });
+    let conn2 = client_ep
+        .connect(host_ep.addr(), TEST_TIMEOUT)
+        .await
+        .unwrap();
+    let err = client_handshake_with_options(
+        &conn2,
+        "eph-client",
+        vec![],
+        ClientHandshakeOptions::default(),
+        TEST_TIMEOUT,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        natmux_net::NetError::RemoteRejected {
+            code: ErrorCode::Unauthorized,
+            ..
+        }
+    ));
+    let _ = host_task2.await;
+
+    conn1.close(b"done");
+    client_ep.close().await;
+    host_ep.close().await;
+}

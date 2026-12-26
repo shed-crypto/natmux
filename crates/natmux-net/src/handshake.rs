@@ -466,7 +466,7 @@ async fn authenticate_peer(
 
     let existing = {
         let acl_guard = gate.acl.read().await;
-        acl_guard.find_by_id(&remote_id).cloned()
+        acl_guard.find_persistent_by_id(&remote_id).cloned()
     };
 
     let Some(entry) = existing else {
