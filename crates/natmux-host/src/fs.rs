@@ -337,7 +337,26 @@ fn resolve_target_path(
                 "absolute paths are forbidden for restricted filesystem peers".to_owned(),
             ));
         }
-        (PathBuf::from("/"), rest)
+        if cfg!(windows) {
+            if is_drive_prefix(rest) {
+                let drive = &rest[..2];
+                if rest.len() > 2 && !rest[2..].starts_with('/') {
+                    return Err((
+                        ErrorCode::InvalidArgument,
+                        format!("drive-relative path `{raw_path}` is not allowed; use `{drive}/...`"),
+                    ));
+                }
+                let drive_rest = rest[2..].strip_prefix('/').unwrap_or(&rest[2..]);
+                (PathBuf::from(format!("{drive}\\")), drive_rest)
+            } else {
+                return Err((
+                    ErrorCode::InvalidArgument,
+                    "bare `/` paths are ambiguous on Windows; use `C:/...` or `~/...`".to_owned(),
+                ));
+            }
+        } else {
+            (PathBuf::from("/"), rest)
+        }
     } else if is_drive_prefix(raw_path) {
         if !unrestricted {
             return Err((
@@ -346,6 +365,12 @@ fn resolve_target_path(
             ));
         }
         let drive = &raw_path[..2];
+        if raw_path.len() > 2 && !raw_path[2..].starts_with('/') {
+            return Err((
+                ErrorCode::InvalidArgument,
+                format!("drive-relative path `{raw_path}` is not allowed; use `{drive}/...`"),
+            ));
+        }
         let rest = raw_path[2..].strip_prefix('/').unwrap_or(&raw_path[2..]);
         let root_str = if cfg!(windows) {
             format!("{drive}\\")
@@ -1353,5 +1378,26 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root_dir);
         let _ = std::fs::remove_dir_all(&outside_dir);
+    }
+
+    #[test]
+    fn unrestricted_path_resolution_rejects_drive_relative_and_windows_bare_root() {
+        let admin = FsPeerPolicy {
+            role: Role::Admin,
+            peer_roots: None,
+            host_roots: BTreeMap::new(),
+            peer_id: None,
+            peer_name: None,
+        };
+        let err = resolve_target_path("C:relative.txt", &admin).unwrap_err();
+        assert_eq!(err.0, ErrorCode::InvalidArgument);
+
+        #[cfg(windows)]
+        {
+            let err = resolve_target_path("/Windows", &admin).unwrap_err();
+            assert_eq!(err.0, ErrorCode::InvalidArgument);
+            let ok = resolve_target_path("/C:/", &admin).unwrap();
+            assert!(ok.candidate_path.starts_with(&ok.canonical_root));
+        }
     }
 }

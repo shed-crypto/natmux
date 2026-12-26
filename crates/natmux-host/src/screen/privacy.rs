@@ -92,7 +92,7 @@ mod win {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, VK_CONTROL, VK_MENU, VK_SHIFT,
+        GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
@@ -109,6 +109,7 @@ mod win {
     const CURTAIN_TEXT: &str =
         "Remote admin session in progress — Press Ctrl+Alt+Del or Ctrl+Alt+Shift+P to unlock";
 
+    static CURTAIN_CLAIMED: AtomicBool = AtomicBool::new(false);
     static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
     static CURTAIN_THREAD_ID: AtomicU32 = AtomicU32::new(0);
     static CURTAIN_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -121,7 +122,10 @@ mod win {
     }
 
     pub fn activate() -> Result<(PrivacyHandle, watch::Receiver<bool>), (ErrorCode, String)> {
-        if HOOK_ACTIVE.load(Ordering::Acquire) {
+        if CURTAIN_CLAIMED
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
             return Err((
                 ErrorCode::Busy,
                 "privacy mode is already active on this host".to_owned(),
@@ -136,15 +140,22 @@ mod win {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(escaped_tx);
 
-        let join = std::thread::Builder::new()
+        let join = match std::thread::Builder::new()
             .name("natmux-privacy-curtain".to_owned())
             .spawn(move || run_curtain_thread(ready_tx))
-            .map_err(|e| {
-                (
+        {
+            Ok(j) => j,
+            Err(e) => {
+                *slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                CURTAIN_CLAIMED.store(false, Ordering::Release);
+                return Err((
                     ErrorCode::Internal,
                     format!("failed to spawn privacy curtain thread: {e}"),
-                )
-            })?;
+                ));
+            }
+        };
 
         match ready_rx.recv() {
             Ok(Ok((hwnd, thread_id))) => Ok((
@@ -157,10 +168,18 @@ mod win {
             )),
             Ok(Err(msg)) => {
                 let _ = join.join();
+                *slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                CURTAIN_CLAIMED.store(false, Ordering::Release);
                 Err((ErrorCode::Internal, msg))
             }
             Err(_) => {
                 let _ = join.join();
+                *slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                CURTAIN_CLAIMED.store(false, Ordering::Release);
                 Err((
                     ErrorCode::Internal,
                     "privacy curtain thread exited before initialization".to_owned(),
@@ -188,6 +207,7 @@ mod win {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         }
+        CURTAIN_CLAIMED.store(false, Ordering::Release);
     }
 
     fn wide(s: &str) -> Vec<u16> {
@@ -238,6 +258,12 @@ mod win {
                 if super::is_emergency_escape_combo(ctrl, alt, shift, kb.vkCode) {
                     signal_escape();
                     return 1;
+                }
+                let win = unsafe { GetAsyncKeyState(i32::from(VK_LWIN)) } < 0
+                    || unsafe { GetAsyncKeyState(i32::from(VK_RWIN)) } < 0;
+                if win && kb.vkCode == 0x4C {
+                    signal_escape();
+                    return unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) };
                 }
             }
             return 1;
@@ -354,7 +380,19 @@ mod win {
             return;
         }
         CURTAIN_HWND.store(hwnd as isize, Ordering::Release);
-        let _ = unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) };
+        let affinity_ok = unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) };
+        if affinity_ok == 0 {
+            CURTAIN_HWND.store(0, Ordering::Release);
+            CURTAIN_THREAD_ID.store(0, Ordering::Release);
+            CURTAIN_CLAIMED.store(false, Ordering::Release);
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            let _ = ready_tx.send(Err(
+                "SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) failed; refusing to activate privacy curtain because it would blind the remote stream".to_owned(),
+            ));
+            return;
+        }
         unsafe {
             ShowWindow(hwnd, SW_SHOWNA);
             let _ = InvalidateRect(hwnd, ptr::null(), 1);
@@ -399,6 +437,7 @@ mod win {
         HOOK_ACTIVE.store(false, Ordering::Release);
         CURTAIN_HWND.store(0, Ordering::Release);
         CURTAIN_THREAD_ID.store(0, Ordering::Release);
+        CURTAIN_CLAIMED.store(false, Ordering::Release);
         unsafe {
             let _ = UnhookWindowsHookEx(kb_hook);
             let _ = UnhookWindowsHookEx(ms_hook);
