@@ -418,6 +418,8 @@ impl ConnectionPool {
             .filter(|s| !s.is_empty());
 
         if let Some(ref alias) = requested_alias {
+            natmux_net::validate_peer_alias(alias)
+                .map_err(|e| ClientError::InvalidArgument(e.to_string()))?;
             let state = self.state.read().await;
             if let Some(existing) = state.peers.peers.get(alias)
                 && existing.endpoint_id != ticket.endpoint_id
@@ -503,6 +505,8 @@ impl ConnectionPool {
             .map(ToOwned::to_owned);
 
         if let Some(ref alias) = requested_alias {
+            natmux_net::validate_peer_alias(alias)
+                .map_err(|e| ClientError::InvalidArgument(e.to_string()))?;
             let state = self.state.read().await;
             if let Some(existing) = state.peers.peers.get(alias)
                 && existing.endpoint_id != endpoint_id

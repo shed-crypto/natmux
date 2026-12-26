@@ -604,6 +604,9 @@ async fn upload_single_file(
         .map_err(|e| ClientError::DaemonUnavailable(e.to_string()))??
     };
 
+    if resume_offset > 0 {
+        tracker.add(resume_offset);
+    }
     let mut sent = 0u64;
     let mut buf = vec![0u8; MAX_FS_CHUNK];
     loop {
@@ -619,9 +622,6 @@ async fn upload_single_file(
 
         if n_read == 0 {
             break;
-        }
-        if resume_offset > 0 {
-            tracker.add(resume_offset);
         }
         let chunk = Bytes::copy_from_slice(&buf[..n_read]);
         let frame = FsFrame::DataChunk(chunk).encode_to_bytes()?;

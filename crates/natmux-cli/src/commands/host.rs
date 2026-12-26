@@ -472,6 +472,11 @@ async fn set_password_host(ctx: &Context, args: HostSetPasswordArgs) -> Result<(
         Some(pw) if !pw.is_empty() => pw,
         _ => read_password_prompt("New host password: ")?,
     };
+    if password.chars().count() < 8 {
+        return Err(CliError::InvalidArgument(
+            "host password must be at least 8 characters".to_owned(),
+        ));
+    }
     let message = host_set_password(&ctx.paths, &password, args.role.into()).await?;
     emit(
         ctx.format,

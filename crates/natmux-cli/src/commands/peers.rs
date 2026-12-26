@@ -19,7 +19,14 @@ pub async fn pair(ctx: &Context, args: PairArgs) -> Result<i32, CliError> {
     } else if let Some(endpoint_id) = args.id {
         let password = match args.password {
             Some(pw) if !pw.is_empty() => pw,
-            Some(_) | None => read_password_prompt("Host password: ")?,
+            Some(_) | None => {
+                if ctx.format == crate::output::OutputFormat::Json {
+                    return Err(CliError::InvalidArgument(
+                        "missing --password for `pair --id` in --json mode".to_owned(),
+                    ));
+                }
+                read_password_prompt("Host password: ")?
+            }
         };
         client
             .pair_by_password(

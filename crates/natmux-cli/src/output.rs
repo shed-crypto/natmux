@@ -66,9 +66,18 @@ pub fn print_error(err: &CliError, format: OutputFormat) {
             eprintln!("error: {err}");
         }
         OutputFormat::Json => {
+            let code = if matches!(
+                err,
+                CliError::Client(natmux_client::ClientError::Timeout(_))
+                    | CliError::Net(natmux_net::NetError::Timeout(_))
+            ) {
+                Some("Timeout")
+            } else {
+                err.error_code().map(|c| c.as_str())
+            };
             let envelope = ErrorEnvelope {
                 error: err.to_string(),
-                code: err.error_code().map(|c| c.as_str()),
+                code,
             };
             if let Ok(encoded) = serde_json::to_string(&envelope) {
                 eprintln!("{encoded}");
