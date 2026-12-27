@@ -2457,10 +2457,11 @@ pub async fn upgrade_host(
     state: State<'_, GuiState>,
     host: String,
     binary_path: Option<String>,
+    force: Option<bool>,
 ) -> Result<UpgradeHostResult, String> {
     let client = state.ensure_daemon().await?;
     let resp = client
-        .upgrade_host(&host, binary_path, true, 60, false)
+        .upgrade_host(&host, binary_path, true, 60, force.unwrap_or(false))
         .await
         .map_err(err_str)?;
     Ok(UpgradeHostResult {

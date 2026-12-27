@@ -451,6 +451,16 @@ body,
   background: var(--danger-hover);
 }
 
+.btn.warn {
+  background: transparent;
+  border-color: var(--warn);
+  color: var(--warn);
+}
+
+.btn.warn:hover:not(:disabled) {
+  background: var(--panel-alt);
+}
+
 .btn:disabled {
   opacity: 0.45;
   cursor: default;
@@ -648,6 +658,7 @@ body,
   border-radius: 3px;
   font-size: 12px;
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -690,6 +701,10 @@ body,
   right: 0;
   z-index: 40;
   min-width: 250px;
+  max-width: calc(100vw - 24px);
+  max-height: calc(100vh - 110px);
+  overflow-y: auto;
+  box-sizing: border-box;
   background: var(--popover-bg);
   border: 1px solid var(--border);
   border-radius: 5px;
@@ -698,6 +713,36 @@ body,
   flex-direction: column;
   gap: 7px;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+}
+
+.vdd-split {
+  display: inline-flex;
+  align-items: stretch;
+}
+
+.vdd-split > .btn:first-child {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.vdd-split > .btn:last-child {
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+  margin-left: -1px;
+  padding-left: 5px;
+  padding-right: 5px;
+}
+
+.popover-menu.popover-left {
+  left: 0;
+  right: auto;
+}
+
+.popover-menu.settings-popover {
+  width: min(340px, calc(100vw - 24px));
+  max-width: calc(100vw - 24px);
+  max-height: calc(100vh - 110px);
+  overflow-y: auto;
 }
 
 .popover-row {
@@ -714,6 +759,9 @@ body,
 }
 
 .popover-row > select {
-  flex: 1;
-  min-width: 140px;
+  flex: 1 1 0;
+  min-width: 0;
+  max-width: 210px;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }

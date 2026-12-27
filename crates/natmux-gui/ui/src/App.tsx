@@ -248,19 +248,20 @@ function SessionWindow({
                     className="btn"
                     disabled={upgrading}
                     title={t("tab.upgradeTitle")}
-                    onClick={async () => {
+                    onClick={async (e) => {
+                      const force = e.shiftKey;
                       setError(null);
                       setUpgradeInfo(null);
                       setUpgrading(true);
                       try {
-                        const res = await api.upgradeHost(activeHost);
+                        const res = await api.upgradeHost(activeHost, undefined, force);
                         setUpgradeInfo(res.detail);
                         setReconnectSeq((n) => n + 1);
                         try {
                           setPeerStatus(await api.peerStatus(activeHost));
                         } catch {}
-                      } catch (e) {
-                        setError(String(e));
+                      } catch (err) {
+                        setError(String(err));
                       } finally {
                         setUpgrading(false);
                       }
@@ -288,9 +289,37 @@ function SessionWindow({
           {error && (
             <div className="error-banner">
               <span>{error}</span>
-              <button className="banner-close" onClick={() => setError(null)}>
-                ×
-              </button>
+              <div className="row" style={{ gap: 6, flexShrink: 0 }}>
+                {!upgrading &&
+                  activeHost &&
+                  /(--force|already|same version)/i.test(error) && (
+                    <button
+                      className="btn warn"
+                      onClick={async () => {
+                        setError(null);
+                        setUpgradeInfo(null);
+                        setUpgrading(true);
+                        try {
+                          const res = await api.upgradeHost(activeHost, undefined, true);
+                          setUpgradeInfo(res.detail);
+                          setReconnectSeq((n) => n + 1);
+                          try {
+                            setPeerStatus(await api.peerStatus(activeHost));
+                          } catch {}
+                        } catch (err) {
+                          setError(String(err));
+                        } finally {
+                          setUpgrading(false);
+                        }
+                      }}
+                    >
+                      {t("tab.upgradeForce")}
+                    </button>
+                  )}
+                <button className="banner-close" onClick={() => setError(null)}>
+                  ×
+                </button>
+              </div>
             </div>
           )}
           {upgrading && (

@@ -4,6 +4,7 @@ import { api, CODE_TO_HID, type ScreenEvent, type ScreenSession, type ScreenSour
 import { useI18n } from "../i18n";
 import {
   IconClipboard,
+  IconEye,
   IconLock,
   IconLogOut,
   IconMaximize,
@@ -99,6 +100,7 @@ export function ScreenViewer({
   reconnectSeq = 0,
 }: Props) {
   const { t } = useI18n();
+  const toolbarRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [sources, setSources] = useState<ScreenSources>({
@@ -152,12 +154,38 @@ export function ScreenViewer({
   const [audioTransport, setAudioTransport] = useState<"auto" | "datagram" | "stream">("auto");
   const audioGainRef = useRef<GainNode | null>(null);
   const [useVirtualDisplay, setUseVirtualDisplay] = useState(false);
-  const [vddPresetRes, setVddPresetRes] = useState<"auto" | "1920x1080" | "2560x1440" | "3840x2160">(() => {
+  const [vddPresetRes, setVddPresetRes] = useState<
+    "auto" | "1280x720" | "1600x900" | "1920x1080" | "2560x1440" | "3840x2160" | "custom"
+  >(() => {
     try {
       const v = localStorage.getItem("natmux_vdd_res_v1");
-      if (v === "1920x1080" || v === "2560x1440" || v === "3840x2160") return v;
+      if (
+        v === "auto" ||
+        v === "1280x720" ||
+        v === "1600x900" ||
+        v === "1920x1080" ||
+        v === "2560x1440" ||
+        v === "3840x2160" ||
+        v === "custom"
+      ) {
+        return v;
+      }
     } catch {}
-    return "auto";
+    return "1920x1080";
+  });
+  const [vddCustomW, setVddCustomW] = useState<number>(() => {
+    try {
+      const v = Number(localStorage.getItem("natmux_vdd_custom_w_v1"));
+      if (Number.isFinite(v) && v >= 640 && v <= 3840) return Math.round(v);
+    } catch {}
+    return 1920;
+  });
+  const [vddCustomH, setVddCustomH] = useState<number>(() => {
+    try {
+      const v = Number(localStorage.getItem("natmux_vdd_custom_h_v1"));
+      if (Number.isFinite(v) && v >= 480 && v <= 2160) return Math.round(v);
+    } catch {}
+    return 1080;
   });
   const [vddFps, setVddFps] = useState<60 | 120>(() => {
     try {
@@ -174,17 +202,37 @@ export function ScreenViewer({
     return "right";
   });
   const autoStartedInitialRef = useRef(false);
-  const [virtualMakePrimary, setVirtualMakePrimary] = useState(true);
+  const [virtualMakePrimary, setVirtualMakePrimary] = useState(() => {
+    try {
+      return localStorage.getItem("natmux_vdd_primary_v1") === "1";
+    } catch {
+      return false;
+    }
+  });
   const [vddActive, setVddActive] = useState(false);
   const [installingRemoteVdd, setInstallingRemoteVdd] = useState(false);
   const [sharp1to1, setSharp1to1] = useState(true);
   const [screenMode, setScreenMode] = useState<"auto" | "crisp" | "smooth">("auto");
   const [mouseMode, setMouseMode] = useState<"auto" | "abs" | "rel">("auto");
+  const [viewOnly, setViewOnly] = useState(false);
   const [captureKeys, setCaptureKeys] = useState(false);
   const [escapeMode, setEscapeMode] = useState<EscapeMode>("right_ctrl");
   const [topBarMode, setTopBarMode] = useState<TopBarMode>("hover_delay");
   const [topBarX, setTopBarX] = useState(50);
-  const [openMenu, setOpenMenu] = useState<"settings" | "actions" | "layout" | null>(null);
+  const [openMenu, setOpenMenu] = useState<"settings" | "actions" | "layout" | "vdd" | null>(null);
+  const [popoverAlign, setPopoverAlign] = useState<"left" | "right">("right");
+  const toggleMenu = (
+    menu: "settings" | "actions" | "layout" | "vdd",
+    e: React.MouseEvent<HTMLButtonElement>,
+  ) => {
+    if (openMenu === menu) {
+      setOpenMenu(null);
+      return;
+    }
+    const right = e.currentTarget.getBoundingClientRect().right;
+    setPopoverAlign(right < 360 ? "left" : "right");
+    setOpenMenu(menu);
+  };
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [topBarVisible, setTopBarVisible] = useState(false);
   const [cursorVis, setCursorVis] = useState(true);
@@ -224,7 +272,7 @@ export function ScreenViewer({
   const syncLockStateIfPending = (e: {
     getModifierState: (key: "CapsLock" | "NumLock" | "ScrollLock") => boolean;
   }) => {
-    if (!lockSyncPendingRef.current || !session?.allow_control) return;
+    if (!lockSyncPendingRef.current || !canControl) return;
     lockSyncPendingRef.current = false;
     void api.sendInputLockState(
       e.getModifierState("CapsLock"),
@@ -321,6 +369,24 @@ export function ScreenViewer({
   }, [targetHost]);
 
   useEffect(() => {
+    if (!openMenu) return;
+    const onPointerDown = (ev: MouseEvent) => {
+      if (toolbarRef.current && !toolbarRef.current.contains(ev.target as Node)) {
+        setOpenMenu(null);
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape" && !captureKeys) setOpenMenu(null);
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [openMenu, captureKeys]);
+
+  useEffect(() => {
     const el = stageRef.current;
     if (!el) return;
     const ro = new ResizeObserver((entries) => {
@@ -354,11 +420,13 @@ export function ScreenViewer({
     void api.fitSessionWindowAspect(frameSize.w, frameSize.h).catch(() => {});
   }, [frameSize.w, frameSize.h, isFullscreen]);
 
+  const canControl = Boolean(session?.allow_control && !viewOnly);
+
   useEffect(() => {
     void api
-      .setKeyboardCapture(!!session && !!session.allow_control && captureKeys, escapeMode)
+      .setKeyboardCapture(!!session && canControl && captureKeys, escapeMode)
       .catch((e) => setError(String(e)));
-  }, [session, captureKeys, escapeMode]);
+  }, [session, canControl, captureKeys, escapeMode]);
 
   useEffect(() => {
     if (!session || !audioEnabled) {
@@ -744,10 +812,16 @@ export function ScreenViewer({
       const id = sourceStr.slice(colonIdx + 1);
       const rect = stageRef.current?.getBoundingClientRect();
       const dpr = window.devicePixelRatio || 1;
-      const presetDims =
-        useVdd && vddPresetRes !== "auto"
-          ? vddPresetRes.split("x").map((n) => Number(n))
-          : null;
+      const presetDims = useVdd
+        ? vddPresetRes === "custom"
+          ? [
+              Math.max(640, Math.min(3840, Math.round(vddCustomW || 1920))),
+              Math.max(480, Math.min(2160, Math.round(vddCustomH || 1080))),
+            ]
+          : vddPresetRes !== "auto"
+            ? vddPresetRes.split("x").map((n) => Number(n))
+            : null
+        : null;
       const vw = presetDims
         ? presetDims[0]
         : useVdd
@@ -798,10 +872,13 @@ export function ScreenViewer({
       }
       setSession(s);
       if (useVdd) {
+        const prevIds = new Set(sources.monitors.map((m) => m.id));
         setVddActive(true);
         void api.listScreenSources(targetHost).then((list) => {
           setSources(list);
-          const vMon = list.monitors.find((m) => m.is_virtual);
+          const vMon =
+            list.monitors.find((m) => m.is_virtual && !prevIds.has(m.id)) ??
+            [...list.monitors].reverse().find((m) => m.is_virtual);
           if (vMon) setSelectedSource(`monitor:${vMon.id}`);
         }).catch(() => {});
       }
@@ -874,7 +951,7 @@ export function ScreenViewer({
   };
 
   const sendCombo = async (codes: number[]) => {
-    if (!session?.allow_control) return;
+    if (!canControl) return;
     for (const c of codes) await api.sendInputKey(c, true);
     for (const c of [...codes].reverse()) await api.sendInputKey(c, false);
   };
@@ -892,7 +969,7 @@ export function ScreenViewer({
   };
 
   const effectiveRelativeMouse = Boolean(
-    session?.allow_control &&
+    canControl &&
       captureKeys &&
       (mouseMode === "rel" || (mouseMode === "auto" && !cursorVis)),
   );
@@ -906,8 +983,8 @@ export function ScreenViewer({
 
   const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (effectiveRelativeMouse) return;
-    if (session?.allow_control) updateLocalCursor(e.clientX, e.clientY);
-    if (!session?.allow_control || !canvasRef.current) return;
+    if (!canControl || !canvasRef.current) return;
+    updateLocalCursor(e.clientX, e.clientY);
     const now = performance.now();
     if (now - lastMouseSentAt.current < 8) return;
     lastMouseSentAt.current = now;
@@ -957,7 +1034,7 @@ export function ScreenViewer({
 
   return (
     <>
-      <div className="toolbar">
+      <div ref={toolbarRef} className="toolbar">
         {orderedMonitors.map((m, idx) => {
           const val = `monitor:${m.id}`;
           const active = selectedSource === val && !!session;
@@ -984,7 +1061,7 @@ export function ScreenViewer({
               className={`btn icon ${openMenu === "layout" ? "primary" : ""}`}
               title={t("screen.layoutMapTitle")}
               onMouseDown={(e) => e.preventDefault()}
-              onClick={() => setOpenMenu((m) => (m === "layout" ? null : "layout"))}
+              onClick={(e) => toggleMenu("layout", e)}
             >
               ⊞
             </button>
@@ -1004,7 +1081,10 @@ export function ScreenViewer({
               const offX = (boxW - drawW) / 2;
               const offY = (boxH - drawH) / 2;
               return (
-                <div className="popover-menu" style={{ padding: 10, minWidth: boxW + 20 }}>
+                <div
+                  className={`popover-menu ${popoverAlign === "left" ? "popover-left" : ""}`}
+                  style={{ padding: 10, minWidth: boxW + 20 }}
+                >
                   <div style={{ fontSize: 12, fontWeight: 500, marginBottom: 6 }}>
                     {t("screen.layoutMapHeading")}
                   </div>
@@ -1102,23 +1182,170 @@ export function ScreenViewer({
         )}
         {(sources.virtual_display_available || sources.virtual_display_supported) && (
           <>
-            <button
-              className="btn"
-              disabled={!sources.virtual_display_available}
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => {
-                const next = !useVirtualDisplay;
-                setUseVirtualDisplay(next);
-                void startSessionFor(selectedSource, next);
-              }}
-              title={
-                sources.virtual_display_available
-                  ? t("screen.virtAvailableTitle", { driver: sources.virtual_display_driver ?? "IddCx" })
-                  : t("screen.virtMissingTitle")
-              }
-            >
-              {t("screen.virtBtn")}
-            </button>
+            <div className="popover-wrap">
+              <div className="vdd-split">
+                <button
+                  className="btn"
+                  disabled={!sources.virtual_display_available}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    setOpenMenu(null);
+                    setUseVirtualDisplay(true);
+                    void startSessionFor("monitor:__new_vdd__", true);
+                  }}
+                  title={
+                    sources.virtual_display_available
+                      ? t("screen.virtAvailableTitle", { driver: sources.virtual_display_driver ?? "IddCx" })
+                      : t("screen.virtMissingTitle")
+                  }
+                >
+                  {t("screen.virtBtn")}
+                </button>
+                <button
+                  className={`btn ${openMenu === "vdd" ? "primary" : ""}`}
+                  disabled={!sources.virtual_display_available}
+                  title={t("screen.virtOptionsTitle")}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={(e) => toggleMenu("vdd", e)}
+                >
+                  ▾
+                </button>
+              </div>
+              {openMenu === "vdd" && (
+                <div className={`popover-menu settings-popover ${popoverAlign === "left" ? "popover-left" : ""}`}>
+                  <div className="popover-row">
+                    <span>{t("screen.virtRes")}</span>
+                    <select
+                      className="select"
+                      value={vddPresetRes}
+                      onChange={(e) => {
+                        const val = e.target.value as
+                          | "auto"
+                          | "1280x720"
+                          | "1600x900"
+                          | "1920x1080"
+                          | "2560x1440"
+                          | "3840x2160"
+                          | "custom";
+                        setVddPresetRes(val);
+                        try {
+                          localStorage.setItem("natmux_vdd_res_v1", val);
+                        } catch {}
+                      }}
+                    >
+                      <option value="1280x720">1280×720</option>
+                      <option value="1600x900">1600×900</option>
+                      <option value="1920x1080">1920×1080</option>
+                      <option value="2560x1440">2560×1440</option>
+                      <option value="3840x2160">3840×2160</option>
+                      <option value="auto">{t("screen.virtResAuto")}</option>
+                      <option value="custom">{t("screen.virtResCustom")}</option>
+                    </select>
+                  </div>
+                  {vddPresetRes === "custom" && (
+                    <div className="popover-row">
+                      <span>W × H</span>
+                      <div className="row" style={{ gap: 4, flexWrap: "nowrap" }}>
+                        <input
+                          type="number"
+                          className="input"
+                          min={640}
+                          max={3840}
+                          value={vddCustomW}
+                          style={{ width: 68 }}
+                          onChange={(e) => {
+                            const v = Math.round(Number(e.target.value) || 1920);
+                            setVddCustomW(v);
+                            try {
+                              localStorage.setItem("natmux_vdd_custom_w_v1", String(v));
+                            } catch {}
+                          }}
+                        />
+                        <span>×</span>
+                        <input
+                          type="number"
+                          className="input"
+                          min={480}
+                          max={2160}
+                          value={vddCustomH}
+                          style={{ width: 68 }}
+                          onChange={(e) => {
+                            const v = Math.round(Number(e.target.value) || 1080);
+                            setVddCustomH(v);
+                            try {
+                              localStorage.setItem("natmux_vdd_custom_h_v1", String(v));
+                            } catch {}
+                          }}
+                        />
+                      </div>
+                    </div>
+                  )}
+                  <div className="popover-row">
+                    <span>{t("screen.virtFps")}</span>
+                    <select
+                      className="select"
+                      value={vddFps}
+                      onChange={(e) => {
+                        const val = Number(e.target.value) === 120 ? 120 : 60;
+                        setVddFps(val);
+                        try {
+                          localStorage.setItem("natmux_vdd_fps_v1", String(val));
+                        } catch {}
+                      }}
+                    >
+                      <option value={60}>60 Hz</option>
+                      <option value={120}>120 Hz</option>
+                    </select>
+                  </div>
+                  <div className="popover-row">
+                    <span>{t("screen.virtPlacement")}</span>
+                    <select
+                      className="select"
+                      value={vddPlacement}
+                      onChange={(e) => {
+                        const val = e.target.value as "right" | "left" | "above" | "below";
+                        setVddPlacement(val);
+                        try {
+                          localStorage.setItem("natmux_vdd_place_v1", val);
+                        } catch {}
+                      }}
+                    >
+                      <option value="right">{t("screen.placeRight")}</option>
+                      <option value="left">{t("screen.placeLeft")}</option>
+                      <option value="above">{t("screen.placeAbove")}</option>
+                      <option value="below">{t("screen.placeBelow")}</option>
+                    </select>
+                  </div>
+                  <div className="popover-row">
+                    <span>{t("screen.virtPrimary")}</span>
+                    <label className="check">
+                      <input
+                        type="checkbox"
+                        checked={virtualMakePrimary}
+                        onChange={(e) => {
+                          const val = e.target.checked;
+                          setVirtualMakePrimary(val);
+                          try {
+                            localStorage.setItem("natmux_vdd_primary_v1", val ? "1" : "0");
+                          } catch {}
+                        }}
+                      />
+                      {t("screen.virtTempPrimary")}
+                    </label>
+                  </div>
+                  <button
+                    className="btn primary"
+                    onClick={() => {
+                      setOpenMenu(null);
+                      setUseVirtualDisplay(true);
+                      void startSessionFor("monitor:__new_vdd__", true);
+                    }}
+                  >
+                    {t("screen.virtCreateNow")}
+                  </button>
+                </div>
+              )}
+            </div>
             {vddActive && (
               <button
                 className="btn danger icon"
@@ -1164,7 +1391,7 @@ export function ScreenViewer({
         <span className="sep" />
         <button
           className={`btn ${captureKeys ? "ok" : ""}`}
-          disabled={!session?.allow_control}
+          disabled={!canControl}
           title={t("screen.inputTitle", { escape: escapeLabel })}
           onMouseDown={(e) => e.preventDefault()}
           onClick={() => {
@@ -1175,6 +1402,26 @@ export function ScreenViewer({
         >
           {captureKeys ? <IconLock size={13} /> : <IconUnlock size={13} />}
           {captureKeys ? t("screen.inputRemote") : t("screen.inputForward")}
+        </button>
+        <button
+          className={`btn icon ${viewOnly ? "warn" : ""}`}
+          disabled={Boolean(session && !session.allow_control)}
+          aria-label={viewOnly ? t("screen.viewOnlyActive") : t("screen.viewOnly")}
+          aria-pressed={viewOnly}
+          title={viewOnly ? t("screen.viewOnlyActive") : t("screen.viewOnlyTitle")}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => {
+            setViewOnly((prev) => {
+              const next = !prev;
+              if (next) {
+                setCaptureKeys(false);
+                void api.sendInputReleaseAll();
+              }
+              return next;
+            });
+          }}
+        >
+          <IconEye size={14} />
         </button>
         <label className="check" title={t("screen.clipboardTitle")}>
           <input
@@ -1192,13 +1439,16 @@ export function ScreenViewer({
             disabled={!session?.allow_control}
             title={t("screen.actionsTitle")}
             onMouseDown={(e) => e.preventDefault()}
-            onClick={() => setOpenMenu((m) => (m === "actions" ? null : "actions"))}
+            onClick={(e) => toggleMenu("actions", e)}
           >
             <IconZap size={13} />
             {t("screen.actions")}
           </button>
           {openMenu === "actions" && (
-            <div className="popover-menu" style={{ minWidth: 160 }}>
+            <div
+              className={`popover-menu ${popoverAlign === "left" ? "popover-left" : ""}`}
+              style={{ minWidth: 160 }}
+            >
               <button
                 className="btn"
                 onClick={() => {
@@ -1266,13 +1516,13 @@ export function ScreenViewer({
             className={`btn ${openMenu === "settings" ? "primary" : ""}`}
             title={t("screen.settingsTitle")}
             onMouseDown={(e) => e.preventDefault()}
-            onClick={() => setOpenMenu((m) => (m === "settings" ? null : "settings"))}
+            onClick={(e) => toggleMenu("settings", e)}
           >
             <IconSliders size={13} />
             {t("screen.settings")}
           </button>
           {openMenu === "settings" && (
-            <div className="popover-menu">
+            <div className={`popover-menu settings-popover ${popoverAlign === "left" ? "popover-left" : ""}`}>
               <div className="popover-row">
                 <span>{t("screen.source")}</span>
                 <select
@@ -1438,17 +1688,27 @@ export function ScreenViewer({
                       className="select"
                       value={vddPresetRes}
                       onChange={(e) => {
-                        const val = e.target.value as "auto" | "1920x1080" | "2560x1440" | "3840x2160";
+                        const val = e.target.value as
+                          | "auto"
+                          | "1280x720"
+                          | "1600x900"
+                          | "1920x1080"
+                          | "2560x1440"
+                          | "3840x2160"
+                          | "custom";
                         setVddPresetRes(val);
                         try {
                           localStorage.setItem("natmux_vdd_res_v1", val);
                         } catch {}
                       }}
                     >
-                      <option value="auto">{t("screen.virtResAuto")}</option>
+                      <option value="1280x720">1280×720</option>
+                      <option value="1600x900">1600×900</option>
                       <option value="1920x1080">1920×1080</option>
                       <option value="2560x1440">2560×1440</option>
                       <option value="3840x2160">3840×2160</option>
+                      <option value="auto">{t("screen.virtResAuto")}</option>
+                      <option value="custom">{t("screen.virtResCustom")}</option>
                     </select>
                   </div>
                   <div className="popover-row">
@@ -1496,7 +1756,13 @@ export function ScreenViewer({
                     <input
                       type="checkbox"
                       checked={virtualMakePrimary}
-                      onChange={(e) => setVirtualMakePrimary(e.target.checked)}
+                      onChange={(e) => {
+                        const val = e.target.checked;
+                        setVirtualMakePrimary(val);
+                        try {
+                          localStorage.setItem("natmux_vdd_primary_v1", val ? "1" : "0");
+                        } catch {}
+                      }}
                     />
                     {t("screen.virtTempPrimary")}
                   </label>
@@ -1649,19 +1915,19 @@ export function ScreenViewer({
           style={{
             ...canvasStyle,
             display: session ? "block" : "none",
-            cursor: session && cursorVis && cursorImg ? "none" : undefined,
+            cursor: session && canControl && cursorVis && cursorImg ? "none" : undefined,
           }}
           onMouseMove={handleMouseMove}
           onMouseDown={(e) => {
             canvasRef.current?.focus();
             syncLockStateIfPending(e);
-            if (session?.allow_control) void api.sendInputMouseButton(mapButton(e.button), true);
+            if (canControl) void api.sendInputMouseButton(mapButton(e.button), true);
           }}
           onMouseUp={(e) => {
-            if (session?.allow_control) void api.sendInputMouseButton(mapButton(e.button), false);
+            if (canControl) void api.sendInputMouseButton(mapButton(e.button), false);
           }}
           onWheel={(e) => {
-            if (session?.allow_control) {
+            if (canControl) {
               void api.sendInputMouseWheel(Math.round(-e.deltaX), Math.round(-e.deltaY));
             }
           }}
@@ -1669,7 +1935,7 @@ export function ScreenViewer({
           onKeyDown={(e) => {
             e.preventDefault();
             e.stopPropagation();
-            if (!session?.allow_control || captureKeys) return;
+            if (!canControl || captureKeys) return;
             syncLockStateIfPending(e);
             const hid = CODE_TO_HID[e.code];
             if (hid !== undefined) enqueueKey(hid, true);
@@ -1677,15 +1943,15 @@ export function ScreenViewer({
           onKeyUp={(e) => {
             e.preventDefault();
             e.stopPropagation();
-            if (!session?.allow_control || captureKeys) return;
+            if (!canControl || captureKeys) return;
             const hid = CODE_TO_HID[e.code];
             if (hid !== undefined) enqueueKey(hid, false);
           }}
           onBlur={() => {
-            if (session?.allow_control) void api.sendInputReleaseAll();
+            if (canControl) void api.sendInputReleaseAll();
           }}
           onFocus={() => {
-            if (session?.allow_control) {
+            if (canControl) {
               lockSyncPendingRef.current = true;
             }
           }}
@@ -1701,7 +1967,7 @@ export function ScreenViewer({
               height: `${cursorImg.h * cssScale}px`,
               left: 0,
               top: 0,
-              ...(session.allow_control
+              ...(canControl
                 ? {}
                 : {
                     transform: `translate(${

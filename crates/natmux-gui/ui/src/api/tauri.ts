@@ -330,10 +330,10 @@ export const api = {
   uninstallVirtualDisplayDriver: () => invoke<string>("uninstall_virtual_display_driver"),
   installRemoteVirtualDisplay: (targetHost: string) =>
     invoke<string>("install_remote_virtual_display", { targetHost }),
-  upgradeHost: (host: string, binaryPath?: string) =>
+  upgradeHost: (host: string, binaryPath?: string, force?: boolean) =>
     invoke<{ previous_version: string; new_version: string; rolled_back: boolean; detail: string }>(
       "upgrade_host",
-      { host, binaryPath: binaryPath ?? null },
+      { host, binaryPath: binaryPath ?? null, force: force ?? false },
     ),
 
   hostOverview: (afterPtySeq: number) => invoke<HostOverview>("host_overview", { afterPtySeq }),

@@ -312,7 +312,7 @@ mod win_vdd {
             .ok();
 
         let before_names: HashSet<String> = before_monitors.into_iter().map(|m| m.name).collect();
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(5);
         let new_monitor = loop {
             if let Some(found) = snapshot_active_monitors()
                 .into_iter()
@@ -462,6 +462,45 @@ mod win_vdd {
         }
     }
 
+    fn pick_best_display_mode(
+        wide_name: &[u16],
+        target_w: u32,
+        target_h: u32,
+        target_fps: u32,
+    ) -> Option<(u32, u32, u32)> {
+        struct BestMode {
+            score: (u32, u32),
+            mode: (u32, u32, u32),
+        }
+        let mut best: Option<BestMode> = None;
+        let mut mode_idx = 0u32;
+        loop {
+            let mut cand: DEVMODEW = unsafe { zeroed() };
+            cand.dmSize = size_of::<DEVMODEW>() as u16;
+            if unsafe { EnumDisplaySettingsW(wide_name.as_ptr(), mode_idx, &mut cand) } == 0 {
+                break;
+            }
+            mode_idx += 1;
+            let w = cand.dmPelsWidth;
+            let h = cand.dmPelsHeight;
+            let fps = cand.dmDisplayFrequency;
+            if w < 640 || h < 480 {
+                continue;
+            }
+            let score = (
+                w.abs_diff(target_w).saturating_add(h.abs_diff(target_h)),
+                fps.abs_diff(target_fps),
+            );
+            if best.as_ref().is_none_or(|b| score < b.score) {
+                best = Some(BestMode {
+                    score,
+                    mode: (w, h, fps),
+                });
+            }
+        }
+        best.map(|b| b.mode)
+    }
+
     fn apply_display_mode(
         monitor_name: &str,
         width: u32,
@@ -479,9 +518,11 @@ mod win_vdd {
         if unsafe { EnumDisplaySettingsW(wide.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm) } == 0 {
             return;
         }
-        dm.dmPelsWidth = width;
-        dm.dmPelsHeight = height;
-        dm.dmDisplayFrequency = fps;
+        let (best_w, best_h, best_fps) =
+            pick_best_display_mode(&wide, width, height, fps).unwrap_or((width, height, fps));
+        dm.dmPelsWidth = best_w;
+        dm.dmPelsHeight = best_h;
+        dm.dmDisplayFrequency = best_fps;
         dm.dmFields |= DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
         if !make_primary {
             let mut existing_rects = Vec::new();
@@ -500,7 +541,7 @@ mod win_vdd {
                 }
             }
             let (tx, ty) =
-                super::compute_virtual_placement_coords(&existing_rects, width, height, placement);
+                super::compute_virtual_placement_coords(&existing_rects, best_w, best_h, placement);
             dm.Anonymous1.Anonymous2.dmPosition.x = tx;
             dm.Anonymous1.Anonymous2.dmPosition.y = ty;
             dm.dmFields |= DM_POSITION;
@@ -535,31 +576,38 @@ mod win_vdd {
         if unsafe { EnumDisplaySettingsW(wide.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm) } == 0 {
             return;
         }
-        let shift_x = dm.dmPelsWidth as i32;
+        let cur_pos = unsafe { dm.Anonymous1.Anonymous2.dmPosition };
+        let tx = cur_pos.x;
+        let ty = cur_pos.y;
         let others: Vec<String> = snapshot_active_monitors()
             .into_iter()
             .filter(|m| m.name != monitor_name)
             .map(|m| m.name)
             .collect();
         unsafe {
-            for other in others {
-                let other_wide: Vec<u16> =
-                    OsStr::new(&other).encode_wide().chain(Some(0)).collect();
-                let mut other_dm: DEVMODEW = zeroed();
-                other_dm.dmSize = size_of::<DEVMODEW>() as u16;
-                if EnumDisplaySettingsW(other_wide.as_ptr(), ENUM_CURRENT_SETTINGS, &mut other_dm)
-                    != 0
-                    && other_dm.Anonymous1.Anonymous2.dmPosition.x >= 0
-                {
-                    other_dm.Anonymous1.Anonymous2.dmPosition.x += shift_x;
-                    other_dm.dmFields |= DM_POSITION;
-                    ChangeDisplaySettingsExW(
+            if tx != 0 || ty != 0 {
+                for other in others {
+                    let other_wide: Vec<u16> =
+                        OsStr::new(&other).encode_wide().chain(Some(0)).collect();
+                    let mut other_dm: DEVMODEW = zeroed();
+                    other_dm.dmSize = size_of::<DEVMODEW>() as u16;
+                    if EnumDisplaySettingsW(
                         other_wide.as_ptr(),
-                        &other_dm,
-                        ptr::null_mut(),
-                        CDS_UPDATEREGISTRY | CDS_NORESET,
-                        ptr::null(),
-                    );
+                        ENUM_CURRENT_SETTINGS,
+                        &mut other_dm,
+                    ) != 0
+                    {
+                        other_dm.Anonymous1.Anonymous2.dmPosition.x -= tx;
+                        other_dm.Anonymous1.Anonymous2.dmPosition.y -= ty;
+                        other_dm.dmFields |= DM_POSITION;
+                        ChangeDisplaySettingsExW(
+                            other_wide.as_ptr(),
+                            &other_dm,
+                            ptr::null_mut(),
+                            CDS_UPDATEREGISTRY | CDS_NORESET,
+                            ptr::null(),
+                        );
+                    }
                 }
             }
             dm.Anonymous1.Anonymous2.dmPosition.x = 0;
