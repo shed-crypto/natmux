@@ -1012,7 +1012,11 @@ pub async fn forward_hook_release_all(state: &GuiState) {
     let _ = send_input_frame_focused(state, InputFrame::ReleaseAll).await;
 }
 
-async fn send_clipboard_text_inner(state: &GuiState, text: String) -> Result<(), String> {
+async fn send_clipboard_text_inner(
+    state: &GuiState,
+    win_label: &str,
+    text: String,
+) -> Result<(), String> {
     if text.len() > MAX_CLIPBOARD_TEXT_BYTES {
         tracing::warn!(
             bytes = text.len(),
@@ -1033,7 +1037,7 @@ async fn send_clipboard_text_inner(state: &GuiState, text: String) -> Result<(),
     }
 
     let mut guard = state.active_clipboard.lock().await;
-    if let Some(active) = guard.as_mut() {
+    if let Some(active) = guard.get_mut(win_label) {
         let seq = active.next_seq;
         active.next_seq = seq.saturating_add(1);
         let bytes = ClipboardFrame::Text(ClipboardText {
@@ -1050,6 +1054,7 @@ async fn send_clipboard_text_inner(state: &GuiState, text: String) -> Result<(),
 
 async fn send_clipboard_image_inner(
     state: &GuiState,
+    win_label: &str,
     width: u32,
     height: u32,
     png_bytes: Vec<u8>,
@@ -1074,7 +1079,7 @@ async fn send_clipboard_image_inner(
     }
 
     let mut guard = state.active_clipboard.lock().await;
-    if let Some(active) = guard.as_mut() {
+    if let Some(active) = guard.get_mut(win_label) {
         let seq = active.next_seq;
         active.next_seq = seq.saturating_add(1);
         let bytes = ClipboardFrame::Image(ClipboardImage {
@@ -1199,11 +1204,12 @@ pub async fn upload_dropped_paths(
 }
 
 #[tauri::command]
-pub async fn stop_clipboard_sync(state: State<'_, GuiState>) -> Result<(), String> {
-    state
-        .clipboard_gen
-        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let prev = state.active_clipboard.lock().await.take();
+pub async fn stop_clipboard_sync(
+    window: tauri::Window,
+    state: State<'_, GuiState>,
+) -> Result<(), String> {
+    let win_label = window.label().to_owned();
+    let prev = state.active_clipboard.lock().await.remove(&win_label);
     if let Some(mut p) = prev {
         if let Ok(bytes) = ClipboardFrame::Close.encode_to_bytes() {
             let _ = p.send.send_encoded(&bytes).await;
@@ -1216,14 +1222,16 @@ pub async fn stop_clipboard_sync(state: State<'_, GuiState>) -> Result<(), Strin
 #[tauri::command]
 pub async fn start_clipboard_sync(
     app: AppHandle,
+    window: tauri::Window,
     state: State<'_, GuiState>,
     target_host: String,
 ) -> Result<(), String> {
+    let win_label = window.label().to_owned();
     let gen_id = state
         .clipboard_gen
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
         + 1;
-    let prev = state.active_clipboard.lock().await.take();
+    let prev = state.active_clipboard.lock().await.remove(&win_label);
     if let Some(mut p) = prev {
         if let Ok(bytes) = ClipboardFrame::Close.encode_to_bytes() {
             let _ = p.send.send_encoded(&bytes).await;
@@ -1237,7 +1245,14 @@ pub async fn start_clipboard_sync(
         .await
         .map_err(err_str)?;
     let (send, mut recv) = stream.into_split();
-    *state.active_clipboard.lock().await = Some(ActiveClipboardSync { send, next_seq: 1 });
+    state.active_clipboard.lock().await.insert(
+        win_label.clone(),
+        ActiveClipboardSync {
+            send,
+            next_seq: 1,
+            gen_id,
+        },
+    );
 
     // Seed hash with current local clipboard so opening a session does not push stale local data unless changed.
     if let Ok(Some(initial)) = read_clipboard_content() {
@@ -1252,6 +1267,7 @@ pub async fn start_clipboard_sync(
     }
 
     let app_ev = app.clone();
+    let ev_label = win_label.clone();
     tokio::spawn(async move {
         while let Ok(Some(raw)) = recv.recv_raw().await {
             let Ok(frame) = ClipboardFrame::from_raw(raw) else {
@@ -1267,9 +1283,9 @@ pub async fn start_clipboard_sync(
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hash);
                     if let Err(err) = write_clipboard_text(&item.utf8_text) {
                         tracing::warn!(error = %err, "failed to write remote clipboard text");
-                        let _ = app_ev.emit("clipboard-error", err.to_string());
+                        let _ = app_ev.emit_to(&ev_label, "clipboard-error", err.to_string());
                     } else {
-                        let _ = app_ev.emit("clipboard-text", item.utf8_text);
+                        let _ = app_ev.emit_to(&ev_label, "clipboard-text", item.utf8_text);
                     }
                 }
                 ClipboardFrame::Image(img) => {
@@ -1283,18 +1299,29 @@ pub async fn start_clipboard_sync(
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hash);
                     let byte_len = img.png_bytes.len();
-                    if let Err(err) = write_clipboard_image_png(&img.png_bytes) {
-                        tracing::warn!(error = %err, "failed to write remote clipboard image");
-                        let _ = app_ev.emit("clipboard-error", err.to_string());
-                    } else {
-                        let _ = app_ev.emit(
-                            "clipboard-image",
-                            serde_json::json!({
-                                "width": img.width,
-                                "height": img.height,
-                                "bytes": byte_len,
-                            }),
-                        );
+                    match write_clipboard_image_png(&img.png_bytes) {
+                        Ok(maybe_canonical_hash) => {
+                            if let Some(canonical_hash) = maybe_canonical_hash {
+                                *gui_state
+                                    .last_remote_clip_hash
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                    Some(canonical_hash);
+                            }
+                            let _ = app_ev.emit_to(
+                                &ev_label,
+                                "clipboard-image",
+                                serde_json::json!({
+                                    "width": img.width,
+                                    "height": img.height,
+                                    "bytes": byte_len,
+                                }),
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "failed to write remote clipboard image");
+                            let _ = app_ev.emit_to(&ev_label, "clipboard-error", err.to_string());
+                        }
                     }
                 }
                 ClipboardFrame::Close => break,
@@ -1303,17 +1330,20 @@ pub async fn start_clipboard_sync(
     });
 
     let app_poll = app.clone();
+    let poll_label = win_label;
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_millis(250));
         let mut last_seq = clipboard_sequence_number();
         loop {
             interval.tick().await;
             let gui_state = app_poll.state::<GuiState>();
-            if gui_state
-                .clipboard_gen
-                .load(std::sync::atomic::Ordering::SeqCst)
-                != gen_id
-            {
+            let is_current = gui_state
+                .active_clipboard
+                .lock()
+                .await
+                .get(&poll_label)
+                .is_some_and(|c| c.gen_id == gen_id);
+            if !is_current {
                 break;
             }
             let cur_seq = clipboard_sequence_number();
@@ -1323,9 +1353,10 @@ pub async fn start_clipboard_sync(
             last_seq = cur_seq;
             match read_clipboard_content() {
                 Ok(Some(ClipboardContent::Text(text))) => {
-                    if let Err(err) = send_clipboard_text_inner(&gui_state, text).await {
+                    if let Err(err) = send_clipboard_text_inner(&gui_state, &poll_label, text).await
+                    {
                         tracing::warn!(error = %err, "failed to send local clipboard text");
-                        let _ = app_poll.emit("clipboard-error", err);
+                        let _ = app_poll.emit_to(&poll_label, "clipboard-error", err);
                     }
                 }
                 Ok(Some(ClipboardContent::Image {
@@ -1334,10 +1365,11 @@ pub async fn start_clipboard_sync(
                     png_bytes,
                 })) => {
                     if let Err(err) =
-                        send_clipboard_image_inner(&gui_state, width, height, png_bytes).await
+                        send_clipboard_image_inner(&gui_state, &poll_label, width, height, png_bytes)
+                            .await
                     {
                         tracing::warn!(error = %err, "failed to send local clipboard image");
-                        let _ = app_poll.emit("clipboard-error", err);
+                        let _ = app_poll.emit_to(&poll_label, "clipboard-error", err);
                     }
                 }
                 Ok(None) => {}
@@ -1351,8 +1383,12 @@ pub async fn start_clipboard_sync(
 }
 
 #[tauri::command]
-pub async fn send_clipboard_text(state: State<'_, GuiState>, text: String) -> Result<(), String> {
-    send_clipboard_text_inner(&state, text).await
+pub async fn send_clipboard_text(
+    window: tauri::Window,
+    state: State<'_, GuiState>,
+    text: String,
+) -> Result<(), String> {
+    send_clipboard_text_inner(&state, window.label(), text).await
 }
 
 #[derive(Debug, Serialize)]
@@ -1376,11 +1412,13 @@ pub struct AudioPacketPayload {
 #[tauri::command]
 pub async fn start_audio_session(
     app: AppHandle,
+    window: tauri::Window,
     state: State<'_, GuiState>,
     target_host: String,
     transport: Option<String>,
 ) -> Result<StartedAudioDto, String> {
-    stop_audio_session_inner(&state).await;
+    let win_label = window.label().to_owned();
+    stop_audio_session_inner(&state, &win_label).await;
     let client = state.ensure_daemon().await?;
     let req_transport = match transport.as_deref() {
         Some("datagram") => AudioTransport::Datagram,
@@ -1433,9 +1471,10 @@ pub async fn start_audio_session(
 
     let (mut send, mut recv) = stream.into_split();
     let (tx, mut rx) = mpsc::channel::<AudioFrame>(16);
-    *state.active_audio.lock().await = Some(tx);
+    state.active_audio.lock().await.insert(win_label.clone(), tx);
 
     let app_ev = app.clone();
+    let ev_label = win_label;
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -1461,7 +1500,8 @@ pub async fn start_audio_session(
                             };
                             match frame {
                                 AudioFrame::Packet(pkt) => {
-                                    let _ = app_ev.emit(
+                                    let _ = app_ev.emit_to(
+                                        &ev_label,
                                         "audio-packet",
                                         AudioPacketPayload {
                                             pts_us: pkt.pts_us,
@@ -1492,8 +1532,8 @@ pub async fn start_audio_session(
     })
 }
 
-async fn stop_audio_session_inner(state: &GuiState) {
-    if let Some(tx) = state.active_audio.lock().await.take() {
+async fn stop_audio_session_inner(state: &GuiState, win_label: &str) {
+    if let Some(tx) = state.active_audio.lock().await.remove(win_label) {
         let _ = tx
             .send(AudioFrame::Stop(AudioStop {
                 reason: "client stopped audio".to_owned(),
@@ -1503,14 +1543,21 @@ async fn stop_audio_session_inner(state: &GuiState) {
 }
 
 #[tauri::command]
-pub async fn stop_audio_session(state: State<'_, GuiState>) -> Result<(), String> {
-    stop_audio_session_inner(&state).await;
+pub async fn stop_audio_session(
+    window: tauri::Window,
+    state: State<'_, GuiState>,
+) -> Result<(), String> {
+    stop_audio_session_inner(&state, window.label()).await;
     Ok(())
 }
 
 #[tauri::command]
-pub async fn set_audio_muted(state: State<'_, GuiState>, muted: bool) -> Result<(), String> {
-    let tx = state.active_audio.lock().await.clone();
+pub async fn set_audio_muted(
+    window: tauri::Window,
+    state: State<'_, GuiState>,
+    muted: bool,
+) -> Result<(), String> {
+    let tx = state.active_audio.lock().await.get(window.label()).cloned();
     if let Some(tx) = tx {
         tx.send(AudioFrame::Mute(AudioMute { muted }))
             .await

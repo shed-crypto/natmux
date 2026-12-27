@@ -591,6 +591,15 @@ pub async fn ensure_daemon_running_with_timeout(
         return Ok(client);
     }
 
+    // Fail fast with exact TOML parse errors instead of waiting 5s for a crashing daemon.
+    let paths = ConfigPaths::from_dir(config_dir);
+    if paths.client_config().exists() {
+        natmux_net::ClientConfig::load_or_init(&paths.client_config())?;
+    }
+    if paths.peers().exists() {
+        natmux_net::PeersStore::load_or_init(&paths.peers())?;
+    }
+
     let mut child = spawn_detached_daemon(config_dir, exe_path)?;
     let deadline = Instant::now() + startup_timeout;
     let mut backoff = INITIAL_BACKOFF;

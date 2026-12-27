@@ -27,6 +27,8 @@ pub struct ActiveClipboardSync {
     pub send: ClientIpcSend,
     /// Monotonic sequence number for outbound clipboard updates.
     pub next_seq: u64,
+    /// Monotonic generation ID to stop replaced polling tasks for this window.
+    pub gen_id: u64,
 }
 
 /// Active temporary reverse-support session initiated by this PC.
@@ -59,10 +61,10 @@ pub struct GuiState {
     pub active_screens: Mutex<HashMap<String, ActiveGuiScreen>>,
     /// Window label that currently owns global keyboard/mouse hook forwarding.
     pub focused_screen_window: StdMutex<Option<String>>,
-    /// Active remote audio control channel.
-    pub active_audio: Mutex<Option<mpsc::Sender<AudioFrame>>>,
-    /// Active clipboard synchronization stream.
-    pub active_clipboard: Mutex<Option<ActiveClipboardSync>>,
+    /// Active remote audio control channels keyed by Tauri window label.
+    pub active_audio: Mutex<HashMap<String, mpsc::Sender<AudioFrame>>>,
+    /// Active clipboard synchronization streams keyed by Tauri window label.
+    pub active_clipboard: Mutex<HashMap<String, ActiveClipboardSync>>,
     /// Active temporary reverse-support session initiated by this PC.
     pub active_support: Mutex<Option<ActiveSupportSession>>,
     /// Last clipboard hash received from the remote host (echo suppression).
@@ -116,8 +118,8 @@ impl GuiState {
             local_ptys: Mutex::new(HashMap::new()),
             active_screens: Mutex::new(HashMap::new()),
             focused_screen_window: StdMutex::new(None),
-            active_audio: Mutex::new(None),
-            active_clipboard: Mutex::new(None),
+            active_audio: Mutex::new(HashMap::new()),
+            active_clipboard: Mutex::new(HashMap::new()),
             active_support: Mutex::new(None),
             last_remote_clip_hash: StdMutex::new(None),
             clipboard_gen: AtomicU64::new(0),
