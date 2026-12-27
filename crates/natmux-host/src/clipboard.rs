@@ -56,7 +56,7 @@ pub fn write_clipboard_text(text: &str) -> std::io::Result<()> {
 }
 
 /// Writes a PNG image to the OS clipboard (converted to `CF_DIB` on Windows).
-pub fn write_clipboard_image_png(png_bytes: &[u8]) -> std::io::Result<()> {
+pub fn write_clipboard_image_png(png_bytes: &[u8]) -> std::io::Result<Option<[u8; 32]>> {
     platform::write_clipboard_image_png(png_bytes)
 }
 
@@ -438,13 +438,13 @@ mod platform {
     use std::sync::OnceLock;
 
     use natmux_proto::constants::MAX_CLIPBOARD_IMAGE_BYTES;
-    use windows_sys::Win32::Foundation::{HANDLE, HGLOBAL};
+    use windows_sys::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
         IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
     };
     use windows_sys::Win32::System::Memory::{
-        GMEM_MOVEABLE, GlobalAlloc, GlobalFree, GlobalLock, GlobalSize, GlobalUnlock,
+        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
     };
 
     use super::{ClipboardContent, dib_to_png, png_to_dib};
