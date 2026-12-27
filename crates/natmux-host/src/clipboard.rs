@@ -338,16 +338,24 @@ impl ClipboardSubsystem {
                                         warn!(len = img.png_bytes.len(), "ignoring oversized clipboard image update");
                                         continue;
                                     }
-                                    let hash: [u8; 32] = *blake3::hash(&img.png_bytes).as_bytes();
+                                    let initial_hash: [u8; 32] = *blake3::hash(&img.png_bytes).as_bytes();
                                     {
                                         let mut guard = self.last_remote_hash.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                                        *guard = Some(hash);
+                                        *guard = Some(initial_hash);
                                     }
-                                    last_sent_hash = Some(hash);
-                                    if let Err(err) = platform::write_clipboard_image_png(&img.png_bytes) {
-                                        debug!(error = %err, "failed to write clipboard image");
-                                    } else {
-                                        last_seq_num = platform::clipboard_sequence_number();
+                                    last_sent_hash = Some(initial_hash);
+                                    match platform::write_clipboard_image_png(&img.png_bytes) {
+                                        Ok(maybe_canonical_hash) => {
+                                            if let Some(canonical_hash) = maybe_canonical_hash {
+                                                let mut guard = self.last_remote_hash.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                                                *guard = Some(canonical_hash);
+                                                last_sent_hash = Some(canonical_hash);
+                                            }
+                                            last_seq_num = platform::clipboard_sequence_number();
+                                        }
+                                        Err(err) => {
+                                            debug!(error = %err, "failed to write clipboard image");
+                                        }
                                     }
                                 }
                                 ClipboardFrame::Close => {
@@ -436,7 +444,7 @@ mod platform {
         IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
     };
     use windows_sys::Win32::System::Memory::{
-        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+        GMEM_MOVEABLE, GlobalAlloc, GlobalFree, GlobalLock, GlobalSize, GlobalUnlock,
     };
 
     use super::{ClipboardContent, dib_to_png, png_to_dib};
@@ -506,51 +514,52 @@ mod platform {
     }
 
     pub fn read_clipboard_content() -> std::io::Result<Option<ClipboardContent>> {
-        if let Some(text) = read_clipboard_text()? {
-            return Ok(Some(ClipboardContent::Text(text)));
-        }
         let exclude_fmt = exclude_monitor_format();
         if exclude_fmt != 0 && unsafe { IsClipboardFormatAvailable(exclude_fmt) } != 0 {
             return Ok(None);
         }
+        // Prefer image formats over text when both are present (e.g. copying an image from a
+        // browser often populates both CF_DIB/CF_DIBV5 and CF_UNICODETEXT with its URL/alt text).
         let format = if unsafe { IsClipboardFormatAvailable(CF_DIBV5) } != 0 {
-            CF_DIBV5
+            Some(CF_DIBV5)
         } else if unsafe { IsClipboardFormatAvailable(CF_DIB) } != 0 {
-            CF_DIB
+            Some(CF_DIB)
         } else {
-            return Ok(None);
+            None
         };
-        if unsafe { OpenClipboard(ptr::null_mut()) } == 0 {
-            return Err(std::io::Error::last_os_error());
+        if let Some(format) = format {
+            if unsafe { OpenClipboard(ptr::null_mut()) } == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let _guard = ClipGuard;
+            if exclude_fmt != 0 && unsafe { IsClipboardFormatAvailable(exclude_fmt) } != 0 {
+                return Ok(None);
+            }
+            let handle: HANDLE = unsafe { GetClipboardData(format) };
+            if !handle.is_null() {
+                let size = unsafe { GlobalSize(handle as HGLOBAL) };
+                if size > 0 && size <= MAX_CLIPBOARD_IMAGE_BYTES * 8 {
+                    let ptr = unsafe { GlobalLock(handle as HGLOBAL) } as *const u8;
+                    if !ptr.is_null() {
+                        let dib = unsafe { std::slice::from_raw_parts(ptr, size).to_vec() };
+                        unsafe { GlobalUnlock(handle as HGLOBAL) };
+                        if let Ok((width, height, png_bytes)) = dib_to_png(&dib)
+                            && png_bytes.len() <= MAX_CLIPBOARD_IMAGE_BYTES
+                        {
+                            return Ok(Some(ClipboardContent::Image {
+                                width,
+                                height,
+                                png_bytes,
+                            }));
+                        }
+                    }
+                }
+            }
         }
-        let _guard = ClipGuard;
-        if exclude_fmt != 0 && unsafe { IsClipboardFormatAvailable(exclude_fmt) } != 0 {
-            return Ok(None);
+        if let Some(text) = read_clipboard_text()? {
+            return Ok(Some(ClipboardContent::Text(text)));
         }
-        let handle: HANDLE = unsafe { GetClipboardData(format) };
-        if handle.is_null() {
-            return Ok(None);
-        }
-        let size = unsafe { GlobalSize(handle as HGLOBAL) };
-        if size == 0 || size > MAX_CLIPBOARD_IMAGE_BYTES * 8 {
-            return Ok(None);
-        }
-        let ptr = unsafe { GlobalLock(handle as HGLOBAL) } as *const u8;
-        if ptr.is_null() {
-            return Err(std::io::Error::last_os_error());
-        }
-        let dib = unsafe { std::slice::from_raw_parts(ptr, size).to_vec() };
-        unsafe { GlobalUnlock(handle as HGLOBAL) };
-        let (width, height, png_bytes) = dib_to_png(&dib)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        if png_bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES {
-            return Ok(None);
-        }
-        Ok(Some(ClipboardContent::Image {
-            width,
-            height,
-            png_bytes,
-        }))
+        Ok(None)
     }
 
     pub fn write_clipboard_text(text: &str) -> std::io::Result<()> {
@@ -562,7 +571,11 @@ mod platform {
         }
         let dst = unsafe { GlobalLock(hmem) } as *mut u16;
         if dst.is_null() {
-            return Err(std::io::Error::last_os_error());
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                GlobalFree(hmem);
+            }
+            return Err(err);
         }
         unsafe {
             ptr::copy_nonoverlapping(utf16.as_ptr(), dst, utf16.len());
@@ -570,7 +583,11 @@ mod platform {
         }
 
         if unsafe { OpenClipboard(ptr::null_mut()) } == 0 {
-            return Err(std::io::Error::last_os_error());
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                GlobalFree(hmem);
+            }
+            return Err(err);
         }
         let ok = unsafe {
             EmptyClipboard();
@@ -579,28 +596,43 @@ mod platform {
             !res.is_null()
         };
         if !ok {
-            return Err(std::io::Error::last_os_error());
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                GlobalFree(hmem);
+            }
+            return Err(err);
         }
         Ok(())
     }
 
-    pub fn write_clipboard_image_png(png_bytes: &[u8]) -> std::io::Result<()> {
+    pub fn write_clipboard_image_png(png_bytes: &[u8]) -> std::io::Result<Option<[u8; 32]>> {
         let dib = png_to_dib(png_bytes)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let canonical_hash = dib_to_png(&dib)
+            .ok()
+            .map(|(_, _, p)| *blake3::hash(&p).as_bytes());
         let hmem: HGLOBAL = unsafe { GlobalAlloc(GMEM_MOVEABLE, dib.len()) };
         if hmem.is_null() {
             return Err(std::io::Error::last_os_error());
         }
         let dst = unsafe { GlobalLock(hmem) } as *mut u8;
         if dst.is_null() {
-            return Err(std::io::Error::last_os_error());
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                GlobalFree(hmem);
+            }
+            return Err(err);
         }
         unsafe {
             ptr::copy_nonoverlapping(dib.as_ptr(), dst, dib.len());
             GlobalUnlock(hmem);
         }
         if unsafe { OpenClipboard(ptr::null_mut()) } == 0 {
-            return Err(std::io::Error::last_os_error());
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                GlobalFree(hmem);
+            }
+            return Err(err);
         }
         let ok = unsafe {
             EmptyClipboard();
@@ -609,9 +641,13 @@ mod platform {
             !res.is_null()
         };
         if !ok {
-            return Err(std::io::Error::last_os_error());
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                GlobalFree(hmem);
+            }
+            return Err(err);
         }
-        Ok(())
+        Ok(canonical_hash)
     }
 }
 
@@ -635,8 +671,8 @@ mod platform {
         Ok(())
     }
 
-    pub fn write_clipboard_image_png(_png_bytes: &[u8]) -> std::io::Result<()> {
-        Ok(())
+    pub fn write_clipboard_image_png(_png_bytes: &[u8]) -> std::io::Result<Option<[u8; 32]>> {
+        Ok(None)
     }
 }
 
