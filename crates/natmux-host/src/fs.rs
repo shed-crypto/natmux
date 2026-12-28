@@ -1288,6 +1288,19 @@ async fn send_meta_done(
     send_frame_checked(send, &frame, op_name, path).await
 }
 
+#[cfg(windows)]
+const WIN_FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+#[cfg(windows)]
+const WIN_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+#[cfg(windows)]
+fn classify_windows_attrs(meta_is_dir: bool, meta_is_symlink: bool, attrs: u32) -> (bool, bool) {
+    (
+        meta_is_dir || (attrs & WIN_FILE_ATTRIBUTE_DIRECTORY) != 0,
+        meta_is_symlink || (attrs & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0,
+    )
+}
+
 fn metadata_to_fs_entry(name: String, meta: &Metadata) -> FsEntry {
     let mtime_unix_secs = meta
         .modified()
@@ -1303,11 +1316,23 @@ fn metadata_to_fs_entry(name: String, meta: &Metadata) -> FsEntry {
     #[cfg(not(unix))]
     let unix_mode = None;
 
+    #[cfg(windows)]
+    let (is_dir, is_symlink) = {
+        use std::os::windows::fs::MetadataExt;
+        classify_windows_attrs(
+            meta.is_dir(),
+            meta.file_type().is_symlink(),
+            meta.file_attributes(),
+        )
+    };
+    #[cfg(not(windows))]
+    let (is_dir, is_symlink) = (meta.is_dir(), meta.file_type().is_symlink());
+
     FsEntry {
         name,
-        is_dir: meta.is_dir(),
-        is_symlink: meta.file_type().is_symlink(),
-        size: if meta.is_dir() { 0 } else { meta.len() },
+        is_dir,
+        is_symlink,
+        size: if is_dir { 0 } else { meta.len() },
         mtime_unix_secs,
         unix_mode,
     }
@@ -1409,5 +1434,43 @@ mod tests {
             let ok = resolve_target_path("/C:/", &admin).unwrap();
             assert!(ok.candidate_path.starts_with(&ok.canonical_root));
         }
+    }
+
+    #[test]
+    fn metadata_to_fs_entry_reports_dir_and_file_sizes_accurately() {
+        let seq = FS_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("natmux-fs-meta-{}-{seq}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("hello.bin");
+        std::fs::write(&file, b"12345").unwrap();
+
+        let dir_meta = std::fs::symlink_metadata(&dir).unwrap();
+        let dir_entry = metadata_to_fs_entry("dir".to_owned(), &dir_meta);
+        assert!(dir_entry.is_dir);
+        assert_eq!(dir_entry.size, 0);
+
+        let file_meta = std::fs::symlink_metadata(&file).unwrap();
+        let file_entry = metadata_to_fs_entry("hello.bin".to_owned(), &file_meta);
+        assert!(!file_entry.is_dir);
+        assert_eq!(file_entry.size, 5);
+
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                classify_windows_attrs(
+                    false,
+                    false,
+                    WIN_FILE_ATTRIBUTE_DIRECTORY | WIN_FILE_ATTRIBUTE_REPARSE_POINT
+                ),
+                (true, true)
+            );
+            assert_eq!(
+                classify_windows_attrs(false, false, WIN_FILE_ATTRIBUTE_REPARSE_POINT),
+                (false, true)
+            );
+            assert_eq!(classify_windows_attrs(false, false, 0), (false, false));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

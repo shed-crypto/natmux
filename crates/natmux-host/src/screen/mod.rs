@@ -156,6 +156,34 @@ impl ScreenSubsystem {
         self.clear_virtual_display();
     }
 
+    /// Removes a specific virtual display owned by `peer_id` by its Windows device name.
+    pub fn remove_virtual_display_for_peer(&self, peer_id: &str, monitor_name: &str) -> bool {
+        let mut slots = self
+            .active_vdds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(pos) = slots
+            .iter()
+            .position(|s| s.guard.monitor_name == monitor_name && s.owner_peer == peer_id)
+        {
+            slots.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Destroys all active virtual displays owned by `peer_id`, returning how many were removed.
+    pub fn clear_virtual_displays_for_peer(&self, peer_id: &str) -> usize {
+        let mut slots = self
+            .active_vdds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = slots.len();
+        slots.retain(|slot| slot.owner_peer != peer_id);
+        before - slots.len()
+    }
+
     /// Removes a specific virtual display by its Windows device name (e.g. `\\.\DISPLAY3`).
     pub fn remove_virtual_display(&self, monitor_name: &str) -> bool {
         let mut slots = self
@@ -322,12 +350,13 @@ impl ScreenSubsystem {
                 }
                 let raw_name = req.monitor_name.trim();
                 let clean_name = raw_name.split(' ').next().unwrap_or("").to_owned();
+                let owner_peer = peer_id.to_owned();
                 let sub = self.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     if clean_name.is_empty() {
-                        sub.clear_virtual_display();
+                        sub.clear_virtual_displays_for_peer(&owner_peer);
                     } else {
-                        sub.remove_virtual_display(&clean_name);
+                        sub.remove_virtual_display_for_peer(&owner_peer, &clean_name);
                     }
                 })
                 .await;
