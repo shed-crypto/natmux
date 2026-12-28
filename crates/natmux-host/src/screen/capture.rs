@@ -72,8 +72,9 @@ mod win {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CURSOR_SHOWING, CURSORINFO, DestroyIcon, EnumWindows, GWL_EXSTYLE, GetCursorInfo,
-        GetIconInfo, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-        GetWindowThreadProcessId, ICONINFO, IsIconic, IsWindow, IsWindowVisible, WS_EX_TOOLWINDOW,
+        GetIconInfo, GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
+        GetWindowTextW, GetWindowThreadProcessId, ICONINFO, IsIconic, IsWindow, IsWindowVisible,
+        SM_CXSCREEN, SM_CYSCREEN, WS_EX_TOOLWINDOW,
     };
 
     /// Sampled host cursor state.
@@ -503,31 +504,73 @@ mod win {
         }
     }
 
-    /// DXGI Desktop Duplication monitor capturer with GPU BGRA->NV12 conversion.
+    /// DXGI Desktop Duplication monitor capturer with GPU BGRA->NV12 conversion
+    /// and live GDI polling fallback for closed-lid / headless displays.
     pub struct DesktopCapturer {
         device: ID3D11Device,
         ctx: ID3D11DeviceContext,
-        dupl: IDXGIOutputDuplication,
+        dupl: Option<IDXGIOutputDuplication>,
         monitor_rect: (i32, i32, u32, u32),
         converter: VideoConverter,
         has_frame: bool,
+        dxgi_ever_succeeded: bool,
+        last_gdi_poll: Option<std::time::Instant>,
+        last_gdi_hash: Option<[u8; 32]>,
         staging_bgra: Option<(ID3D11Texture2D, u32, u32)>,
         last_tex: Option<ID3D11Texture2D>,
     }
 
     impl DesktopCapturer {
         /// Opens DXGI Desktop Duplication for `monitor_idx` with initial output dimensions `out_w x out_h`.
+        /// Falls back to live GDI polling when DXGI duplication is unavailable (e.g. `0x80070057`).
         pub fn new(monitor_idx: usize, out_w: u32, out_h: u32) -> windows::core::Result<Self> {
             let (device, ctx) = create_d3d11_device()?;
             let dxgi_dev: IDXGIDevice = device.cast()?;
             let adapter = unsafe { dxgi_dev.GetAdapter()? };
-            let output = unsafe { adapter.EnumOutputs(monitor_idx as u32)? };
-            let output_desc = unsafe { output.GetDesc()? };
-            let rect = output_desc.DesktopCoordinates;
-            let src_w = (rect.right - rect.left).max(2) as u32;
-            let src_h = (rect.bottom - rect.top).max(2) as u32;
-            let output1: IDXGIOutput1 = output.cast()?;
-            let dupl = unsafe { output1.DuplicateOutput(&device)? };
+            let (rect_left, rect_top, src_w, src_h, dupl) = match unsafe {
+                adapter.EnumOutputs(monitor_idx as u32)
+            } {
+                Ok(output) => {
+                    let output_desc = unsafe { output.GetDesc()? };
+                    let rect = output_desc.DesktopCoordinates;
+                    let sw = (rect.right - rect.left).max(2) as u32;
+                    let sh = (rect.bottom - rect.top).max(2) as u32;
+                    let dupl_opt = match output.cast::<IDXGIOutput1>() {
+                        Ok(output1) => match unsafe { output1.DuplicateOutput(&device) } {
+                            Ok(d) => Some(d),
+                            Err(err) => {
+                                tracing::warn!(
+                                    monitor_idx,
+                                    error = %err,
+                                    "DXGI DuplicateOutput failed; falling back to live GDI capture"
+                                );
+                                None
+                            }
+                        },
+                        Err(err) => {
+                            tracing::warn!(
+                                monitor_idx,
+                                error = %err,
+                                "IDXGIOutput1 cast failed; falling back to live GDI capture"
+                            );
+                            None
+                        }
+                    };
+                    (rect.left, rect.top, sw, sh, dupl_opt)
+                }
+                Err(err) => {
+                    let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(2) as u32;
+                    let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(2) as u32;
+                    tracing::warn!(
+                        monitor_idx,
+                        width = sw,
+                        height = sh,
+                        error = %err,
+                        "DXGI EnumOutputs failed; falling back to primary screen GDI capture"
+                    );
+                    (0, 0, sw, sh, None)
+                }
+            };
 
             let target_w = if out_w == 0 { src_w & !1 } else { out_w & !1 };
             let target_h = if out_h == 0 { src_h & !1 } else { out_h & !1 };
@@ -537,12 +580,67 @@ mod win {
                 device,
                 ctx,
                 dupl,
-                monitor_rect: (rect.left, rect.top, src_w, src_h),
+                monitor_rect: (rect_left, rect_top, src_w, src_h),
                 converter,
                 has_frame: false,
+                dxgi_ever_succeeded: false,
+                last_gdi_poll: None,
+                last_gdi_hash: None,
                 staging_bgra: None,
                 last_tex: None,
             })
+        }
+
+        fn poll_gdi_if_due(&mut self) -> Option<Vec<u8>> {
+            if self.has_frame
+                && self
+                    .last_gdi_poll
+                    .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(66))
+            {
+                return None;
+            }
+            let (x, y, w, h) = self.monitor_rect;
+            let bgra = capture_rect_gdi_bgra(x, y, w, h).ok()?;
+            self.last_gdi_poll = Some(std::time::Instant::now());
+            let hash = *blake3::hash(&bgra).as_bytes();
+            if self.has_frame && self.last_gdi_hash == Some(hash) {
+                return None;
+            }
+            self.last_gdi_hash = Some(hash);
+            self.has_frame = true;
+            Some(bgra)
+        }
+
+        fn upload_bgra_to_nv12(&self, bgra: &[u8], w: u32, h: u32) -> windows::core::Result<()> {
+            let tex_desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: 0,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let init = D3D11_SUBRESOURCE_DATA {
+                pSysMem: bgra.as_ptr().cast(),
+                SysMemPitch: w * 4,
+                SysMemSlicePitch: 0,
+            };
+            let mut tex = None;
+            unsafe {
+                self.device
+                    .CreateTexture2D(&tex_desc, Some(&init), Some(&mut tex))?
+            };
+            if let Some(tex) = tex {
+                self.converter.convert_bgra_to_nv12(&self.ctx, &tex)?;
+            }
+            Ok(())
         }
 
         /// Returns `(x, y, width, height)` of the captured monitor in virtual desktop coordinates.
@@ -588,19 +686,30 @@ mod win {
         }
 
         /// Waits up to `timeout_ms` for a new desktop frame. Returns `Ok(true)` if a new frame
-        /// arrived (or the first frame was captured), `Ok(false)` when the screen is idle.
+        /// arrived (or changed under GDI fallback), `Ok(false)` when the screen is idle.
         pub fn capture_nv12(&mut self, timeout_ms: u32) -> windows::core::Result<bool> {
+            let Some(dupl) = self.dupl.as_ref() else {
+                if self.has_frame {
+                    std::thread::sleep(std::time::Duration::from_millis(u64::from(
+                        timeout_ms.min(33),
+                    )));
+                }
+                if let Some(bgra) = self.poll_gdi_if_due() {
+                    let (_, _, w, h) = self.monitor_rect;
+                    self.upload_bgra_to_nv12(&bgra, w, h)?;
+                    return Ok(true);
+                }
+                return Ok(false);
+            };
+
             let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut desktop_res: Option<IDXGIResource> = None;
 
-            match unsafe {
-                self.dupl
-                    .AcquireNextFrame(timeout_ms, &mut frame_info, &mut desktop_res)
-            } {
+            match unsafe { dupl.AcquireNextFrame(timeout_ms, &mut frame_info, &mut desktop_res) } {
                 Ok(()) => {
                     let Some(res) = desktop_res else {
                         unsafe {
-                            let _ = self.dupl.ReleaseFrame();
+                            let _ = dupl.ReleaseFrame();
                         }
                         return Err(windows::core::Error::from(
                             windows::Win32::Foundation::E_POINTER,
@@ -610,50 +719,22 @@ mod win {
                     let conv_res = self.converter.convert_bgra_to_nv12(&self.ctx, &tex);
                     self.last_tex = Some(tex);
                     unsafe {
-                        let _ = self.dupl.ReleaseFrame();
+                        let _ = dupl.ReleaseFrame();
                     }
                     conv_res?;
+                    if frame_info.LastPresentTime > 0 {
+                        self.dxgi_ever_succeeded = true;
+                    }
                     self.has_frame = true;
                     Ok(true)
                 }
                 Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                    if !self.has_frame {
-                        let (x, y, w, h) = self.monitor_rect;
-                        if let Ok(bgra) = capture_rect_gdi_bgra(x, y, w, h) {
-                            let tex_desc = D3D11_TEXTURE2D_DESC {
-                                Width: w,
-                                Height: h,
-                                MipLevels: 1,
-                                ArraySize: 1,
-                                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                                SampleDesc: DXGI_SAMPLE_DESC {
-                                    Count: 1,
-                                    Quality: 0,
-                                },
-                                Usage: D3D11_USAGE_DEFAULT,
-                                BindFlags: 0,
-                                CPUAccessFlags: 0,
-                                MiscFlags: 0,
-                            };
-                            let init = D3D11_SUBRESOURCE_DATA {
-                                pSysMem: bgra.as_ptr().cast(),
-                                SysMemPitch: w * 4,
-                                SysMemSlicePitch: 0,
-                            };
-                            let mut tex = None;
-                            unsafe {
-                                self.device.CreateTexture2D(
-                                    &tex_desc,
-                                    Some(&init),
-                                    Some(&mut tex),
-                                )?
-                            };
-                            if let Some(tex) = tex {
-                                self.converter.convert_bgra_to_nv12(&self.ctx, &tex)?;
-                                self.has_frame = true;
-                                return Ok(true);
-                            }
-                        }
+                    if !self.dxgi_ever_succeeded
+                        && let Some(bgra) = self.poll_gdi_if_due()
+                    {
+                        let (_, _, w, h) = self.monitor_rect;
+                        self.upload_bgra_to_nv12(&bgra, w, h)?;
+                        return Ok(true);
                     }
                     Ok(false)
                 }
@@ -669,18 +750,28 @@ mod win {
             timeout_ms: u32,
             dst: &mut Vec<u8>,
         ) -> windows::core::Result<Option<(u32, u32)>> {
+            let (_, _, w, h) = self.monitor_rect;
+            let Some(dupl) = self.dupl.as_ref() else {
+                if self.has_frame {
+                    std::thread::sleep(std::time::Duration::from_millis(u64::from(
+                        timeout_ms.min(33),
+                    )));
+                }
+                if let Some(bgra) = self.poll_gdi_if_due() {
+                    *dst = bgra;
+                    return Ok(Some((w, h)));
+                }
+                return Ok(None);
+            };
+
             let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut desktop_res: Option<IDXGIResource> = None;
-            let (_, _, w, h) = self.monitor_rect;
 
-            match unsafe {
-                self.dupl
-                    .AcquireNextFrame(timeout_ms, &mut frame_info, &mut desktop_res)
-            } {
+            match unsafe { dupl.AcquireNextFrame(timeout_ms, &mut frame_info, &mut desktop_res) } {
                 Ok(()) => {
                     let Some(res) = desktop_res else {
                         unsafe {
-                            let _ = self.dupl.ReleaseFrame();
+                            let _ = dupl.ReleaseFrame();
                         }
                         return Err(windows::core::Error::from(
                             windows::Win32::Foundation::E_POINTER,
@@ -698,20 +789,21 @@ mod win {
                     );
                     self.last_tex = Some(tex);
                     unsafe {
-                        let _ = self.dupl.ReleaseFrame();
+                        let _ = dupl.ReleaseFrame();
                     }
                     rb_res?;
+                    if frame_info.LastPresentTime > 0 {
+                        self.dxgi_ever_succeeded = true;
+                    }
                     self.has_frame = true;
                     Ok(Some((w, h)))
                 }
                 Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                    if !self.has_frame {
-                        let (x, y, w, h) = self.monitor_rect;
-                        if let Ok(bgra) = capture_rect_gdi_bgra(x, y, w, h) {
-                            *dst = bgra;
-                            self.has_frame = true;
-                            return Ok(Some((w, h)));
-                        }
+                    if !self.dxgi_ever_succeeded
+                        && let Some(bgra) = self.poll_gdi_if_due()
+                    {
+                        *dst = bgra;
+                        return Ok(Some((w, h)));
                     }
                     Ok(None)
                 }
@@ -995,9 +1087,18 @@ mod win {
 
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut res: Option<IDXGIResource> = None;
-        for _ in 0..2 {
+        for _ in 0..5 {
             match unsafe { dupl.AcquireNextFrame(150, &mut frame_info, &mut res) } {
-                Ok(()) => break,
+                Ok(()) => {
+                    if frame_info.LastPresentTime == 0 {
+                        res = None;
+                        unsafe {
+                            let _ = dupl.ReleaseFrame();
+                        }
+                        continue;
+                    }
+                    break;
+                }
                 Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => continue,
                 Err(err) => return Err(err),
             }

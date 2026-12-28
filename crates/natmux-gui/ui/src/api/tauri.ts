@@ -330,6 +330,8 @@ export const api = {
   uninstallVirtualDisplayDriver: () => invoke<string>("uninstall_virtual_display_driver"),
   installRemoteVirtualDisplay: (targetHost: string) =>
     invoke<string>("install_remote_virtual_display", { targetHost }),
+  removeRemoteVirtualDisplay: (targetHost: string, monitorName: string) =>
+    invoke<void>("remove_remote_virtual_display", { targetHost, monitorName }),
   upgradeHost: (host: string, binaryPath?: string, force?: boolean) =>
     invoke<{ previous_version: string; new_version: string; rolled_back: boolean; detail: string }>(
       "upgrade_host",

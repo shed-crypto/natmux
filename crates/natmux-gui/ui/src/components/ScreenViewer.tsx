@@ -211,6 +211,27 @@ export function ScreenViewer({
   });
   const [vddActive, setVddActive] = useState(false);
   const [installingRemoteVdd, setInstallingRemoteVdd] = useState(false);
+  const [vddInstallSecs, setVddInstallSecs] = useState(0);
+  const [audioPopoverAlign, setAudioPopoverAlign] = useState<"left" | "right">("right");
+  const stopRefreshTimersRef = useRef<number[]>([]);
+  useEffect(() => {
+    if (!installingRemoteVdd) {
+      setVddInstallSecs(0);
+      return;
+    }
+    const id = window.setInterval(() => {
+      setVddInstallSecs((s) => s + 1);
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [installingRemoteVdd]);
+  useEffect(() => {
+    return () => {
+      for (const id of stopRefreshTimersRef.current) {
+        window.clearTimeout(id);
+      }
+      stopRefreshTimersRef.current = [];
+    };
+  }, []);
   const [sharp1to1, setSharp1to1] = useState(true);
   const [screenMode, setScreenMode] = useState<"auto" | "crisp" | "smooth">("auto");
   const [mouseMode, setMouseMode] = useState<"auto" | "abs" | "rel">("auto");
@@ -292,7 +313,7 @@ export function ScreenViewer({
           autoStartedInitialRef.current = true;
           const srcStr = `monitor:${match.id}`;
           setSelectedSource(srcStr);
-          void startSessionFor(srcStr, Boolean(match.is_virtual));
+          void startSessionFor(srcStr, false);
           return;
         }
       }
@@ -892,6 +913,45 @@ export function ScreenViewer({
 
   const startSession = () => startSessionFor(selectedSource);
 
+  const removeVirtualDisplay = async (monitorName: string) => {
+    try {
+      setError(null);
+      const isRemoveAll = monitorName === "";
+      const activeMon = orderedMonitors.find((m) => `monitor:${m.id}` === selectedSource);
+      const closingActive =
+        isRemoveAll || (activeMon && activeMon.is_virtual && activeMon.name === monitorName);
+      if (closingActive && session) {
+        await api.stopScreenSession(!isRemoveAll).catch(() => {});
+        setSession(null);
+      }
+      await api.removeRemoteVirtualDisplay(targetHost, monitorName);
+      const waitMs = isRemoveAll ? 1200 : 800;
+      await new Promise((r) => window.setTimeout(r, waitMs));
+      const list = await api.listScreenSources(targetHost);
+      setSources(list);
+      const hasVirt = list.monitors.some((m) => m.is_virtual);
+      setVddActive(hasVirt);
+      if (closingActive) {
+        const nextMon =
+          list.monitors.find((m) => !m.is_virtual) ?? list.monitors[0] ?? null;
+        if (nextMon) {
+          const nextVal = `monitor:${nextMon.id}`;
+          setSelectedSource(nextVal);
+          setUseVirtualDisplay(false);
+          await startSessionFor(nextVal, false);
+        }
+      }
+      for (const id of stopRefreshTimersRef.current) {
+        window.clearTimeout(id);
+      }
+      stopRefreshTimersRef.current = [
+        window.setTimeout(() => void refreshSources(), 1200),
+      ];
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
   const stopSession = async () => {
     setCaptureKeys(false);
     setUseVirtualDisplay(false);
@@ -900,6 +960,13 @@ export function ScreenViewer({
     await api.stopScreenSession(false);
     setSession(null);
     void refreshSources();
+    for (const id of stopRefreshTimersRef.current) {
+      window.clearTimeout(id);
+    }
+    stopRefreshTimersRef.current = [
+      window.setTimeout(() => void refreshSources(), 600),
+      window.setTimeout(() => void refreshSources(), 2000),
+    ];
   };
 
   const exitCaptureAndFullscreen = () => {
@@ -1039,20 +1106,34 @@ export function ScreenViewer({
           const val = `monitor:${m.id}`;
           const active = selectedSource === val && !!session;
           return (
-            <button
-              key={m.id}
-              className={`btn ${active ? "primary" : ""}`}
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => {
-                const isVirt = Boolean(m.is_virtual);
-                setUseVirtualDisplay(isVirt);
-                void startSessionFor(val, isVirt);
-              }}
-              title={`${m.name} (${m.width}×${m.height})${m.is_primary ? " ★" : ""}`}
-            >
-              <IconMonitor size={13} />
-              {monitorLabel(m, idx)}
-            </button>
+            <div key={m.id} className="vdd-split" style={{ display: "inline-flex" }}>
+              <button
+                className={`btn ${active ? "primary" : ""}`}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => {
+                  setUseVirtualDisplay(false);
+                  void startSessionFor(val, false);
+                }}
+                title={`${m.name} (${m.width}×${m.height})${m.is_primary ? " ★" : ""}`}
+              >
+                <IconMonitor size={13} />
+                {monitorLabel(m, idx)}
+              </button>
+              {m.is_virtual && (
+                <button
+                  className={`btn ${active ? "primary" : ""}`}
+                  style={{ padding: "0 5px", minWidth: 0 }}
+                  title={t("screen.virtCloseOne")}
+                  aria-label={t("screen.virtCloseOne")}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    void removeVirtualDisplay(m.name);
+                  }}
+                >
+                  ×
+                </button>
+              )}
+            </div>
           );
         })}
         {orderedMonitors.length > 0 && (
@@ -1111,10 +1192,9 @@ export function ScreenViewer({
                           type="button"
                           title={`${m.name} (${m.width}×${m.height})${m.is_primary ? " ★" : ""}`}
                           onClick={() => {
-                            const isVirt = Boolean(m.is_virtual);
-                            setUseVirtualDisplay(isVirt);
+                            setUseVirtualDisplay(false);
                             setOpenMenu(null);
-                            void startSessionFor(val, isVirt);
+                            void startSessionFor(val, false);
                           }}
                           style={{
                             position: "absolute",
@@ -1343,6 +1423,17 @@ export function ScreenViewer({
                   >
                     {t("screen.virtCreateNow")}
                   </button>
+                  {orderedMonitors.some((m) => m.is_virtual) && (
+                    <button
+                      className="btn danger"
+                      onClick={() => {
+                        setOpenMenu(null);
+                        void removeVirtualDisplay("");
+                      }}
+                    >
+                      {t("screen.virtCloseAll")}
+                    </button>
+                  )}
                 </div>
               )}
             </div>
@@ -1423,15 +1514,16 @@ export function ScreenViewer({
         >
           <IconEye size={14} />
         </button>
-        <label className="check" title={t("screen.clipboardTitle")}>
-          <input
-            type="checkbox"
-            checked={clipboardSync}
-            onChange={(e) => setClipboardSync(e.target.checked)}
-          />
-          <IconClipboard size={13} />
-          {t("screen.clipboard")}
-        </label>
+        <button
+          className={`btn icon ${clipboardSync ? "primary" : ""}`}
+          aria-label={t("screen.clipboard")}
+          aria-pressed={clipboardSync}
+          title={t("screen.clipboardTitle")}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => setClipboardSync((prev) => !prev)}
+        >
+          <IconClipboard size={14} />
+        </button>
 
         <div className="popover-wrap">
           <button
@@ -1675,7 +1767,9 @@ export function ScreenViewer({
                         }
                       }}
                     >
-                      {installingRemoteVdd ? t("screen.virtInstalling") : t("screen.virtInstall")}
+                      {installingRemoteVdd
+                        ? `${t("screen.virtInstalling")} (${vddInstallSecs}s)`
+                        : t("screen.virtInstall")}
                     </button>
                   )}
                 </div>
@@ -1791,6 +1885,12 @@ export function ScreenViewer({
         <span className="toolbar-sep" />
         <div
           className="audio-control-group"
+          onMouseEnter={(e) => {
+            setAudioPopoverAlign(e.currentTarget.getBoundingClientRect().left < 220 ? "left" : "right");
+          }}
+          onFocus={(e) => {
+            setAudioPopoverAlign(e.currentTarget.getBoundingClientRect().left < 220 ? "left" : "right");
+          }}
           onWheel={(e) => {
             e.preventDefault();
             adjustAudioVolume(e.deltaY < 0 ? 0.05 : -0.05);
@@ -1810,7 +1910,7 @@ export function ScreenViewer({
             >
               {!audioEnabled || audioVolume === 0 ? <IconVolumeMuted size={15} /> : <IconVolume size={15} />}
             </button>
-            <div className="audio-volume-popover">
+            <div className={`audio-volume-popover ${audioPopoverAlign === "left" ? "popover-left" : ""}`}>
               <span>{t("screen.volume")}</span>
               <input
                 type="range"
@@ -1883,9 +1983,8 @@ export function ScreenViewer({
                 key={m.id}
                 className={`btn ${selectedSource === `monitor:${m.id}` ? "primary" : ""}`}
                 onClick={() => {
-                  const isVirt = Boolean(m.is_virtual);
-                  setUseVirtualDisplay(isVirt);
-                  void startSessionFor(`monitor:${m.id}`, isVirt);
+                  setUseVirtualDisplay(false);
+                  void startSessionFor(`monitor:${m.id}`, false);
                 }}
                 title={`${m.name} (${m.width}×${m.height})${m.is_primary ? " ★" : ""}`}
               >

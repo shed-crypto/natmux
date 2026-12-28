@@ -326,21 +326,22 @@ impl ConnectionPool {
         } else {
             peer.to_endpoint_addr()?
         };
-        let conn = if !relay_only
-            && peer.relay_url.is_some()
-            && self.connect_timeout >= Duration::from_secs(4)
-        {
+        let conn = if peer.relay_url.is_some() && self.connect_timeout >= Duration::from_secs(4) {
             let (primary_budget, fallback_budget) = split_connect_budgets(self.connect_timeout);
             match self.endpoint.connect(addr, primary_budget).await {
                 Ok(c) => c,
                 Err(first_err) => {
+                    let local_relays: Vec<RelayUrl> =
+                        self.endpoint.addr().relay_urls().cloned().collect();
+                    let fallback = build_fallback_endpoint_addr(peer, &local_relays, relay_only);
                     tracing::warn!(
                         endpoint = %peer.endpoint_id,
                         relay = ?peer.relay_url,
+                        fallback_relays = ?local_relays,
+                        relay_only,
                         error = %first_err,
                         "primary dial failed; retrying without stored relay_url"
                     );
-                    let fallback = peer.to_fallback_endpoint_addr();
                     self.endpoint.connect(fallback, fallback_budget).await?
                 }
             }
@@ -641,7 +642,7 @@ impl ConnectionPool {
 
     /// Opens a prioritized bidirectional stream on `peer`, sends the initial `Open` payload,
     /// and awaits `OpenAccepted` / `OpenRejected`. Transparently reconnects once if a pooled
-    /// connection dropped before the host answered.
+    /// connection dropped or timed out before the host answered.
     pub async fn open_bi_stream_with_retry(
         &self,
         peer: &SavedPeer,
@@ -649,16 +650,30 @@ impl ConnectionPool {
         open_payload: &[u8],
     ) -> Result<(Arc<PooledHostConn>, FramedBiStream, OpenAccepted), ClientError> {
         for attempt in 0..2 {
-            let pooled = self.get_or_connect(peer).await?;
-            match open_and_await_accept(&pooled, stream_type, open_payload, self.connect_timeout)
-                .await
-            {
+            let (pooled, was_cached) = if attempt == 0 {
+                if let Some(cached) = self.get_live_cached(&peer.endpoint_id).await {
+                    (cached, true)
+                } else {
+                    (self.get_or_connect(peer).await?, false)
+                }
+            } else {
+                (self.get_or_connect(peer).await?, false)
+            };
+            let accept_timeout = if attempt == 0 && was_cached {
+                self.connect_timeout.min(Duration::from_secs(5))
+            } else {
+                self.connect_timeout
+            };
+            match open_and_await_accept(&pooled, stream_type, open_payload, accept_timeout).await {
                 Ok((stream, accepted)) => return Ok((pooled, stream, accepted)),
-                Err(err) if attempt == 0 && err.is_connection_lost() => {
+                Err(err)
+                    if attempt == 0
+                        && (err.is_connection_lost() || matches!(err, ClientError::Timeout(_))) =>
+                {
                     debug!(
                         endpoint_id = %peer.endpoint_id,
                         error = %err,
-                        "pooled QUIC connection dropped before stream accept; reconnecting"
+                        "pooled QUIC connection dropped or timed out before stream accept; reconnecting"
                     );
                     self.invalidate_if_same(&peer.endpoint_id, pooled.stable_id())
                         .await;
@@ -976,9 +991,35 @@ fn split_connect_budgets(total: Duration) -> (Duration, Duration) {
     (primary, fallback)
 }
 
+fn build_fallback_endpoint_addr(
+    peer: &SavedPeer,
+    local_home_relays: &[RelayUrl],
+    relay_only: bool,
+) -> EndpointAddr {
+    let mut addrs = Vec::new();
+    if !relay_only {
+        for sock in &peer.direct_addrs {
+            addrs.push(TransportAddr::Ip(*sock));
+        }
+    }
+    let stale_relay = peer
+        .relay_url
+        .as_deref()
+        .and_then(|s| s.trim().parse::<RelayUrl>().ok());
+    for relay in local_home_relays {
+        if stale_relay.as_ref() != Some(relay) {
+            addrs.push(TransportAddr::Relay(relay.clone()));
+        }
+    }
+    EndpointAddr::from_parts(peer.endpoint_id, addrs)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::split_connect_budgets;
+    use super::{build_fallback_endpoint_addr, split_connect_budgets};
+    use iroh::{RelayUrl, SecretKey, TransportAddr};
+    use natmux_net::SavedPeer;
+    use std::net::SocketAddr;
     use std::time::Duration;
 
     #[test]
@@ -990,5 +1031,30 @@ mod tests {
         let (p2, f2) = split_connect_budgets(Duration::from_secs(6));
         assert_eq!(p2, Duration::from_secs(3));
         assert_eq!(f2, Duration::from_secs(4));
+    }
+
+    #[test]
+    fn build_fallback_endpoint_addr_strips_stale_relay_and_adds_local_home_relay() {
+        let endpoint_id = SecretKey::from_bytes(&[7u8; 32]).public();
+        let stale: RelayUrl = "https://euc1-1.relay.n0.iroh.link./".parse().unwrap();
+        let home: RelayUrl = "https://use1-1.relay.n0.iroh.link./".parse().unwrap();
+        let sock: SocketAddr = "192.168.1.5:47800".parse().unwrap();
+        let peer = SavedPeer {
+            endpoint_id,
+            relay_url: Some(stale.to_string()),
+            direct_addrs: vec![sock],
+            updated_at_unix_secs: None,
+            account_synced: false,
+        };
+
+        let normal = build_fallback_endpoint_addr(&peer, &[stale.clone(), home.clone()], false);
+        assert!(normal.addrs.contains(&TransportAddr::Ip(sock)));
+        assert!(normal.addrs.contains(&TransportAddr::Relay(home.clone())));
+        assert!(!normal.addrs.contains(&TransportAddr::Relay(stale.clone())));
+
+        let relay_only = build_fallback_endpoint_addr(&peer, &[stale.clone(), home.clone()], true);
+        assert!(!relay_only.addrs.contains(&TransportAddr::Ip(sock)));
+        assert!(relay_only.addrs.contains(&TransportAddr::Relay(home)));
+        assert!(!relay_only.addrs.contains(&TransportAddr::Relay(stale)));
     }
 }

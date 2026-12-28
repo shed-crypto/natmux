@@ -141,8 +141,9 @@ fn build_current_user_security_descriptor() -> io::Result<OwnedLocalMem> {
     let sid_str = String::from_utf16(sid_slice)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid user SID"))?;
 
-    // Protected DACL granting Generic All strictly to the current user SID.
-    let sddl_wide: Vec<u16> = format!("D:P(A;;GA;;;{sid_str})\0").encode_utf16().collect();
+    let sddl_wide: Vec<u16> = format!("{}\0", build_owner_pipe_sddl(&sid_str))
+        .encode_utf16()
+        .collect();
 
     let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
     // SAFETY: `sddl_wide` is NUL-terminated; `sd` receives a `LocalAlloc`-allocated descriptor.
@@ -159,4 +160,32 @@ fn build_current_user_security_descriptor() -> io::Result<OwnedLocalMem> {
     }
 
     Ok(OwnedLocalMem(sd))
+}
+
+fn build_owner_pipe_sddl(sid_str: &str) -> String {
+    if sid_str == "S-1-5-18" {
+        // When running as a LocalSystem Windows service, allow elevated Built-in Administrators
+        // (`BA`) to manage the host over local IPC while still blocking non-admin users.
+        format!("D:P(A;;GA;;;{sid_str})(A;;GA;;;BA)")
+    } else {
+        // Protected DACL granting Generic All strictly to the current user SID.
+        format!("D:P(A;;GA;;;{sid_str})")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_owner_pipe_sddl;
+
+    #[test]
+    fn build_owner_pipe_sddl_grants_ba_only_for_local_system() {
+        assert_eq!(
+            build_owner_pipe_sddl("S-1-5-21-123-456-789-1001"),
+            "D:P(A;;GA;;;S-1-5-21-123-456-789-1001)"
+        );
+        assert_eq!(
+            build_owner_pipe_sddl("S-1-5-18"),
+            "D:P(A;;GA;;;S-1-5-18)(A;;GA;;;BA)"
+        );
+    }
 }

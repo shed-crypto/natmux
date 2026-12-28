@@ -7,7 +7,7 @@ pub mod input;
 pub mod privacy;
 pub mod virtual_display;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -46,7 +46,7 @@ const MAX_VIRTUAL_DISPLAYS: usize = 16;
 struct ActiveVddSlot {
     #[allow(dead_code)]
     guard: virtual_display::VirtualDisplayGuard,
-    owners: HashSet<String>,
+    owner_peer: String,
 }
 
 #[derive(Debug, Clone)]
@@ -69,6 +69,7 @@ pub struct ScreenSubsystem {
     sessions: Arc<Mutex<HashMap<String, ActiveScreenSession>>>,
     active_label: Arc<Mutex<Option<String>>>,
     active_vdds: Arc<Mutex<Vec<ActiveVddSlot>>>,
+    vdd_grace_gen: Arc<Mutex<HashMap<String, u64>>>,
     next_session_seq: Arc<AtomicU64>,
 }
 
@@ -82,6 +83,7 @@ impl ScreenSubsystem {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             active_label: Arc::new(Mutex::new(None)),
             active_vdds: Arc::new(Mutex::new(Vec::new())),
+            vdd_grace_gen: Arc::new(Mutex::new(HashMap::new())),
             next_session_seq: Arc::new(AtomicU64::new(1)),
         }
     }
@@ -171,17 +173,45 @@ impl ScreenSubsystem {
         }
     }
 
-    /// Releases virtual display ownership for `session_id` and destroys any virtual displays
-    /// that no longer have active owning sessions.
-    pub fn release_virtual_displays_for_session(&self, session_id: &str) {
+    fn bump_vdd_grace_gen(&self, peer_id: &str) -> u64 {
+        let mut guard = self
+            .vdd_grace_gen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = guard.entry(peer_id.to_owned()).or_insert(0);
+        *entry = entry.wrapping_add(1);
+        *entry
+    }
+
+    fn current_vdd_grace_gen(&self, peer_id: &str) -> u64 {
+        self.vdd_grace_gen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(peer_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Releases virtual displays owned by `peer_id` if that peer has no other active screen
+    /// sessions besides `excluding_session_id`.
+    pub fn release_virtual_displays_for_peer(&self, peer_id: &str, excluding_session_id: &str) {
+        let has_other_session = {
+            let sessions = self
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            sessions
+                .values()
+                .any(|s| s.peer_id == peer_id && s.session_id != excluding_session_id)
+        };
+        if has_other_session {
+            return;
+        }
         let mut slots = self
             .active_vdds
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for slot in slots.iter_mut() {
-            slot.owners.remove(session_id);
-        }
-        slots.retain(|slot| !slot.owners.is_empty());
+        slots.retain(|slot| slot.owner_peer != peer_id);
     }
 
     /// Destroys all active virtual displays held by this subsystem.
@@ -280,6 +310,38 @@ impl ScreenSubsystem {
                 }
                 Ok(())
             }
+            screen_open::Op::RemoveVirtualDisplay(req) => {
+                if !peer_role.has_capability(natmux_proto::Capability::ScreenControl) {
+                    send_screen_rejected(
+                        &mut send,
+                        ErrorCode::Forbidden,
+                        "screen control capability required to remove virtual displays".to_owned(),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                let raw_name = req.monitor_name.trim();
+                let clean_name = raw_name.split(' ').next().unwrap_or("").to_owned();
+                let sub = self.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if clean_name.is_empty() {
+                        sub.clear_virtual_display();
+                    } else {
+                        sub.remove_virtual_display(&clean_name);
+                    }
+                })
+                .await;
+                send.send_encoded(
+                    &ScreenFrame::Accepted(OpenAccepted {
+                        stream_id,
+                        detail: "removed".to_owned(),
+                    })
+                    .encode_to_bytes()?,
+                )
+                .await?;
+                let _ = send.finish();
+                Ok(())
+            }
             screen_open::Op::Start(start_req) => {
                 self.run_live_screen_session(
                     stream_id,
@@ -345,6 +407,9 @@ impl ScreenSubsystem {
                 false
             }
         };
+        if !at_limit {
+            self.bump_vdd_grace_gen(peer_id);
+        }
         if at_limit {
             send_screen_rejected(
                 send,
@@ -702,7 +767,7 @@ mod win_session {
                             || name.starts_with(&format!("{} ", s.guard.monitor_name))
                     })
                 }) {
-                    existing_slot.owners.insert(session_id.to_owned());
+                    existing_slot.owner_peer = peer_id.to_owned();
                     Ok(Some(existing_slot.guard.monitor_name.clone()))
                 } else if vdd_slots.len() >= super::MAX_VIRTUAL_DISPLAYS {
                     Err((
@@ -735,9 +800,10 @@ mod win_session {
                             if headless_auto_vdd {
                                 auto_created_vdd_name = Some(mon_name.clone());
                             }
-                            let mut owners = std::collections::HashSet::new();
-                            owners.insert(session_id.to_owned());
-                            vdd_slots.push(super::ActiveVddSlot { guard, owners });
+                            vdd_slots.push(super::ActiveVddSlot {
+                                guard,
+                                owner_peer: peer_id.to_owned(),
+                            });
                             Ok(Some(mon_name))
                         }
                         Err(e) => Err(e),
@@ -757,6 +823,7 @@ mod win_session {
 
         struct AutoVddCleanup<'a> {
             subsystem: &'a ScreenSubsystem,
+            peer_id: String,
             session_id: String,
             monitor_name: Option<String>,
             release_on_drop: bool,
@@ -768,12 +835,13 @@ mod win_session {
                 }
                 if self.release_on_drop {
                     self.subsystem
-                        .release_virtual_displays_for_session(&self.session_id);
+                        .release_virtual_displays_for_peer(&self.peer_id, &self.session_id);
                 }
             }
         }
         let mut _auto_vdd_cleanup = AutoVddCleanup {
             subsystem,
+            peer_id: peer_id.to_owned(),
             session_id: session_id.to_owned(),
             monitor_name: auto_created_vdd_name,
             release_on_drop: true,
@@ -892,11 +960,24 @@ mod win_session {
         )
         .await?;
 
+        const VIDEO_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+        const STOP_REASON_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
         let mut privacy_guard: Option<super::privacy::PrivacyModeGuard> = None;
         let mut privacy_escaped_rx: Option<watch::Receiver<bool>> = None;
 
         loop {
             if *stop_watch.borrow() {
+                while let Ok(ev) = screen_ev_rx.try_recv() {
+                    if matches!(ev, ScreenFrame::Stop(_)) {
+                        let _ = tokio::time::timeout(
+                            STOP_REASON_SEND_TIMEOUT,
+                            send.send_encoded(&ev.encode_to_bytes()?),
+                        )
+                        .await;
+                        break;
+                    }
+                }
                 break;
             }
             tokio::select! {
@@ -910,6 +991,16 @@ mod win_session {
                 }
                 changed = stop_watch.changed() => {
                     if changed.is_err() || *stop_watch.borrow() {
+                        while let Ok(ev) = screen_ev_rx.try_recv() {
+                            if matches!(ev, ScreenFrame::Stop(_)) {
+                                let _ = tokio::time::timeout(
+                                    STOP_REASON_SEND_TIMEOUT,
+                                    send.send_encoded(&ev.encode_to_bytes()?),
+                                )
+                                .await;
+                                break;
+                            }
+                        }
                         break;
                     }
                 }
@@ -959,7 +1050,7 @@ mod win_session {
                             Ok(Ok(()))
                         }
                         res = tokio::time::timeout(
-                            std::time::Duration::from_secs(3),
+                            VIDEO_SEND_TIMEOUT,
                             video_send.send_encoded(&bytes),
                         ) => res,
                     };
@@ -972,6 +1063,16 @@ mod win_session {
                         }
                         Err(_) => {
                             warn!("video stream send timed out; stopping screen session");
+                            let _ = tokio::time::timeout(
+                                STOP_REASON_SEND_TIMEOUT,
+                                send.send_encoded(
+                                    &ScreenFrame::Stop(ScreenStop {
+                                        reason: "video stream timed out".to_owned(),
+                                    })
+                                    .encode_to_bytes()?,
+                                ),
+                            )
+                            .await;
                             let _ = stop_tx.send(true);
                             break;
                         }
@@ -1077,19 +1178,30 @@ mod win_session {
                                     if stop.reason == "switch" {
                                         _auto_vdd_cleanup.release_on_drop = false;
                                         let sub = subsystem.clone();
+                                        let peer_owned = peer_id.to_owned();
                                         let stale_sid = session_id.to_owned();
+                                        let expected_gen = sub.bump_vdd_grace_gen(&peer_owned);
                                         tokio::spawn(async move {
                                             tokio::time::sleep(Duration::from_secs(5)).await;
-                                            sub.release_virtual_displays_for_session(&stale_sid);
+                                            if sub.current_vdd_grace_gen(&peer_owned)
+                                                == expected_gen
+                                            {
+                                                sub.release_virtual_displays_for_peer(
+                                                    &peer_owned,
+                                                    &stale_sid,
+                                                );
+                                            }
                                         });
                                     } else {
-                                        subsystem.release_virtual_displays_for_session(session_id);
+                                        subsystem
+                                            .release_virtual_displays_for_peer(peer_id, session_id);
                                     }
                                     let _ = stop_tx.send(true);
                                     break;
                                 }
                                 ScreenFrame::Close => {
-                                    subsystem.release_virtual_displays_for_session(session_id);
+                                    subsystem
+                                        .release_virtual_displays_for_peer(peer_id, session_id);
                                     let _ = stop_tx.send(true);
                                     break;
                                 }
@@ -1097,13 +1209,13 @@ mod win_session {
                             }
                         }
                         Ok(None) => {
-                            subsystem.release_virtual_displays_for_session(session_id);
+                            subsystem.release_virtual_displays_for_peer(peer_id, session_id);
                             let _ = stop_tx.send(true);
                             break;
                         }
                         Err(err) => {
                             warn!(error = %err, "Screen control stream error");
-                            subsystem.release_virtual_displays_for_session(session_id);
+                            subsystem.release_virtual_displays_for_peer(peer_id, session_id);
                             let _ = stop_tx.send(true);
                             break;
                         }

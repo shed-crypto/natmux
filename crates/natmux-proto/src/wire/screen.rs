@@ -172,11 +172,19 @@ pub struct ScreenSnapshotRequest {
 #[derive(Clone, PartialEq, Eq, prost::Message)]
 pub struct ScreenListSourcesRequest {}
 
+/// Request to remove a specific virtual display (or all virtual displays when `monitor_name` is empty).
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct ScreenRemoveVirtualDisplayRequest {
+    /// Windows device name (e.g. `\\.\DISPLAY18`) or empty string to remove all active virtual displays.
+    #[prost(string, tag = "1")]
+    pub monitor_name: String,
+}
+
 /// Initial `Open` frame payload on a `Screen` bidirectional stream.
 #[derive(Clone, PartialEq, Eq, prost::Message)]
 pub struct ScreenOpen {
     /// Concrete screen request.
-    #[prost(oneof = "screen_open::Op", tags = "1, 2, 3")]
+    #[prost(oneof = "screen_open::Op", tags = "1, 2, 3, 4")]
     pub op: Option<screen_open::Op>,
 }
 
@@ -196,6 +204,9 @@ pub mod screen_open {
         /// Starts a live screen streaming session.
         #[prost(message, tag = "3")]
         Start(ScreenStartRequest),
+        /// Removes one virtual display or all active virtual displays (`v0.6`).
+        #[prost(message, tag = "4")]
+        RemoveVirtualDisplay(ScreenRemoveVirtualDisplayRequest),
     }
 }
 

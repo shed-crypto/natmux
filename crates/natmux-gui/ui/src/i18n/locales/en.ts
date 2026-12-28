@@ -115,6 +115,8 @@ export const en: Record<TranslationKey, string> = {
   "screen.virtOptionsTitle": "Virtual display creation settings",
   "screen.virtResCustom": "Custom…",
   "screen.virtCreateNow": "Create virtual display",
+  "screen.virtCloseAll": "Close all virtual",
+  "screen.virtCloseOne": "Close this virtual display",
   "screen.virtOffTitle": "Turn off virtual display",
   "screen.virtAvailableTitle": "Create a temporary virtual display ({driver})",
   "screen.virtMissingTitle": "Virtual display (requires Parsec VDD driver on host)",

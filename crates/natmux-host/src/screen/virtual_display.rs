@@ -198,6 +198,7 @@ mod win_vdd {
         pub monitor_name: String,
         prev_primary: Option<String>,
         stop_ping: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        ping_thread: Option<std::thread::JoinHandle<()>>,
     }
 
     // SAFETY: HANDLE is an OS kernel object handle safe to transfer across threads.
@@ -288,7 +289,7 @@ mod win_vdd {
         let stop_ping = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_ping_bg = std::sync::Arc::clone(&stop_ping);
         let ping_handle = handle as usize;
-        std::thread::Builder::new()
+        let ping_thread = std::thread::Builder::new()
             .name("natmux-vdd-ping".to_owned())
             .spawn(move || {
                 let mut buf = [0u8; 32];
@@ -328,7 +329,10 @@ mod win_vdd {
 
         let Some(monitor_name) = new_monitor else {
             stop_ping.store(true, std::sync::atomic::Ordering::Release);
-            remove_vdd_index(handle, display_index);
+            if let Some(th) = ping_thread {
+                let _ = th.join();
+            }
+            let _ = remove_vdd_index(handle, display_index);
             unsafe { CloseHandle(handle) };
             return Err((
                 ErrorCode::Internal,
@@ -366,18 +370,52 @@ mod win_vdd {
             monitor_name,
             prev_primary,
             stop_ping,
+            ping_thread,
         })
     }
 
-    pub fn destroy_display(active: ActiveVirtualDisplay) {
+    pub fn destroy_display(mut active: ActiveVirtualDisplay) {
         active
             .stop_ping
             .store(true, std::sync::atomic::Ordering::Release);
+        if let Some(th) = active.ping_thread.take() {
+            let _ = th.join();
+        }
         if let Some(prev) = &active.prev_primary {
             set_primary_monitor(prev);
         }
-        remove_vdd_index(active.handle, active.display_index);
+        if !remove_vdd_index(active.handle, active.display_index) {
+            tracing::warn!(
+                monitor = %active.monitor_name,
+                display_index = active.display_index,
+                "Parsec VDD IOCTL_VDD_REMOVE returned failure"
+            );
+        }
+        let mut update_buf = [0u8; 32];
+        let mut update_ret = 0u32;
+        unsafe {
+            DeviceIoControl(
+                active.handle,
+                IOCTL_VDD_UPDATE,
+                update_buf.as_mut_ptr().cast(),
+                update_buf.len() as u32,
+                ptr::null_mut(),
+                0,
+                &mut update_ret,
+                ptr::null_mut(),
+            );
+        }
         unsafe { CloseHandle(active.handle) };
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < deadline {
+            if !snapshot_active_monitors()
+                .iter()
+                .any(|m| m.name == active.monitor_name)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
         info!(
             monitor = %active.monitor_name,
             display_index = active.display_index,
@@ -385,11 +423,12 @@ mod win_vdd {
         );
     }
 
-    fn remove_vdd_index(handle: HANDLE, index: u32) {
+    fn remove_vdd_index(handle: HANDLE, index: u32) -> bool {
         let mut buf = [0u8; 32];
-        buf[0..4].copy_from_slice(&index.to_le_bytes());
+        let encoded = super::encode_vdd_remove_index(index);
+        buf[0..2].copy_from_slice(&encoded);
         let mut ret = 0u32;
-        unsafe {
+        let ok = unsafe {
             DeviceIoControl(
                 handle,
                 IOCTL_VDD_REMOVE,
@@ -399,8 +438,9 @@ mod win_vdd {
                 0,
                 &mut ret,
                 ptr::null_mut(),
-            );
-        }
+            )
+        };
+        ok != 0
     }
 
     struct ActiveMon {
@@ -1111,9 +1151,22 @@ pub fn uninstall_virtual_display_driver() -> Result<String, String> {
     }
 }
 
+/// Encodes a Parsec VDD display index as big-endian `u16` for `IOCTL_VDD_REMOVE`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const fn encode_vdd_remove_index(index: u32) -> [u8; 2] {
+    ((index & 0xffff) as u16).to_be_bytes()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encode_vdd_remove_index_uses_big_endian_u16() {
+        assert_eq!(encode_vdd_remove_index(0), [0x00, 0x00]);
+        assert_eq!(encode_vdd_remove_index(1), [0x00, 0x01]);
+        assert_eq!(encode_vdd_remove_index(0x0102), [0x01, 0x02]);
+    }
 
     #[test]
     fn probe_virtual_display_is_safe_without_driver() {

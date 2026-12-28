@@ -310,9 +310,12 @@ pub enum PeersCommand {
     SetAddr {
         /// Saved host alias.
         name: String,
-        /// Replacement relay URL (pass empty string to clear).
-        #[arg(long, value_name = "URL")]
+        /// Replacement relay URL.
+        #[arg(long, value_name = "URL", conflicts_with = "clear_relay")]
         relay: Option<String>,
+        /// Clear the stored relay URL hint so fresh DNS discovery is used.
+        #[arg(long, conflicts_with = "relay")]
+        clear_relay: bool,
         /// Direct socket address hint (`IP:port`); may be repeated.
         #[arg(long = "addr", value_name = "IP:PORT")]
         addrs: Vec<String>,
@@ -768,10 +771,17 @@ mod tests {
         .unwrap();
         match cli.command {
             Commands::Peers(PeersArgs {
-                command: Some(PeersCommand::SetAddr { name, relay, addrs }),
+                command:
+                    Some(PeersCommand::SetAddr {
+                        name,
+                        relay,
+                        clear_relay,
+                        addrs,
+                    }),
             }) => {
                 assert_eq!(name, "home-pc");
                 assert_eq!(relay.as_deref(), Some("https://relay.example.com"));
+                assert!(!clear_relay);
                 assert_eq!(addrs, vec!["192.168.1.42:47800", "10.0.0.5:47800"]);
             }
             other => panic!("unexpected parsed command: {other:?}"),

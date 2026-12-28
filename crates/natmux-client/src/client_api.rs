@@ -375,6 +375,24 @@ impl DaemonClient {
         ))
     }
 
+    /// Removes one virtual display on `target_host`, or all virtual displays when `monitor_name` is empty.
+    pub async fn remove_virtual_display(
+        &self,
+        target_host: &str,
+        monitor_name: &str,
+    ) -> Result<(), ClientError> {
+        let open = ScreenOpen {
+            op: Some(screen_open::Op::RemoveVirtualDisplay(
+                natmux_proto::wire::screen::ScreenRemoveVirtualDisplayRequest {
+                    monitor_name: monitor_name.to_owned(),
+                },
+            )),
+        };
+        let (_opened, mut stream) = self.open_screen_stream(target_host, open).await?;
+        let _ = stream.finish_write().await;
+        Ok(())
+    }
+
     /// Captures a single PNG screenshot of a monitor or window on `target_host`.
     pub async fn screenshot(
         &self,
