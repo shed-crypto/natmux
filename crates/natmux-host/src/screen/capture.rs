@@ -995,9 +995,18 @@ mod win {
 
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut res: Option<IDXGIResource> = None;
-        for _ in 0..2 {
+        for _ in 0..5 {
             match unsafe { dupl.AcquireNextFrame(150, &mut frame_info, &mut res) } {
-                Ok(()) => break,
+                Ok(()) => {
+                    if frame_info.LastPresentTime == 0 {
+                        res = None;
+                        unsafe {
+                            let _ = dupl.ReleaseFrame();
+                        }
+                        continue;
+                    }
+                    break;
+                }
                 Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => continue,
                 Err(err) => return Err(err),
             }

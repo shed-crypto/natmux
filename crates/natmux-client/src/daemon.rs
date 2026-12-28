@@ -945,7 +945,28 @@ impl DaemonCore {
         bi_send.finish()?;
 
         let mut switching = false;
-        while let Some(raw) = bi_recv.recv_raw().await? {
+        let mut verified = false;
+        loop {
+            let raw = match bi_recv.recv_raw().await {
+                Ok(Some(raw)) => raw,
+                Ok(None) => {
+                    if verified {
+                        switching = true;
+                    }
+                    break;
+                }
+                Err(err) => {
+                    if verified {
+                        debug!(
+                            error = %err,
+                            "upgrade stream dropped after host verified staged binary; proceeding to reconnect verification"
+                        );
+                        switching = true;
+                        break;
+                    }
+                    return Err(err.into());
+                }
+            };
             let frame = UpgradeFrame::from_raw(raw)?;
             match frame {
                 UpgradeFrame::Status(status) => {
@@ -961,10 +982,18 @@ impl DaemonCore {
                                 message: status.detail,
                             });
                         }
-                        UpgradeStage::Staging | UpgradeStage::Verified => {}
+                        UpgradeStage::Verified => {
+                            verified = true;
+                        }
+                        UpgradeStage::Staging => {}
                     }
                 }
-                UpgradeFrame::Close => break,
+                UpgradeFrame::Close => {
+                    if verified {
+                        switching = true;
+                    }
+                    break;
+                }
                 _ => {}
             }
         }
