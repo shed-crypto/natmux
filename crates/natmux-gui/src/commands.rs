@@ -2520,6 +2520,19 @@ pub async fn uninstall_virtual_display_driver() -> Result<String, String> {
 }
 
 #[tauri::command]
+pub async fn remove_remote_virtual_display(
+    state: State<'_, GuiState>,
+    target_host: String,
+    monitor_name: String,
+) -> Result<(), String> {
+    let client = state.ensure_daemon().await?;
+    client
+        .remove_virtual_display(&target_host, &monitor_name)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
 pub async fn install_remote_virtual_display(
     state: State<'_, GuiState>,
     target_host: String,

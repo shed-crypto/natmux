@@ -913,6 +913,45 @@ export function ScreenViewer({
 
   const startSession = () => startSessionFor(selectedSource);
 
+  const removeVirtualDisplay = async (monitorName: string) => {
+    try {
+      setError(null);
+      const isRemoveAll = monitorName === "";
+      const activeMon = orderedMonitors.find((m) => `monitor:${m.id}` === selectedSource);
+      const closingActive =
+        isRemoveAll || (activeMon && activeMon.is_virtual && activeMon.name === monitorName);
+      if (closingActive && session) {
+        await api.stopScreenSession(!isRemoveAll).catch(() => {});
+        setSession(null);
+      }
+      await api.removeRemoteVirtualDisplay(targetHost, monitorName);
+      const waitMs = isRemoveAll ? 1200 : 800;
+      await new Promise((r) => window.setTimeout(r, waitMs));
+      const list = await api.listScreenSources(targetHost);
+      setSources(list);
+      const hasVirt = list.monitors.some((m) => m.is_virtual);
+      setVddActive(hasVirt);
+      if (closingActive) {
+        const nextMon =
+          list.monitors.find((m) => !m.is_virtual) ?? list.monitors[0] ?? null;
+        if (nextMon) {
+          const nextVal = `monitor:${nextMon.id}`;
+          setSelectedSource(nextVal);
+          setUseVirtualDisplay(false);
+          await startSessionFor(nextVal, false);
+        }
+      }
+      for (const id of stopRefreshTimersRef.current) {
+        window.clearTimeout(id);
+      }
+      stopRefreshTimersRef.current = [
+        window.setTimeout(() => void refreshSources(), 1200),
+      ];
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
   const stopSession = async () => {
     setCaptureKeys(false);
     setUseVirtualDisplay(false);
@@ -1067,19 +1106,34 @@ export function ScreenViewer({
           const val = `monitor:${m.id}`;
           const active = selectedSource === val && !!session;
           return (
-            <button
-              key={m.id}
-              className={`btn ${active ? "primary" : ""}`}
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => {
-                setUseVirtualDisplay(false);
-                void startSessionFor(val, false);
-              }}
-              title={`${m.name} (${m.width}×${m.height})${m.is_primary ? " ★" : ""}`}
-            >
-              <IconMonitor size={13} />
-              {monitorLabel(m, idx)}
-            </button>
+            <div key={m.id} className="vdd-split" style={{ display: "inline-flex" }}>
+              <button
+                className={`btn ${active ? "primary" : ""}`}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => {
+                  setUseVirtualDisplay(false);
+                  void startSessionFor(val, false);
+                }}
+                title={`${m.name} (${m.width}×${m.height})${m.is_primary ? " ★" : ""}`}
+              >
+                <IconMonitor size={13} />
+                {monitorLabel(m, idx)}
+              </button>
+              {m.is_virtual && (
+                <button
+                  className={`btn ${active ? "primary" : ""}`}
+                  style={{ padding: "0 5px", minWidth: 0 }}
+                  title={t("screen.virtCloseOne")}
+                  aria-label={t("screen.virtCloseOne")}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    void removeVirtualDisplay(m.name);
+                  }}
+                >
+                  ×
+                </button>
+              )}
+            </div>
           );
         })}
         {orderedMonitors.length > 0 && (
@@ -1369,6 +1423,17 @@ export function ScreenViewer({
                   >
                     {t("screen.virtCreateNow")}
                   </button>
+                  {orderedMonitors.some((m) => m.is_virtual) && (
+                    <button
+                      className="btn danger"
+                      onClick={() => {
+                        setOpenMenu(null);
+                        void removeVirtualDisplay("");
+                      }}
+                    >
+                      {t("screen.virtCloseAll")}
+                    </button>
+                  )}
                 </div>
               )}
             </div>

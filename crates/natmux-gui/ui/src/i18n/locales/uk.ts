@@ -111,6 +111,8 @@ export const uk = {
   "screen.virtOptionsTitle": "Налаштування нового віртуального екрана",
   "screen.virtResCustom": "Власна…",
   "screen.virtCreateNow": "Створити вірт. екран",
+  "screen.virtCloseAll": "Закрити всі вірт.",
+  "screen.virtCloseOne": "Закрити цей віртуальний екран",
   "screen.virtOffTitle": "Вимкнути віртуальний монітор",
   "screen.virtAvailableTitle": "Створити тимчасовий віртуальний монітор ({driver})",
   "screen.virtMissingTitle": "Віртуальний монітор (потрібен драйвер Parsec VDD на хості)",

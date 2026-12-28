@@ -196,6 +196,7 @@ fn main() {
             commands::install_virtual_display_driver,
             commands::uninstall_virtual_display_driver,
             commands::install_remote_virtual_display,
+            commands::remove_remote_virtual_display,
             commands::host_overview,
             commands::host_start_cmd,
             commands::host_stop_cmd,
