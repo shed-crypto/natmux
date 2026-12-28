@@ -68,8 +68,18 @@ struct PairReport<'a> {
 pub async fn peers(ctx: &Context, args: PeersArgs) -> Result<i32, CliError> {
     match args.command {
         None => list(ctx).await?,
-        Some(PeersCommand::SetAddr { name, relay, addrs }) => {
-            set_addr(ctx, &name, relay, addrs).await?;
+        Some(PeersCommand::SetAddr {
+            name,
+            relay,
+            clear_relay,
+            addrs,
+        }) => {
+            let effective_relay = if clear_relay {
+                Some(String::new())
+            } else {
+                relay
+            };
+            set_addr(ctx, &name, effective_relay, addrs).await?;
         }
     }
     Ok(0)
