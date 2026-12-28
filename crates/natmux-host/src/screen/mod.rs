@@ -211,6 +211,7 @@ impl ScreenSubsystem {
         *entry
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn current_vdd_grace_gen(&self, peer_id: &str) -> u64 {
         self.vdd_grace_gen
             .lock()
