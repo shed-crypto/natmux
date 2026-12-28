@@ -641,7 +641,7 @@ impl ConnectionPool {
 
     /// Opens a prioritized bidirectional stream on `peer`, sends the initial `Open` payload,
     /// and awaits `OpenAccepted` / `OpenRejected`. Transparently reconnects once if a pooled
-    /// connection dropped before the host answered.
+    /// connection dropped or timed out before the host answered.
     pub async fn open_bi_stream_with_retry(
         &self,
         peer: &SavedPeer,
@@ -649,16 +649,30 @@ impl ConnectionPool {
         open_payload: &[u8],
     ) -> Result<(Arc<PooledHostConn>, FramedBiStream, OpenAccepted), ClientError> {
         for attempt in 0..2 {
-            let pooled = self.get_or_connect(peer).await?;
-            match open_and_await_accept(&pooled, stream_type, open_payload, self.connect_timeout)
-                .await
-            {
+            let (pooled, was_cached) = if attempt == 0 {
+                if let Some(cached) = self.get_live_cached(&peer.endpoint_id).await {
+                    (cached, true)
+                } else {
+                    (self.get_or_connect(peer).await?, false)
+                }
+            } else {
+                (self.get_or_connect(peer).await?, false)
+            };
+            let accept_timeout = if attempt == 0 && was_cached {
+                self.connect_timeout.min(Duration::from_secs(5))
+            } else {
+                self.connect_timeout
+            };
+            match open_and_await_accept(&pooled, stream_type, open_payload, accept_timeout).await {
                 Ok((stream, accepted)) => return Ok((pooled, stream, accepted)),
-                Err(err) if attempt == 0 && err.is_connection_lost() => {
+                Err(err)
+                    if attempt == 0
+                        && (err.is_connection_lost() || matches!(err, ClientError::Timeout(_))) =>
+                {
                     debug!(
                         endpoint_id = %peer.endpoint_id,
                         error = %err,
-                        "pooled QUIC connection dropped before stream accept; reconnecting"
+                        "pooled QUIC connection dropped or timed out before stream accept; reconnecting"
                     );
                     self.invalidate_if_same(&peer.endpoint_id, pooled.stable_id())
                         .await;

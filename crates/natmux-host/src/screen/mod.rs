@@ -892,11 +892,24 @@ mod win_session {
         )
         .await?;
 
+        const VIDEO_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+        const STOP_REASON_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
         let mut privacy_guard: Option<super::privacy::PrivacyModeGuard> = None;
         let mut privacy_escaped_rx: Option<watch::Receiver<bool>> = None;
 
         loop {
             if *stop_watch.borrow() {
+                while let Ok(ev) = screen_ev_rx.try_recv() {
+                    if matches!(ev, ScreenFrame::Stop(_)) {
+                        let _ = tokio::time::timeout(
+                            STOP_REASON_SEND_TIMEOUT,
+                            send.send_encoded(&ev.encode_to_bytes()?),
+                        )
+                        .await;
+                        break;
+                    }
+                }
                 break;
             }
             tokio::select! {
@@ -910,6 +923,16 @@ mod win_session {
                 }
                 changed = stop_watch.changed() => {
                     if changed.is_err() || *stop_watch.borrow() {
+                        while let Ok(ev) = screen_ev_rx.try_recv() {
+                            if matches!(ev, ScreenFrame::Stop(_)) {
+                                let _ = tokio::time::timeout(
+                                    STOP_REASON_SEND_TIMEOUT,
+                                    send.send_encoded(&ev.encode_to_bytes()?),
+                                )
+                                .await;
+                                break;
+                            }
+                        }
                         break;
                     }
                 }
@@ -959,7 +982,7 @@ mod win_session {
                             Ok(Ok(()))
                         }
                         res = tokio::time::timeout(
-                            std::time::Duration::from_secs(3),
+                            VIDEO_SEND_TIMEOUT,
                             video_send.send_encoded(&bytes),
                         ) => res,
                     };
@@ -972,6 +995,16 @@ mod win_session {
                         }
                         Err(_) => {
                             warn!("video stream send timed out; stopping screen session");
+                            let _ = tokio::time::timeout(
+                                STOP_REASON_SEND_TIMEOUT,
+                                send.send_encoded(
+                                    &ScreenFrame::Stop(ScreenStop {
+                                        reason: "video stream timed out".to_owned(),
+                                    })
+                                    .encode_to_bytes()?,
+                                ),
+                            )
+                            .await;
                             let _ = stop_tx.send(true);
                             break;
                         }
