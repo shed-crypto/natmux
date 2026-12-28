@@ -69,6 +69,7 @@ pub struct ScreenSubsystem {
     sessions: Arc<Mutex<HashMap<String, ActiveScreenSession>>>,
     active_label: Arc<Mutex<Option<String>>>,
     active_vdds: Arc<Mutex<Vec<ActiveVddSlot>>>,
+    vdd_grace_gen: Arc<Mutex<HashMap<String, u64>>>,
     next_session_seq: Arc<AtomicU64>,
 }
 
@@ -82,6 +83,7 @@ impl ScreenSubsystem {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             active_label: Arc::new(Mutex::new(None)),
             active_vdds: Arc::new(Mutex::new(Vec::new())),
+            vdd_grace_gen: Arc::new(Mutex::new(HashMap::new())),
             next_session_seq: Arc::new(AtomicU64::new(1)),
         }
     }
@@ -169,6 +171,25 @@ impl ScreenSubsystem {
         } else {
             false
         }
+    }
+
+    fn bump_vdd_grace_gen(&self, peer_id: &str) -> u64 {
+        let mut guard = self
+            .vdd_grace_gen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = guard.entry(peer_id.to_owned()).or_insert(0);
+        *entry = entry.wrapping_add(1);
+        *entry
+    }
+
+    fn current_vdd_grace_gen(&self, peer_id: &str) -> u64 {
+        self.vdd_grace_gen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(peer_id)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Releases virtual displays owned by `peer_id` if that peer has no other active screen
@@ -386,6 +407,9 @@ impl ScreenSubsystem {
                 false
             }
         };
+        if !at_limit {
+            self.bump_vdd_grace_gen(peer_id);
+        }
         if at_limit {
             send_screen_rejected(
                 send,
@@ -1156,12 +1180,17 @@ mod win_session {
                                         let sub = subsystem.clone();
                                         let peer_owned = peer_id.to_owned();
                                         let stale_sid = session_id.to_owned();
+                                        let expected_gen = sub.bump_vdd_grace_gen(&peer_owned);
                                         tokio::spawn(async move {
                                             tokio::time::sleep(Duration::from_secs(5)).await;
-                                            sub.release_virtual_displays_for_peer(
-                                                &peer_owned,
-                                                &stale_sid,
-                                            );
+                                            if sub.current_vdd_grace_gen(&peer_owned)
+                                                == expected_gen
+                                            {
+                                                sub.release_virtual_displays_for_peer(
+                                                    &peer_owned,
+                                                    &stale_sid,
+                                                );
+                                            }
                                         });
                                     } else {
                                         subsystem
