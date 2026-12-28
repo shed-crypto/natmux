@@ -335,7 +335,6 @@ body,
   position: absolute;
   right: 0;
   top: 100%;
-  right: 0;
   z-index: 50;
   display: flex;
   align-items: center;
@@ -352,6 +351,11 @@ body,
   visibility: hidden;
   pointer-events: none;
   transition: opacity 100ms ease;
+}
+
+.audio-volume-popover.popover-left {
+  left: 0;
+  right: auto;
 }
 
 .audio-control-group:hover .audio-volume-popover,

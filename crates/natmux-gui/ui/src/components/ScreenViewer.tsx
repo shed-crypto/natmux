@@ -211,6 +211,27 @@ export function ScreenViewer({
   });
   const [vddActive, setVddActive] = useState(false);
   const [installingRemoteVdd, setInstallingRemoteVdd] = useState(false);
+  const [vddInstallSecs, setVddInstallSecs] = useState(0);
+  const [audioPopoverAlign, setAudioPopoverAlign] = useState<"left" | "right">("right");
+  const stopRefreshTimersRef = useRef<number[]>([]);
+  useEffect(() => {
+    if (!installingRemoteVdd) {
+      setVddInstallSecs(0);
+      return;
+    }
+    const id = window.setInterval(() => {
+      setVddInstallSecs((s) => s + 1);
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [installingRemoteVdd]);
+  useEffect(() => {
+    return () => {
+      for (const id of stopRefreshTimersRef.current) {
+        window.clearTimeout(id);
+      }
+      stopRefreshTimersRef.current = [];
+    };
+  }, []);
   const [sharp1to1, setSharp1to1] = useState(true);
   const [screenMode, setScreenMode] = useState<"auto" | "crisp" | "smooth">("auto");
   const [mouseMode, setMouseMode] = useState<"auto" | "abs" | "rel">("auto");
@@ -292,7 +313,7 @@ export function ScreenViewer({
           autoStartedInitialRef.current = true;
           const srcStr = `monitor:${match.id}`;
           setSelectedSource(srcStr);
-          void startSessionFor(srcStr, Boolean(match.is_virtual));
+          void startSessionFor(srcStr, false);
           return;
         }
       }
@@ -900,6 +921,13 @@ export function ScreenViewer({
     await api.stopScreenSession(false);
     setSession(null);
     void refreshSources();
+    for (const id of stopRefreshTimersRef.current) {
+      window.clearTimeout(id);
+    }
+    stopRefreshTimersRef.current = [
+      window.setTimeout(() => void refreshSources(), 600),
+      window.setTimeout(() => void refreshSources(), 2000),
+    ];
   };
 
   const exitCaptureAndFullscreen = () => {
@@ -1044,9 +1072,8 @@ export function ScreenViewer({
               className={`btn ${active ? "primary" : ""}`}
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => {
-                const isVirt = Boolean(m.is_virtual);
-                setUseVirtualDisplay(isVirt);
-                void startSessionFor(val, isVirt);
+                setUseVirtualDisplay(false);
+                void startSessionFor(val, false);
               }}
               title={`${m.name} (${m.width}×${m.height})${m.is_primary ? " ★" : ""}`}
             >
@@ -1111,10 +1138,9 @@ export function ScreenViewer({
                           type="button"
                           title={`${m.name} (${m.width}×${m.height})${m.is_primary ? " ★" : ""}`}
                           onClick={() => {
-                            const isVirt = Boolean(m.is_virtual);
-                            setUseVirtualDisplay(isVirt);
+                            setUseVirtualDisplay(false);
                             setOpenMenu(null);
-                            void startSessionFor(val, isVirt);
+                            void startSessionFor(val, false);
                           }}
                           style={{
                             position: "absolute",
@@ -1423,15 +1449,16 @@ export function ScreenViewer({
         >
           <IconEye size={14} />
         </button>
-        <label className="check" title={t("screen.clipboardTitle")}>
-          <input
-            type="checkbox"
-            checked={clipboardSync}
-            onChange={(e) => setClipboardSync(e.target.checked)}
-          />
-          <IconClipboard size={13} />
-          {t("screen.clipboard")}
-        </label>
+        <button
+          className={`btn icon ${clipboardSync ? "primary" : ""}`}
+          aria-label={t("screen.clipboard")}
+          aria-pressed={clipboardSync}
+          title={t("screen.clipboardTitle")}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => setClipboardSync((prev) => !prev)}
+        >
+          <IconClipboard size={14} />
+        </button>
 
         <div className="popover-wrap">
           <button
@@ -1675,7 +1702,9 @@ export function ScreenViewer({
                         }
                       }}
                     >
-                      {installingRemoteVdd ? t("screen.virtInstalling") : t("screen.virtInstall")}
+                      {installingRemoteVdd
+                        ? `${t("screen.virtInstalling")} (${vddInstallSecs}s)`
+                        : t("screen.virtInstall")}
                     </button>
                   )}
                 </div>
@@ -1791,6 +1820,12 @@ export function ScreenViewer({
         <span className="toolbar-sep" />
         <div
           className="audio-control-group"
+          onMouseEnter={(e) => {
+            setAudioPopoverAlign(e.currentTarget.getBoundingClientRect().left < 220 ? "left" : "right");
+          }}
+          onFocus={(e) => {
+            setAudioPopoverAlign(e.currentTarget.getBoundingClientRect().left < 220 ? "left" : "right");
+          }}
           onWheel={(e) => {
             e.preventDefault();
             adjustAudioVolume(e.deltaY < 0 ? 0.05 : -0.05);
@@ -1810,7 +1845,7 @@ export function ScreenViewer({
             >
               {!audioEnabled || audioVolume === 0 ? <IconVolumeMuted size={15} /> : <IconVolume size={15} />}
             </button>
-            <div className="audio-volume-popover">
+            <div className={`audio-volume-popover ${audioPopoverAlign === "left" ? "popover-left" : ""}`}>
               <span>{t("screen.volume")}</span>
               <input
                 type="range"
@@ -1883,9 +1918,8 @@ export function ScreenViewer({
                 key={m.id}
                 className={`btn ${selectedSource === `monitor:${m.id}` ? "primary" : ""}`}
                 onClick={() => {
-                  const isVirt = Boolean(m.is_virtual);
-                  setUseVirtualDisplay(isVirt);
-                  void startSessionFor(`monitor:${m.id}`, isVirt);
+                  setUseVirtualDisplay(false);
+                  void startSessionFor(`monitor:${m.id}`, false);
                 }}
                 title={`${m.name} (${m.width}×${m.height})${m.is_primary ? " ★" : ""}`}
               >
