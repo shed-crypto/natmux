@@ -1,6 +1,6 @@
 [package]
 name = "natmux-gui"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Tauri 2 desktop client and host console for natmux"
