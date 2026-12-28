@@ -9,8 +9,8 @@ use std::time::Duration;
 use natmux_net::{
     AclStore, ActiveConnectionRegistry, AuthenticatedPeer, ConfigPaths, EndpointConfig,
     ExecPolicyConfig, FramedRecvStream, FramedSendStream, HostConfig, HostHandshakeGate, HostState,
-    NatmuxConnection, NatmuxEndpoint, PairingManager, PeersStore, PersonalAccount, host_handshake,
-    init_host_state,
+    NatmuxConnection, NatmuxEndpoint, PairingManager, PeersStore, PersonalAccount, SupportInvite,
+    host_handshake, init_host_state,
 };
 use natmux_proto::constants::HELLO_TIMEOUT_SECS;
 use natmux_proto::wire::control::{ConnError, ControlFrame, OpenAccepted, OpenRejected};
@@ -161,7 +161,7 @@ impl HostRuntime {
 
         let confirm = ConfirmationGate::new();
 
-        let ipc_server = HostIpcServer::bind(
+        let ipc_server = match HostIpcServer::bind(
             &state.paths,
             HostIpcContext {
                 endpoint: endpoint.clone(),
@@ -176,7 +176,13 @@ impl HostRuntime {
                 shutdown_tx: shutdown_tx.clone(),
                 upgrade: Some(upgrade.clone()),
             },
-        )?;
+        ) {
+            Ok(server) => server,
+            Err(err) => {
+                let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.close()).await;
+                return Err(err);
+            }
+        };
 
         Ok(Self {
             paths: state.paths,
@@ -437,6 +443,184 @@ impl HostRuntime {
     }
 }
 
+/// Connects outbound to an operator/bot described by `invite`, registers the single-use
+/// ephemeral secret strictly in memory (never modifying `acl.toml`), sends the opaque
+/// `StreamType::Support` routing tag, and serves the authenticated session until disconnect,
+/// TTL expiration, or `shutdown_rx`.
+pub async fn run_reverse_support(
+    paths: &ConfigPaths,
+    invite: &SupportInvite,
+    loopback: bool,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<(), HostError> {
+    enable_per_monitor_dpi_aware_v2();
+    let mut state = init_host_state(paths)?;
+    state.config.apply_env_overrides()?;
+    let endpoint_cfg = if loopback {
+        EndpointConfig::loopback(state.secret_key.clone())
+    } else {
+        EndpointConfig::from_host_config(state.secret_key.clone(), &state.config)?
+    };
+    let endpoint = NatmuxEndpoint::bind(endpoint_cfg).await?;
+    let acl = Arc::new(RwLock::new(AclStore::default()));
+    let pairing = Arc::new(PairingManager::new());
+    pairing.create_fixed_ticket_with_options(
+        invite.offer_secret,
+        invite.role,
+        Some(Duration::from_secs(60)),
+        true,
+        invite.session_ttl_secs.map(Duration::from_secs),
+    );
+    let shared_config = Arc::new(RwLock::new(state.config.clone()));
+    let audit = AuditLogger::open(state.paths.audit_log())?;
+    let detach_grace = state.config.limits.detach_grace_duration()?;
+
+    let gate = HostHandshakeGate::from_host_config(
+        &state.config,
+        Arc::clone(&acl),
+        None,
+        Arc::clone(&pairing),
+    )
+    .with_shared_host_config(Arc::clone(&shared_config))
+    .with_oem_codepage(host_oem_codepage())
+    .with_features(welcome_features());
+
+    let (local_shutdown_tx, local_shutdown_rx) = watch::channel(false);
+    let limits = Arc::new(PeerLimitTracker::new(
+        state.config.limits.max_pty_per_peer,
+        state.config.limits.max_exec_per_peer,
+    ));
+    let pty_registry = Arc::new(PtySessionRegistry::new(detach_grace));
+    let pty = PtySubsystem::with_registry(state.config.shells.clone(), pty_registry)
+        .with_config_dir(state.paths.dir().to_path_buf());
+    let exec = ExecSubsystem::new(state.config.shells.clone());
+    let fs = FsSubsystem::new(state.config.fs.clone()).with_audit(audit.clone());
+    let screen = ScreenSubsystem::new(state.config.screen.clone()).with_audit(audit.clone());
+    let audio = AudioSubsystem::new().with_audit(audit.clone());
+    let clipboard = ClipboardSubsystem::new();
+    let target_binary = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("natmux"));
+    let upgrade = UpgradeManager::new(
+        target_binary,
+        state.paths.dir().to_path_buf(),
+        Arc::new(audit.clone()),
+    );
+    let confirm = ConfirmationGate::new();
+
+    let ctx = DispatcherContext {
+        acl: Arc::clone(&acl),
+        pty: pty.clone(),
+        exec,
+        fs,
+        screen: screen.clone(),
+        audio,
+        clipboard,
+        upgrade,
+        shared_config,
+        audit: audit.clone(),
+        confirm,
+        limits,
+        host_shutdown: local_shutdown_rx,
+        next_stream_id: Arc::new(AtomicU64::new(1)),
+    };
+
+    let conn = tokio::select! {
+        changed = shutdown_rx.changed() => {
+            if changed.is_err() || *shutdown_rx.borrow() {
+                let _ = local_shutdown_tx.send(true);
+                let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.close()).await;
+                return Ok(());
+            }
+            unreachable!()
+        }
+        res = endpoint.connect(invite.to_endpoint_addr(), Duration::from_secs(20)) => match res {
+            Ok(conn) => conn,
+            Err(err) => {
+                let _ = local_shutdown_tx.send(true);
+                let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.close()).await;
+                return Err(err.into());
+            }
+        },
+    };
+
+    let mut support_uni = match conn.open_uni_stream(StreamType::Support).await {
+        Ok(u) => u,
+        Err(err) => {
+            let _ = local_shutdown_tx.send(true);
+            let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.close()).await;
+            let msg = err.to_string();
+            if msg.contains("unknown or expired support offer") {
+                return Err(HostError::IpcRejected {
+                    code: ErrorCode::Unauthorized,
+                    message: "unknown or expired support offer".to_owned(),
+                });
+            }
+            return Err(err.into());
+        }
+    };
+    if let Err(err) = support_uni.send_raw(0x01, &invite.offer_tag()).await {
+        let _ = local_shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.close()).await;
+        return Err(err.into());
+    }
+    if let Err(err) = support_uni.finish() {
+        let _ = local_shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.close()).await;
+        return Err(err.into());
+    }
+
+    let peer = tokio::select! {
+        changed = shutdown_rx.changed() => {
+            if changed.is_err() || *shutdown_rx.borrow() {
+                conn.close(b"support session cancelled");
+                let _ = local_shutdown_tx.send(true);
+                let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.close()).await;
+                return Ok(());
+            }
+            unreachable!()
+        }
+        res = host_handshake(conn.clone(), &gate) => match res {
+            Ok(peer) => peer,
+            Err(err) => {
+                let _ = local_shutdown_tx.send(true);
+                let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.close()).await;
+                let msg = err.to_string();
+                if msg.contains("unknown or expired support offer") {
+                    return Err(HostError::IpcRejected {
+                        code: ErrorCode::Unauthorized,
+                        message: "unknown or expired support offer".to_owned(),
+                    });
+                }
+                return Err(err.into());
+            }
+        },
+    };
+
+    audit.record(
+        Some(&peer.endpoint_id.to_string()),
+        Some(&peer.name),
+        AuditEventKind::Connection {
+            accepted: true,
+            detail: format!("reverse_support role={} label={}", peer.role, invite.label),
+        },
+    );
+
+    let forward_tx = local_shutdown_tx.clone();
+    let cancel_task = tokio::spawn(async move {
+        if shutdown_rx.changed().await.is_ok() && *shutdown_rx.borrow() {
+            let _ = forward_tx.send(true);
+        }
+    });
+
+    serve_authenticated_peer(peer, ctx).await;
+
+    cancel_task.abort();
+    let _ = local_shutdown_tx.send(true);
+    pty.registry().shutdown_all();
+    screen.disconnect_active();
+    let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.close()).await;
+    Ok(())
+}
+
 #[derive(Clone)]
 struct DispatcherContext {
     acl: Arc<RwLock<AclStore>>,
@@ -471,17 +655,42 @@ async fn serve_authenticated_peer(peer: AuthenticatedPeer, ctx: DispatcherContex
     let peer_key = *peer_id.as_bytes();
     let conn = peer.connection.clone();
     let _control_keepalive = peer.control_stream;
+    let is_ephemeral = peer.ephemeral;
+    let session_ttl = peer.session_ttl;
 
-    info!(peer = %peer_name, endpoint_id = %peer_id, role = %peer.role, "peer authenticated");
+    info!(
+        peer = %peer_name,
+        endpoint_id = %peer_id,
+        role = %peer.role,
+        ephemeral = is_ephemeral,
+        session_ttl_secs = session_ttl.map(|d| d.as_secs()),
+        "peer authenticated"
+    );
 
     let (conn_cancel_tx, conn_cancel_rx) = watch::channel(false);
     let mut host_shutdown = ctx.host_shutdown.clone();
     let close_conn = conn.clone();
     let cancel_tx_clone = conn_cancel_tx.clone();
     let close_watcher = tokio::spawn(async move {
-        tokio::select! {
-            _ = close_conn.closed() => {}
-            _ = host_shutdown.changed() => {}
+        match session_ttl {
+            Some(ttl) => {
+                tokio::select! {
+                    _ = close_conn.closed() => {}
+                    _ = host_shutdown.changed() => {}
+                    _ = tokio::time::sleep(ttl) => {
+                        close_conn.close_with_error(
+                            ErrorCode::Unauthorized,
+                            "ephemeral session TTL expired",
+                        );
+                    }
+                }
+            }
+            None => {
+                tokio::select! {
+                    _ = close_conn.closed() => {}
+                    _ = host_shutdown.changed() => {}
+                }
+            }
         }
         let _ = cancel_tx_clone.send(true);
     });
@@ -774,6 +983,12 @@ async fn serve_authenticated_peer(peer: AuthenticatedPeer, ctx: DispatcherContex
     for handle in stream_tasks {
         let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
     }
+    if is_ephemeral {
+        let mut acl = ctx.acl.write().await;
+        if acl.remove_ephemeral(&peer_id) {
+            info!(peer = %peer_name, endpoint_id = %peer_id, "removed ephemeral peer on disconnect");
+        }
+    }
 }
 
 async fn read_open_frame<T>(
@@ -1042,6 +1257,7 @@ async fn dispatch_screen_stream(
             open,
             &peer_ctx.id,
             &peer_ctx.name,
+            peer_ctx.role,
             conn,
             send,
             recv,
@@ -1123,6 +1339,7 @@ async fn lookup_peer_capability(
     let Some(entry) = guard
         .peers
         .iter()
+        .chain(guard.ephemeral_peers.iter())
         .find(|e| e.endpoint_id.as_bytes() == peer_key)
     else {
         return Err((

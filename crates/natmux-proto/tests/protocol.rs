@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use bytes::{BufMut, Bytes, BytesMut};
 use natmux_proto::constants::*;
-use natmux_proto::wire::clipboard::{ClipboardFrame, ClipboardText};
+use natmux_proto::wire::clipboard::{ClipboardFrame, ClipboardImage, ClipboardText};
 use natmux_proto::wire::control::{
     AccountPeerRecord, AccountProof, ConnError, ControlFrame, Hello, OpenAccepted, OpenRejected,
     ShellProfile, Welcome,
@@ -35,10 +35,10 @@ use natmux_proto::wire::pty::{
     PtyExit, PtyFrame, PtyOpen, PtyResize, PtySessionInfo, PtySessionsList, PtySnapshot,
 };
 use natmux_proto::wire::screen::{
-    CursorPosition, CursorShape, CursorVisibility, MonitorInfo, ScreenFrame, ScreenMode,
-    ScreenOpen, ScreenSnapshot, ScreenSnapshotRequest, ScreenSourceKind, ScreenSourceRef,
-    ScreenSourcesList, ScreenStartRequest, ScreenStop, ScreenViewportUpdate, WindowInfo,
-    screen_open,
+    CursorPosition, CursorShape, CursorVisibility, MonitorInfo, PrivacyModeState,
+    PrivacyModeToggle, ScreenFrame, ScreenMode, ScreenOpen, ScreenSnapshot, ScreenSnapshotRequest,
+    ScreenSourceKind, ScreenSourceRef, ScreenSourcesList, ScreenStartRequest, ScreenStop,
+    ScreenViewportUpdate, WindowInfo, screen_open,
 };
 use natmux_proto::wire::video::{VideoFrame, VideoFrameChunk, VideoStreamHeader};
 use natmux_proto::{
@@ -78,7 +78,9 @@ fn constants_match_protocol_spec() {
     assert_eq!(MAX_VIDEO_FRAME, 16 * 1024 * 1024);
     assert_eq!(MAX_SCREEN_FRAME, 16 * 1024 * 1024);
     assert_eq!(MAX_CLIPBOARD_TEXT_BYTES, 1024 * 1024);
-    assert_eq!(MAX_CLIPBOARD_FRAME, 1024 * 1024 + 4096);
+    assert_eq!(MAX_CLIPBOARD_IMAGE_BYTES, 8 * 1024 * 1024);
+    assert_eq!(MAX_CLIPBOARD_FRAME, 8 * 1024 * 1024 + 4096);
+    assert_eq!(MAX_TEXT_INPUT_BYTES, 16 * 1024);
     assert_eq!(MCP_MAX_READ_BYTES, 256 * 1024);
     assert_eq!(MCP_MAX_WRITE_BYTES, 1024 * 1024);
     assert_eq!(MCP_MAX_LIST_ENTRIES, 1000);
@@ -265,7 +267,7 @@ fn unknown_protobuf_fields_and_future_variants_are_tolerated() {
     );
 
     // Unknown stream type bytes and frame tags return typed errors.
-    for invalid in [0u8, 11, 255] {
+    for invalid in [0u8, 12, 255] {
         assert_eq!(
             StreamType::try_from(invalid).unwrap_err(),
             ProtoError::UnknownStreamType(invalid)
@@ -349,6 +351,15 @@ fn stream_types_capabilities_roles_and_error_codes_mappings() {
         &[Capability::Exec, Capability::FsRead, Capability::FsWrite]
     );
     assert!(!Role::Agent.has_capability(Capability::Pty));
+
+    assert_eq!(
+        Role::Diagnostic.capabilities(),
+        &[Capability::Exec, Capability::FsRead, Capability::ScreenView]
+    );
+    assert!(!Role::Diagnostic.has_capability(Capability::FsWrite));
+    assert!(!Role::Diagnostic.has_capability(Capability::ScreenControl));
+    assert!(!Role::Diagnostic.has_capability(Capability::Pty));
+    assert!(!Role::Diagnostic.has_capability(Capability::HostUpgrade));
 
     assert_eq!(Role::Viewer.capabilities(), &[Capability::ScreenView]);
     assert!(!Role::Viewer.has_capability(Capability::ScreenControl));
@@ -513,6 +524,8 @@ fn local_ipc_requests_and_responses_roundtrip() {
     let host_pair = HostPairRequest {
         role: "terminal".to_owned(),
         ttl_secs: Some(PAIR_TTL_SECS),
+        ephemeral: true,
+        session_ttl_secs: Some(1800),
     };
     assert_eq!(host_pair.parsed_role().unwrap(), Role::Terminal);
 
@@ -1019,6 +1032,7 @@ fn screen_video_input_clipboard_and_v03_local_ipc_roundtrips() {
                 use_virtual_display: true,
                 virtual_make_primary: true,
                 virtual_fps: 60,
+                virtual_placement: "left".to_owned(),
             })),
         }),
         ScreenFrame::Open(ScreenOpen {
@@ -1063,6 +1077,11 @@ fn screen_video_input_clipboard_and_v03_local_ipc_roundtrips() {
         }),
         ScreenFrame::RequestKeyframe,
         ScreenFrame::SendSas,
+        ScreenFrame::SetPrivacyMode(PrivacyModeToggle { enabled: true }),
+        ScreenFrame::PrivacyState(PrivacyModeState {
+            active: true,
+            detail: String::new(),
+        }),
         ScreenFrame::CursorShape(CursorShape {
             cursor_id: 7,
             width: 32,
@@ -1145,6 +1164,9 @@ fn screen_video_input_clipboard_and_v03_local_ipc_roundtrips() {
             num_lock: true,
             scroll_lock: false,
         }),
+        InputFrame::TextInput(natmux_proto::wire::TextInputEvent {
+            text: "Привіт!\nHello\t123".to_owned(),
+        }),
         InputFrame::ReleaseAll,
         InputFrame::Close,
     ];
@@ -1165,6 +1187,13 @@ fn screen_video_input_clipboard_and_v03_local_ipc_roundtrips() {
             seq: 1,
             content_hash: vec![0xAA; 32],
             utf8_text: "Привіт, natmux v0.3!".to_owned(),
+        }),
+        ClipboardFrame::Image(ClipboardImage {
+            seq: 2,
+            content_hash: vec![0xBB; 32],
+            width: 2,
+            height: 2,
+            png_bytes: vec![0x89, 0x50, 0x4E, 0x47],
         }),
         ClipboardFrame::Close,
     ];

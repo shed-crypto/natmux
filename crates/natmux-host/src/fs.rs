@@ -337,7 +337,28 @@ fn resolve_target_path(
                 "absolute paths are forbidden for restricted filesystem peers".to_owned(),
             ));
         }
-        (PathBuf::from("/"), rest)
+        if cfg!(windows) {
+            if is_drive_prefix(rest) {
+                let drive = &rest[..2];
+                if rest.len() > 2 && !rest[2..].starts_with('/') {
+                    return Err((
+                        ErrorCode::InvalidArgument,
+                        format!(
+                            "drive-relative path `{raw_path}` is not allowed; use `{drive}/...`"
+                        ),
+                    ));
+                }
+                let drive_rest = rest[2..].strip_prefix('/').unwrap_or(&rest[2..]);
+                (PathBuf::from(format!("{drive}\\")), drive_rest)
+            } else {
+                return Err((
+                    ErrorCode::InvalidArgument,
+                    "bare `/` paths are ambiguous on Windows; use `C:/...` or `~/...`".to_owned(),
+                ));
+            }
+        } else {
+            (PathBuf::from("/"), rest)
+        }
     } else if is_drive_prefix(raw_path) {
         if !unrestricted {
             return Err((
@@ -346,6 +367,12 @@ fn resolve_target_path(
             ));
         }
         let drive = &raw_path[..2];
+        if raw_path.len() > 2 && !raw_path[2..].starts_with('/') {
+            return Err((
+                ErrorCode::InvalidArgument,
+                format!("drive-relative path `{raw_path}` is not allowed; use `{drive}/...`"),
+            ));
+        }
         let rest = raw_path[2..].strip_prefix('/').unwrap_or(&raw_path[2..]);
         let root_str = if cfg!(windows) {
             format!("{drive}\\")
@@ -681,6 +708,14 @@ async fn execute_list(
         tokio::task::spawn_blocking(
             move || -> Result<(Vec<FsEntry>, Option<String>), (ErrorCode, String)> {
                 verify_existing_path_in_root(&target.candidate_path, &target.canonical_root)?;
+                let meta = std::fs::metadata(&target.candidate_path)
+                    .map_err(|err| (map_io_error_code(&err), err.to_string()))?;
+                if !meta.is_dir() {
+                    return Err((
+                        ErrorCode::InvalidArgument,
+                        format!("`{}` is not a directory", target.candidate_path.display()),
+                    ));
+                }
                 let dir_iter = std::fs::read_dir(&target.candidate_path)
                     .map_err(|err| (map_io_error_code(&err), err.to_string()))?;
                 let mut collected = Vec::new();
@@ -1253,6 +1288,19 @@ async fn send_meta_done(
     send_frame_checked(send, &frame, op_name, path).await
 }
 
+#[cfg(windows)]
+const WIN_FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+#[cfg(windows)]
+const WIN_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+#[cfg(windows)]
+fn classify_windows_attrs(meta_is_dir: bool, meta_is_symlink: bool, attrs: u32) -> (bool, bool) {
+    (
+        meta_is_dir || (attrs & WIN_FILE_ATTRIBUTE_DIRECTORY) != 0,
+        meta_is_symlink || (attrs & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0,
+    )
+}
+
 fn metadata_to_fs_entry(name: String, meta: &Metadata) -> FsEntry {
     let mtime_unix_secs = meta
         .modified()
@@ -1268,11 +1316,23 @@ fn metadata_to_fs_entry(name: String, meta: &Metadata) -> FsEntry {
     #[cfg(not(unix))]
     let unix_mode = None;
 
+    #[cfg(windows)]
+    let (is_dir, is_symlink) = {
+        use std::os::windows::fs::MetadataExt;
+        classify_windows_attrs(
+            meta.is_dir(),
+            meta.file_type().is_symlink(),
+            meta.file_attributes(),
+        )
+    };
+    #[cfg(not(windows))]
+    let (is_dir, is_symlink) = (meta.is_dir(), meta.file_type().is_symlink());
+
     FsEntry {
         name,
-        is_dir: meta.is_dir(),
-        is_symlink: meta.file_type().is_symlink(),
-        size: if meta.is_dir() { 0 } else { meta.len() },
+        is_dir,
+        is_symlink,
+        size: if is_dir { 0 } else { meta.len() },
         mtime_unix_secs,
         unix_mode,
     }
@@ -1353,5 +1413,64 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root_dir);
         let _ = std::fs::remove_dir_all(&outside_dir);
+    }
+
+    #[test]
+    fn unrestricted_path_resolution_rejects_drive_relative_and_windows_bare_root() {
+        let admin = FsPeerPolicy {
+            role: Role::Admin,
+            peer_roots: None,
+            host_roots: BTreeMap::new(),
+            peer_id: None,
+            peer_name: None,
+        };
+        let err = resolve_target_path("C:relative.txt", &admin).unwrap_err();
+        assert_eq!(err.0, ErrorCode::Forbidden);
+
+        #[cfg(windows)]
+        {
+            let err = resolve_target_path("/Windows", &admin).unwrap_err();
+            assert_eq!(err.0, ErrorCode::InvalidArgument);
+            let ok = resolve_target_path("/C:/", &admin).unwrap();
+            assert!(ok.candidate_path.starts_with(&ok.canonical_root));
+        }
+    }
+
+    #[test]
+    fn metadata_to_fs_entry_reports_dir_and_file_sizes_accurately() {
+        let seq = FS_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("natmux-fs-meta-{}-{seq}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("hello.bin");
+        std::fs::write(&file, b"12345").unwrap();
+
+        let dir_meta = std::fs::symlink_metadata(&dir).unwrap();
+        let dir_entry = metadata_to_fs_entry("dir".to_owned(), &dir_meta);
+        assert!(dir_entry.is_dir);
+        assert_eq!(dir_entry.size, 0);
+
+        let file_meta = std::fs::symlink_metadata(&file).unwrap();
+        let file_entry = metadata_to_fs_entry("hello.bin".to_owned(), &file_meta);
+        assert!(!file_entry.is_dir);
+        assert_eq!(file_entry.size, 5);
+
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                classify_windows_attrs(
+                    false,
+                    false,
+                    WIN_FILE_ATTRIBUTE_DIRECTORY | WIN_FILE_ATTRIBUTE_REPARSE_POINT
+                ),
+                (true, true)
+            );
+            assert_eq!(
+                classify_windows_attrs(false, false, WIN_FILE_ATTRIBUTE_REPARSE_POINT),
+                (false, true)
+            );
+            assert_eq!(classify_windows_attrs(false, false, 0), (false, false));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

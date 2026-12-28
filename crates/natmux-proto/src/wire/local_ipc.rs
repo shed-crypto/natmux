@@ -122,6 +122,12 @@ pub struct HostPairRequest {
     /// Optional ticket lifetime in seconds (defaults to [`crate::constants::PAIR_TTL_SECS`]).
     #[prost(uint64, optional, tag = "2")]
     pub ttl_secs: Option<u64>,
+    /// When `true`, the paired peer is kept only in memory and never saved to `acl.toml`.
+    #[prost(bool, tag = "3")]
+    pub ephemeral: bool,
+    /// Optional maximum session lifetime in seconds after pairing (forces disconnect on expiry).
+    #[prost(uint64, optional, tag = "4")]
+    pub session_ttl_secs: Option<u64>,
 }
 
 impl HostPairRequest {
@@ -302,13 +308,55 @@ pub struct HostPtyEventsRequest {
     pub after_seq: u64,
 }
 
+/// Request to create a pending reverse support offer on the client daemon.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct SupportOfferRequest {
+    /// Canonical [`Role`] name requested for the support session.
+    #[prost(string, tag = "1")]
+    pub role: String,
+    /// Lifetime of the unredeemed offer in seconds.
+    #[prost(uint64, tag = "2")]
+    pub offer_ttl_secs: u64,
+    /// Optional maximum connected session lifetime in seconds.
+    #[prost(uint64, optional, tag = "3")]
+    pub session_ttl_secs: Option<u64>,
+    /// Human-readable ticket or support label shown in the client consent prompt.
+    #[prost(string, tag = "4")]
+    pub label: String,
+    /// Optional local alias assigned once the remote peer connects.
+    #[prost(string, optional, tag = "5")]
+    pub alias: Option<String>,
+    /// When `true`, omit direct socket addresses from the exported invite token.
+    #[prost(bool, tag = "6")]
+    pub relay_only: bool,
+}
+
+/// Request to wait for a pending reverse support offer to be redeemed.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct SupportOfferWaitRequest {
+    /// Offer identifier returned by [`SupportOfferResponse`].
+    #[prost(string, tag = "1")]
+    pub offer_id: String,
+    /// Maximum wait duration in seconds (`0` waits until offer expiry).
+    #[prost(uint64, tag = "2")]
+    pub timeout_secs: u64,
+}
+
+/// Request to cancel and discard an unredeemed reverse support offer.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct SupportOfferCancelRequest {
+    /// Offer identifier returned by [`SupportOfferResponse`].
+    #[prost(string, tag = "1")]
+    pub offer_id: String,
+}
+
 /// Top-level local IPC request envelope shared by client daemon and host control channels.
 #[derive(Clone, PartialEq, Eq, prost::Message)]
 pub struct LocalRequest {
     /// Concrete RPC payload.
     #[prost(
         oneof = "local_request::Kind",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33"
     )]
     pub kind: Option<local_request::Kind>,
 }
@@ -410,6 +458,15 @@ pub mod local_request {
         /// Subscribe GUI to a local WebSocket audio bridge for an active audio session.
         #[prost(message, tag = "30")]
         SubscribeAudio(SubscribeVideoRequest),
+        /// Create a pending reverse support offer on the client daemon.
+        #[prost(message, tag = "31")]
+        SupportOfferCreate(SupportOfferRequest),
+        /// Wait for a pending reverse support offer to be redeemed.
+        #[prost(message, tag = "32")]
+        SupportOfferWait(SupportOfferWaitRequest),
+        /// Cancel a pending reverse support offer.
+        #[prost(message, tag = "33")]
+        SupportOfferCancel(SupportOfferCancelRequest),
     }
 }
 
@@ -784,13 +841,56 @@ pub struct HostUpgradeStatusResponse {
     pub arch: String,
 }
 
+/// Created reverse support offer returned by the client daemon.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct SupportOfferResponse {
+    /// Unique hex identifier for this pending offer.
+    #[prost(string, tag = "1")]
+    pub offer_id: String,
+    /// Human-friendly formatted short code (`XXX-XXX`).
+    #[prost(string, tag = "2")]
+    pub short_code: String,
+    /// Self-contained `natmux-sup1...` invite token for serverless direct redemption.
+    #[prost(string, tag = "3")]
+    pub invite_token: String,
+    /// Ephemeral alias assigned to the connecting peer once redeemed.
+    #[prost(string, tag = "4")]
+    pub alias: String,
+    /// Expiration timestamp of the offer in Unix epoch seconds.
+    #[prost(uint64, tag = "5")]
+    pub expires_at_unix_secs: u64,
+}
+
+/// Notification returned once a remote peer redeems a reverse support offer.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct SupportOfferConnectedResponse {
+    /// Offer identifier that was redeemed.
+    #[prost(string, tag = "1")]
+    pub offer_id: String,
+    /// Temporary alias usable in `natmux exec` / `shell` / `status`.
+    #[prost(string, tag = "2")]
+    pub alias: String,
+    /// Connecting peer Ed25519 endpoint ID.
+    #[prost(string, tag = "3")]
+    pub endpoint_id: String,
+    /// Self-reported host name from `Welcome`.
+    #[prost(string, tag = "4")]
+    pub host_name: String,
+    /// Granted [`Role`] name.
+    #[prost(string, tag = "5")]
+    pub role: String,
+    /// Capabilities granted by the remote peer's `Welcome`.
+    #[prost(string, repeated, tag = "6")]
+    pub caps: Vec<String>,
+}
+
 /// Top-level local IPC response envelope shared by client daemon and host control channels.
 #[derive(Clone, PartialEq, Eq, prost::Message)]
 pub struct LocalResponse {
     /// Concrete response payload.
     #[prost(
         oneof = "local_response::Kind",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17"
     )]
     pub kind: Option<local_response::Kind>,
 }
@@ -847,6 +947,12 @@ pub mod local_response {
         /// Local host version and upgrade confirmation status.
         #[prost(message, tag = "15")]
         HostUpgradeStatus(HostUpgradeStatusResponse),
+        /// Created reverse support offer metadata.
+        #[prost(message, tag = "16")]
+        SupportOffer(SupportOfferResponse),
+        /// Remote peer connected to a reverse support offer.
+        #[prost(message, tag = "17")]
+        SupportOfferConnected(SupportOfferConnectedResponse),
     }
 }
 

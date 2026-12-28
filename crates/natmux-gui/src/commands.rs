@@ -10,20 +10,28 @@ use bytes::Bytes;
 use natmux_client::{
     CopyOptions, cp_download, cp_upload, remote_ls, remote_mkdir, remote_remove, remote_rename,
 };
+use natmux_host::clipboard::{
+    ClipboardContent, clipboard_sequence_number, read_clipboard_content, read_clipboard_text,
+    write_clipboard_image_png, write_clipboard_text,
+};
 use natmux_host::{
-    host_attach_pty, host_is_running, host_list_sessions, host_pair, host_peers_list,
-    host_pending_confirmations,
-    host_pty_events, host_respond_confirmation, host_revoke_peer, host_set_password,
+    host_attach_pty, host_is_running, host_list_sessions, host_peers_list,
+    host_pending_confirmations, host_pty_events, host_respond_confirmation, host_revoke_peer,
+    host_set_password,
 };
 use natmux_proto::Role;
 use natmux_proto::StreamType;
+use natmux_proto::constants::{
+    MAX_CLIPBOARD_IMAGE_BYTES, MAX_CLIPBOARD_TEXT_BYTES, MAX_TEXT_INPUT_BYTES,
+};
 use natmux_proto::wire::audio::{
     AudioCodec, AudioFrame, AudioMute, AudioStart, AudioStop, AudioTransport,
 };
-use natmux_proto::wire::clipboard::{ClipboardFrame, ClipboardText};
+use natmux_proto::wire::clipboard::{ClipboardFrame, ClipboardImage, ClipboardText};
 use natmux_proto::wire::exec::{ExecFrame, ExecOpen, ExecShell};
 use natmux_proto::wire::input::{
     InputFrame, KeyEvent, LockStateEvent, MouseAbsEvent, MouseButtonEvent, MouseWheelEvent,
+    TextInputEvent,
 };
 use natmux_proto::wire::pty::{PtyFrame, PtyOpen, PtyResize};
 use natmux_proto::wire::screen::{
@@ -141,6 +149,10 @@ pub enum ScreenEventPayload {
     },
     Stopped {
         reason: String,
+    },
+    PrivacyState {
+        active: bool,
+        detail: String,
     },
 }
 
@@ -442,6 +454,7 @@ pub async fn list_screen_sources(
 #[allow(clippy::too_many_arguments)]
 pub async fn start_screen_session(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, GuiState>,
     target_host: String,
     source_kind: String,
@@ -452,8 +465,10 @@ pub async fn start_screen_session(
     use_virtual_display: Option<bool>,
     virtual_make_primary: Option<bool>,
     virtual_fps: Option<u32>,
+    virtual_placement: Option<String>,
 ) -> Result<ScreenSessionDto, String> {
-    stop_screen_session_inner(&state, true).await;
+    let win_label = window.label().to_owned();
+    stop_screen_session_for_window(&state, &win_label, true).await;
     let client = state.ensure_daemon().await?;
     let kind = if source_kind == "window" {
         ScreenSourceKind::Window
@@ -473,6 +488,7 @@ pub async fn start_screen_session(
             use_virtual_display: use_virtual_display.unwrap_or(false),
             virtual_make_primary: virtual_make_primary.unwrap_or(false),
             virtual_fps: virtual_fps.unwrap_or(60),
+            virtual_placement: virtual_placement.unwrap_or_default(),
         })),
     };
     let (opened, screen_stream) = client
@@ -519,16 +535,22 @@ pub async fn start_screen_session(
 
     let (screen_send, mut screen_recv) = screen_stream.into_split();
     {
-        let mut guard = state.active_screen.lock().await;
-        *guard = Some(ActiveGuiScreen {
-            screen_send,
-            input_send,
-        });
+        let mut guard = state.active_screens.lock().await;
+        guard.insert(
+            win_label.clone(),
+            ActiveGuiScreen {
+                screen_send,
+                input_send,
+                gen_id,
+            },
+        );
     }
 
     let app_events = app.clone();
+    let event_win_label = win_label.clone();
     tokio::spawn(async move {
         let mut cursor_shapes: HashMap<u64, (u32, u32, u32, u32, String)> = HashMap::new();
+        let mut stopped_emitted = false;
         while let Ok(Some(raw)) = screen_recv.recv_raw().await {
             let Ok(frame) = ScreenFrame::from_raw(raw) else {
                 break;
@@ -576,6 +598,10 @@ pub async fn start_screen_session(
                     visible: cv.visible,
                 }),
                 ScreenFrame::Stop(st) => Some(ScreenEventPayload::Stopped { reason: st.reason }),
+                ScreenFrame::PrivacyState(ps) => Some(ScreenEventPayload::PrivacyState {
+                    active: ps.active,
+                    detail: ps.detail,
+                }),
                 ScreenFrame::Close => Some(ScreenEventPayload::Stopped {
                     reason: "session closed".to_owned(),
                 }),
@@ -583,19 +609,42 @@ pub async fn start_screen_session(
             };
             if let Some(p) = payload {
                 let stop = matches!(p, ScreenEventPayload::Stopped { .. });
-                if stop
-                    && app_events
+                if stop {
+                    let is_current = app_events
                         .state::<GuiState>()
-                        .screen_gen
-                        .load(std::sync::atomic::Ordering::SeqCst)
-                        != gen_id
-                {
-                    break;
+                        .active_screens
+                        .lock()
+                        .await
+                        .get(&event_win_label)
+                        .is_some_and(|s| s.gen_id == gen_id);
+                    if !is_current {
+                        stopped_emitted = true;
+                        break;
+                    }
+                    stopped_emitted = true;
                 }
-                let _ = app_events.emit("screen-event", p);
+                let _ = app_events.emit_to(&event_win_label, "screen-event", p);
                 if stop {
                     break;
                 }
+            }
+        }
+        if !stopped_emitted {
+            let is_current = app_events
+                .state::<GuiState>()
+                .active_screens
+                .lock()
+                .await
+                .get(&event_win_label)
+                .is_some_and(|s| s.gen_id == gen_id);
+            if is_current {
+                let _ = app_events.emit_to(
+                    &event_win_label,
+                    "screen-event",
+                    ScreenEventPayload::Stopped {
+                        reason: "stream disconnected".to_owned(),
+                    },
+                );
             }
         }
     });
@@ -612,54 +661,94 @@ pub async fn start_screen_session(
 
 #[tauri::command]
 pub async fn stop_screen_session(
+    window: tauri::WebviewWindow,
     state: State<'_, GuiState>,
     keep_vdd: Option<bool>,
 ) -> Result<(), String> {
-    stop_screen_session_inner(&state, keep_vdd.unwrap_or(false)).await;
+    stop_screen_session_for_window(&state, window.label(), keep_vdd.unwrap_or(false)).await;
     Ok(())
 }
 
-pub(crate) async fn stop_screen_session_inner(state: &GuiState, keep_vdd: bool) {
-    state
-        .screen_gen
-        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+pub(crate) async fn stop_screen_session_for_window(
+    state: &GuiState,
+    window_label: &str,
+    keep_vdd: bool,
+) {
+    let should_release_hook = {
+        let mut focused = state
+            .focused_screen_window
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if focused.as_deref() == Some(window_label) {
+            *focused = None;
+            true
+        } else {
+            false
+        }
+    };
+    if should_release_hook {
+        crate::win32::set_keyboard_capture(false, "right_ctrl");
+        crate::win32::set_relative_mouse(false);
+    }
+    let prev = state.active_screens.lock().await.remove(window_label);
+    if let Some(mut active) = prev {
+        close_active_gui_screen(&mut active, keep_vdd).await;
+    }
+}
+
+pub(crate) async fn stop_all_screen_sessions(state: &GuiState) {
+    *state
+        .focused_screen_window
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     crate::win32::set_keyboard_capture(false, "right_ctrl");
     crate::win32::set_relative_mouse(false);
-    let prev = state.active_screen.lock().await.take();
-    if let Some(mut active) = prev {
-        if let Some(mut inp) = active.input_send {
-            if let Ok(bytes) = InputFrame::ReleaseAll.encode_to_bytes() {
-                let _ = inp.send_encoded(&bytes).await;
-            }
-            if let Ok(bytes) = InputFrame::Close.encode_to_bytes() {
-                let _ = inp.send_encoded(&bytes).await;
-            }
-            let _ = inp.finish().await;
-        }
-        if let Ok(bytes) = ScreenFrame::Stop(ScreenStop {
-            reason: if keep_vdd {
-                "switch".to_owned()
-            } else {
-                "client closed".to_owned()
-            },
-        })
-        .encode_to_bytes()
-        {
-            let _ = active.screen_send.send_encoded(&bytes).await;
-        }
-        let _ = active.screen_send.finish().await;
+    let drained: Vec<ActiveGuiScreen> = state
+        .active_screens
+        .lock()
+        .await
+        .drain()
+        .map(|(_, v)| v)
+        .collect();
+    for mut active in drained {
+        close_active_gui_screen(&mut active, false).await;
     }
+}
+
+async fn close_active_gui_screen(active: &mut ActiveGuiScreen, keep_vdd: bool) {
+    if let Some(mut inp) = active.input_send.take() {
+        if let Ok(bytes) = InputFrame::ReleaseAll.encode_to_bytes() {
+            let _ = inp.send_encoded(&bytes).await;
+        }
+        if let Ok(bytes) = InputFrame::Close.encode_to_bytes() {
+            let _ = inp.send_encoded(&bytes).await;
+        }
+        let _ = inp.finish().await;
+    }
+    if let Ok(bytes) = ScreenFrame::Stop(ScreenStop {
+        reason: if keep_vdd {
+            "switch".to_owned()
+        } else {
+            "client closed".to_owned()
+        },
+    })
+    .encode_to_bytes()
+    {
+        let _ = active.screen_send.send_encoded(&bytes).await;
+    }
+    let _ = active.screen_send.finish().await;
 }
 
 #[tauri::command]
 pub async fn screen_viewport_update(
+    window: tauri::WebviewWindow,
     state: State<'_, GuiState>,
     width: u32,
     height: u32,
     mode: Option<String>,
 ) -> Result<(), String> {
-    let mut guard = state.active_screen.lock().await;
-    if let Some(active) = guard.as_mut() {
+    let mut guard = state.active_screens.lock().await;
+    if let Some(active) = guard.get_mut(window.label()) {
         let mode_val = match mode.as_deref() {
             Some(m) => parse_screen_mode(Some(m), ScreenMode::Unspecified) as i32,
             None => 0,
@@ -669,8 +758,8 @@ pub async fn screen_viewport_update(
             height,
             mode: mode_val,
         })
-            .encode_to_bytes()
-            .map_err(err_str)?;
+        .encode_to_bytes()
+        .map_err(err_str)?;
         active
             .screen_send
             .send_encoded(&bytes)
@@ -681,9 +770,12 @@ pub async fn screen_viewport_update(
 }
 
 #[tauri::command]
-pub async fn screen_request_keyframe(state: State<'_, GuiState>) -> Result<(), String> {
-    let mut guard = state.active_screen.lock().await;
-    if let Some(active) = guard.as_mut() {
+pub async fn screen_request_keyframe(
+    window: tauri::WebviewWindow,
+    state: State<'_, GuiState>,
+) -> Result<(), String> {
+    let mut guard = state.active_screens.lock().await;
+    if let Some(active) = guard.get_mut(window.label()) {
         let bytes = ScreenFrame::RequestKeyframe
             .encode_to_bytes()
             .map_err(err_str)?;
@@ -697,9 +789,12 @@ pub async fn screen_request_keyframe(state: State<'_, GuiState>) -> Result<(), S
 }
 
 #[tauri::command]
-pub async fn screen_send_sas(state: State<'_, GuiState>) -> Result<(), String> {
-    let mut guard = state.active_screen.lock().await;
-    if let Some(active) = guard.as_mut() {
+pub async fn screen_send_sas(
+    window: tauri::WebviewWindow,
+    state: State<'_, GuiState>,
+) -> Result<(), String> {
+    let mut guard = state.active_screens.lock().await;
+    if let Some(active) = guard.get_mut(window.label()) {
         let bytes = ScreenFrame::SendSas.encode_to_bytes().map_err(err_str)?;
         active
             .screen_send
@@ -710,9 +805,55 @@ pub async fn screen_send_sas(state: State<'_, GuiState>) -> Result<(), String> {
     Ok(())
 }
 
-async fn send_input_frame(state: &GuiState, frame: InputFrame) -> Result<(), String> {
-    let mut guard = state.active_screen.lock().await;
-    if let Some(active) = guard.as_mut()
+#[tauri::command]
+pub async fn screen_set_privacy_mode(
+    window: tauri::WebviewWindow,
+    state: State<'_, GuiState>,
+    enabled: bool,
+) -> Result<(), String> {
+    let mut guard = state.active_screens.lock().await;
+    if let Some(active) = guard.get_mut(window.label()) {
+        let bytes =
+            ScreenFrame::SetPrivacyMode(natmux_proto::wire::screen::PrivacyModeToggle { enabled })
+                .encode_to_bytes()
+                .map_err(err_str)?;
+        active
+            .screen_send
+            .send_encoded(&bytes)
+            .await
+            .map_err(err_str)?;
+    }
+    Ok(())
+}
+
+async fn send_input_frame_for_window(
+    state: &GuiState,
+    window_label: &str,
+    frame: InputFrame,
+) -> Result<(), String> {
+    let mut guard = state.active_screens.lock().await;
+    if let Some(active) = guard.get_mut(window_label)
+        && let Some(inp) = active.input_send.as_mut()
+    {
+        let bytes = frame.encode_to_bytes().map_err(err_str)?;
+        inp.send_encoded(&bytes).await.map_err(err_str)?;
+    }
+    Ok(())
+}
+
+async fn send_input_frame_focused(state: &GuiState, frame: InputFrame) -> Result<(), String> {
+    let target = state
+        .focused_screen_window
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let mut guard = state.active_screens.lock().await;
+    let active = match target.as_deref() {
+        Some(lbl) => guard.get_mut(lbl),
+        None if guard.len() == 1 => guard.values_mut().next(),
+        None => None,
+    };
+    if let Some(active) = active
         && let Some(inp) = active.input_send.as_mut()
     {
         let bytes = frame.encode_to_bytes().map_err(err_str)?;
@@ -723,21 +864,29 @@ async fn send_input_frame(state: &GuiState, frame: InputFrame) -> Result<(), Str
 
 #[tauri::command]
 pub async fn send_input_key(
+    window: tauri::WebviewWindow,
     state: State<'_, GuiState>,
     hid_usage: u32,
     pressed: bool,
 ) -> Result<(), String> {
-    send_input_frame(&state, InputFrame::Key(KeyEvent { hid_usage, pressed })).await
+    send_input_frame_for_window(
+        &state,
+        window.label(),
+        InputFrame::Key(KeyEvent { hid_usage, pressed }),
+    )
+    .await
 }
 
 #[tauri::command]
 pub async fn send_input_mouse_abs(
+    window: tauri::WebviewWindow,
     state: State<'_, GuiState>,
     x_norm: u32,
     y_norm: u32,
 ) -> Result<(), String> {
-    send_input_frame(
+    send_input_frame_for_window(
         &state,
+        window.label(),
         InputFrame::MouseAbs(MouseAbsEvent { x_norm, y_norm }),
     )
     .await
@@ -745,12 +894,14 @@ pub async fn send_input_mouse_abs(
 
 #[tauri::command]
 pub async fn send_input_mouse_button(
+    window: tauri::WebviewWindow,
     state: State<'_, GuiState>,
     button: u32,
     pressed: bool,
 ) -> Result<(), String> {
-    send_input_frame(
+    send_input_frame_for_window(
         &state,
+        window.label(),
         InputFrame::MouseButton(MouseButtonEvent { button, pressed }),
     )
     .await
@@ -758,12 +909,14 @@ pub async fn send_input_mouse_button(
 
 #[tauri::command]
 pub async fn send_input_mouse_wheel(
+    window: tauri::WebviewWindow,
     state: State<'_, GuiState>,
     delta_x: i32,
     delta_y: i32,
 ) -> Result<(), String> {
-    send_input_frame(
+    send_input_frame_for_window(
         &state,
+        window.label(),
         InputFrame::MouseWheel(MouseWheelEvent { delta_x, delta_y }),
     )
     .await
@@ -771,13 +924,15 @@ pub async fn send_input_mouse_wheel(
 
 #[tauri::command]
 pub async fn send_input_lock_state(
+    window: tauri::WebviewWindow,
     state: State<'_, GuiState>,
     caps_lock: bool,
     num_lock: bool,
     scroll_lock: bool,
 ) -> Result<(), String> {
-    send_input_frame(
+    send_input_frame_for_window(
         &state,
+        window.label(),
         InputFrame::LockState(LockStateEvent {
             caps_lock,
             num_lock,
@@ -788,37 +943,65 @@ pub async fn send_input_lock_state(
 }
 
 #[tauri::command]
-pub async fn send_input_release_all(state: State<'_, GuiState>) -> Result<(), String> {
-    send_input_frame(&state, InputFrame::ReleaseAll).await
+pub async fn send_input_release_all(
+    window: tauri::WebviewWindow,
+    state: State<'_, GuiState>,
+) -> Result<(), String> {
+    send_input_frame_for_window(&state, window.label(), InputFrame::ReleaseAll).await
 }
 
 #[tauri::command]
 pub async fn set_keyboard_capture(
+    window: tauri::WebviewWindow,
     state: State<'_, GuiState>,
     enabled: bool,
     escape_mode: String,
 ) -> Result<(), String> {
     crate::win32::set_keyboard_capture(enabled, &escape_mode);
     if !enabled {
-        let _ = send_input_frame(&state, InputFrame::ReleaseAll).await;
+        {
+            let mut focused = state
+                .focused_screen_window
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if focused.as_deref() == Some(window.label()) {
+                *focused = None;
+            }
+        }
+        let _ = send_input_frame_for_window(&state, window.label(), InputFrame::ReleaseAll).await;
     } else {
+        *state
+            .focused_screen_window
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(window.label().to_owned());
         crate::win32::keyboard_hook_status()?;
     }
     Ok(())
 }
 
 #[tauri::command]
-pub async fn set_relative_mouse(enabled: bool) -> Result<(), String> {
+pub async fn set_relative_mouse(
+    window: tauri::WebviewWindow,
+    state: State<'_, GuiState>,
+    enabled: bool,
+) -> Result<(), String> {
+    if enabled {
+        *state
+            .focused_screen_window
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(window.label().to_owned());
+    }
     crate::win32::set_relative_mouse(enabled);
     Ok(())
 }
 
 pub async fn forward_hook_key(state: &GuiState, hid_usage: u32, pressed: bool) {
-    let _ = send_input_frame(state, InputFrame::Key(KeyEvent { hid_usage, pressed })).await;
+    let _ =
+        send_input_frame_focused(state, InputFrame::Key(KeyEvent { hid_usage, pressed })).await;
 }
 
 pub async fn forward_relative_mouse(state: &GuiState, dx: i32, dy: i32) {
-    let _ = send_input_frame(
+    let _ = send_input_frame_focused(
         state,
         InputFrame::MouseRel(natmux_proto::wire::MouseRelEvent { dx, dy }),
     )
@@ -826,11 +1009,15 @@ pub async fn forward_relative_mouse(state: &GuiState, dx: i32, dy: i32) {
 }
 
 pub async fn forward_hook_release_all(state: &GuiState) {
-    let _ = send_input_frame(state, InputFrame::ReleaseAll).await;
+    let _ = send_input_frame_focused(state, InputFrame::ReleaseAll).await;
 }
 
-async fn send_clipboard_text_inner(state: &GuiState, text: String) -> Result<(), String> {
-    if text.len() > 1024 * 1024 {
+async fn send_clipboard_text_inner(
+    state: &GuiState,
+    win_label: &str,
+    text: String,
+) -> Result<(), String> {
+    if text.len() > MAX_CLIPBOARD_TEXT_BYTES {
         tracing::warn!(
             bytes = text.len(),
             "skipping clipboard sync: text exceeds 1 MiB limit"
@@ -850,7 +1037,7 @@ async fn send_clipboard_text_inner(state: &GuiState, text: String) -> Result<(),
     }
 
     let mut guard = state.active_clipboard.lock().await;
-    if let Some(active) = guard.as_mut() {
+    if let Some(active) = guard.get_mut(win_label) {
         let seq = active.next_seq;
         active.next_seq = seq.saturating_add(1);
         let bytes = ClipboardFrame::Text(ClipboardText {
@@ -865,12 +1052,164 @@ async fn send_clipboard_text_inner(state: &GuiState, text: String) -> Result<(),
     Ok(())
 }
 
+async fn send_clipboard_image_inner(
+    state: &GuiState,
+    win_label: &str,
+    width: u32,
+    height: u32,
+    png_bytes: Vec<u8>,
+) -> Result<(), String> {
+    if png_bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+        tracing::warn!(
+            bytes = png_bytes.len(),
+            "skipping clipboard sync: image exceeds 8 MiB limit"
+        );
+        return Ok(());
+    }
+    let hash = *blake3::hash(&png_bytes).as_bytes();
+    {
+        let mut last = state
+            .last_remote_clip_hash
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if last.as_ref() == Some(&hash) {
+            return Ok(());
+        }
+        *last = Some(hash);
+    }
+
+    let mut guard = state.active_clipboard.lock().await;
+    if let Some(active) = guard.get_mut(win_label) {
+        let seq = active.next_seq;
+        active.next_seq = seq.saturating_add(1);
+        let bytes = ClipboardFrame::Image(ClipboardImage {
+            seq,
+            content_hash: hash.to_vec(),
+            width,
+            height,
+            png_bytes,
+        })
+        .encode_to_bytes()
+        .map_err(err_str)?;
+        active.send.send_encoded(&bytes).await.map_err(err_str)?;
+    }
+    Ok(())
+}
+
 #[tauri::command]
-pub async fn stop_clipboard_sync(state: State<'_, GuiState>) -> Result<(), String> {
-    state
-        .clipboard_gen
-        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let prev = state.active_clipboard.lock().await.take();
+pub async fn send_input_text(
+    window: tauri::WebviewWindow,
+    state: State<'_, GuiState>,
+    text: String,
+) -> Result<(), String> {
+    if text.len() > MAX_TEXT_INPUT_BYTES {
+        return Err(format!(
+            "text exceeds maximum input length ({MAX_TEXT_INPUT_BYTES} bytes)"
+        ));
+    }
+    send_input_frame_for_window(
+        &state,
+        window.label(),
+        InputFrame::TextInput(TextInputEvent { text }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn paste_clipboard_as_keystrokes(
+    window: tauri::WebviewWindow,
+    state: State<'_, GuiState>,
+) -> Result<usize, String> {
+    let text = read_clipboard_text().map_err(err_str)?;
+    let Some(text) = text else {
+        return Ok(0);
+    };
+    if text.is_empty() {
+        return Ok(0);
+    }
+    if text.len() > MAX_TEXT_INPUT_BYTES {
+        return Err(format!(
+            "clipboard text exceeds maximum typing limit ({MAX_TEXT_INPUT_BYTES} bytes)"
+        ));
+    }
+    let char_count = text.chars().count();
+    send_input_frame_for_window(
+        &state,
+        window.label(),
+        InputFrame::TextInput(TextInputEvent { text }),
+    )
+    .await?;
+    Ok(char_count)
+}
+
+#[derive(Debug, Serialize)]
+pub struct DroppedUploadResult {
+    pub uploaded: usize,
+    pub bytes: u64,
+    pub destination: String,
+}
+
+#[tauri::command]
+pub async fn upload_dropped_paths(
+    state: State<'_, GuiState>,
+    target_host: String,
+    local_paths: Vec<String>,
+) -> Result<DroppedUploadResult, String> {
+    if local_paths.is_empty() {
+        return Ok(DroppedUploadResult {
+            uploaded: 0,
+            bytes: 0,
+            destination: ".".to_owned(),
+        });
+    }
+    let client = state.ensure_daemon().await?;
+    let dest_dir = if remote_ls(client, &target_host, "~/Desktop", None, None)
+        .await
+        .is_ok()
+    {
+        "~/Desktop"
+    } else {
+        "~"
+    };
+
+    let mut uploaded = 0usize;
+    let mut total_bytes = 0u64;
+    for raw_path in local_paths {
+        let local = PathBuf::from(&raw_path);
+        let Some(file_name) = local.file_name().and_then(|n| n.to_str()) else {
+            return Err(format!("invalid dropped path: {raw_path}"));
+        };
+        let remote_path = format!("{dest_dir}/{file_name}");
+        let report = cp_upload(
+            client,
+            &local,
+            &target_host,
+            &remote_path,
+            CopyOptions {
+                recursive: true,
+                ..CopyOptions::default()
+            },
+        )
+        .await
+        .map_err(err_str)?;
+        uploaded += 1;
+        total_bytes = total_bytes.saturating_add(report.bytes_transferred);
+    }
+
+    Ok(DroppedUploadResult {
+        uploaded,
+        bytes: total_bytes,
+        destination: dest_dir.to_owned(),
+    })
+}
+
+#[tauri::command]
+pub async fn stop_clipboard_sync(
+    window: tauri::Window,
+    state: State<'_, GuiState>,
+) -> Result<(), String> {
+    let win_label = window.label().to_owned();
+    let prev = state.active_clipboard.lock().await.remove(&win_label);
     if let Some(mut p) = prev {
         if let Ok(bytes) = ClipboardFrame::Close.encode_to_bytes() {
             let _ = p.send.send_encoded(&bytes).await;
@@ -883,14 +1222,16 @@ pub async fn stop_clipboard_sync(state: State<'_, GuiState>) -> Result<(), Strin
 #[tauri::command]
 pub async fn start_clipboard_sync(
     app: AppHandle,
+    window: tauri::Window,
     state: State<'_, GuiState>,
     target_host: String,
 ) -> Result<(), String> {
+    let win_label = window.label().to_owned();
     let gen_id = state
         .clipboard_gen
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
         + 1;
-    let prev = state.active_clipboard.lock().await.take();
+    let prev = state.active_clipboard.lock().await.remove(&win_label);
     if let Some(mut p) = prev {
         if let Ok(bytes) = ClipboardFrame::Close.encode_to_bytes() {
             let _ = p.send.send_encoded(&bytes).await;
@@ -904,12 +1245,21 @@ pub async fn start_clipboard_sync(
         .await
         .map_err(err_str)?;
     let (send, mut recv) = stream.into_split();
-    *state.active_clipboard.lock().await = Some(ActiveClipboardSync { send, next_seq: 1 });
+    state.active_clipboard.lock().await.insert(
+        win_label.clone(),
+        ActiveClipboardSync {
+            send,
+            next_seq: 1,
+            gen_id,
+        },
+    );
 
-    // Seed hash with current local clipboard so opening a session does not push stale local text unless changed,
-    // or push current local text on focus/change.
-    if let Some(initial) = crate::win32::read_clipboard_text() {
-        let hash = *blake3::hash(initial.as_bytes()).as_bytes();
+    // Seed hash with current local clipboard so opening a session does not push stale local data unless changed.
+    if let Ok(Some(initial)) = read_clipboard_content() {
+        let hash = match &initial {
+            ClipboardContent::Text(text) => *blake3::hash(text.as_bytes()).as_bytes(),
+            ClipboardContent::Image { png_bytes, .. } => *blake3::hash(png_bytes).as_bytes(),
+        };
         *state
             .last_remote_clip_hash
             .lock()
@@ -917,6 +1267,7 @@ pub async fn start_clipboard_sync(
     }
 
     let app_ev = app.clone();
+    let ev_label = win_label.clone();
     tokio::spawn(async move {
         while let Ok(Some(raw)) = recv.recv_raw().await {
             let Ok(frame) = ClipboardFrame::from_raw(raw) else {
@@ -930,11 +1281,47 @@ pub async fn start_clipboard_sync(
                         .last_remote_clip_hash
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hash);
-                    if let Err(err) = crate::win32::write_clipboard_text(&item.utf8_text) {
+                    if let Err(err) = write_clipboard_text(&item.utf8_text) {
                         tracing::warn!(error = %err, "failed to write remote clipboard text");
-                        let _ = app_ev.emit("clipboard-error", err);
+                        let _ = app_ev.emit_to(&ev_label, "clipboard-error", err.to_string());
                     } else {
-                        let _ = app_ev.emit("clipboard-text", item.utf8_text);
+                        let _ = app_ev.emit_to(&ev_label, "clipboard-text", item.utf8_text);
+                    }
+                }
+                ClipboardFrame::Image(img) => {
+                    if img.png_bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+                        continue;
+                    }
+                    let gui_state = app_ev.state::<GuiState>();
+                    let hash = *blake3::hash(&img.png_bytes).as_bytes();
+                    *gui_state
+                        .last_remote_clip_hash
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hash);
+                    let byte_len = img.png_bytes.len();
+                    match write_clipboard_image_png(&img.png_bytes) {
+                        Ok(maybe_canonical_hash) => {
+                            if let Some(canonical_hash) = maybe_canonical_hash {
+                                *gui_state
+                                    .last_remote_clip_hash
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                    Some(canonical_hash);
+                            }
+                            let _ = app_ev.emit_to(
+                                &ev_label,
+                                "clipboard-image",
+                                serde_json::json!({
+                                    "width": img.width,
+                                    "height": img.height,
+                                    "bytes": byte_len,
+                                }),
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "failed to write remote clipboard image");
+                            let _ = app_ev.emit_to(&ev_label, "clipboard-error", err.to_string());
+                        }
                     }
                 }
                 ClipboardFrame::Close => break,
@@ -943,29 +1330,52 @@ pub async fn start_clipboard_sync(
     });
 
     let app_poll = app.clone();
+    let poll_label = win_label;
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_millis(250));
-        let mut last_seq = crate::win32::clipboard_sequence_number();
+        let mut last_seq = clipboard_sequence_number();
         loop {
             interval.tick().await;
             let gui_state = app_poll.state::<GuiState>();
-            if gui_state
-                .clipboard_gen
-                .load(std::sync::atomic::Ordering::SeqCst)
-                != gen_id
-            {
+            let is_current = gui_state
+                .active_clipboard
+                .lock()
+                .await
+                .get(&poll_label)
+                .is_some_and(|c| c.gen_id == gen_id);
+            if !is_current {
                 break;
             }
-            let cur_seq = crate::win32::clipboard_sequence_number();
+            let cur_seq = clipboard_sequence_number();
             if cur_seq == last_seq {
                 continue;
             }
             last_seq = cur_seq;
-            if let Some(text) = crate::win32::read_clipboard_text()
-                && let Err(err) = send_clipboard_text_inner(&gui_state, text).await
-            {
-                tracing::warn!(error = %err, "failed to send local clipboard text");
-                let _ = app_poll.emit("clipboard-error", err);
+            match read_clipboard_content() {
+                Ok(Some(ClipboardContent::Text(text))) => {
+                    if let Err(err) = send_clipboard_text_inner(&gui_state, &poll_label, text).await
+                    {
+                        tracing::warn!(error = %err, "failed to send local clipboard text");
+                        let _ = app_poll.emit_to(&poll_label, "clipboard-error", err);
+                    }
+                }
+                Ok(Some(ClipboardContent::Image {
+                    width,
+                    height,
+                    png_bytes,
+                })) => {
+                    if let Err(err) =
+                        send_clipboard_image_inner(&gui_state, &poll_label, width, height, png_bytes)
+                            .await
+                    {
+                        tracing::warn!(error = %err, "failed to send local clipboard image");
+                        let _ = app_poll.emit_to(&poll_label, "clipboard-error", err);
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::debug!(error = %err, "local clipboard read skipped");
+                }
             }
         }
     });
@@ -973,8 +1383,12 @@ pub async fn start_clipboard_sync(
 }
 
 #[tauri::command]
-pub async fn send_clipboard_text(state: State<'_, GuiState>, text: String) -> Result<(), String> {
-    send_clipboard_text_inner(&state, text).await
+pub async fn send_clipboard_text(
+    window: tauri::Window,
+    state: State<'_, GuiState>,
+    text: String,
+) -> Result<(), String> {
+    send_clipboard_text_inner(&state, window.label(), text).await
 }
 
 #[derive(Debug, Serialize)]
@@ -998,11 +1412,13 @@ pub struct AudioPacketPayload {
 #[tauri::command]
 pub async fn start_audio_session(
     app: AppHandle,
+    window: tauri::Window,
     state: State<'_, GuiState>,
     target_host: String,
     transport: Option<String>,
 ) -> Result<StartedAudioDto, String> {
-    stop_audio_session_inner(&state).await;
+    let win_label = window.label().to_owned();
+    stop_audio_session_inner(&state, &win_label).await;
     let client = state.ensure_daemon().await?;
     let req_transport = match transport.as_deref() {
         Some("datagram") => AudioTransport::Datagram,
@@ -1055,9 +1471,10 @@ pub async fn start_audio_session(
 
     let (mut send, mut recv) = stream.into_split();
     let (tx, mut rx) = mpsc::channel::<AudioFrame>(16);
-    *state.active_audio.lock().await = Some(tx);
+    state.active_audio.lock().await.insert(win_label.clone(), tx);
 
     let app_ev = app.clone();
+    let ev_label = win_label;
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -1083,7 +1500,8 @@ pub async fn start_audio_session(
                             };
                             match frame {
                                 AudioFrame::Packet(pkt) => {
-                                    let _ = app_ev.emit(
+                                    let _ = app_ev.emit_to(
+                                        &ev_label,
                                         "audio-packet",
                                         AudioPacketPayload {
                                             pts_us: pkt.pts_us,
@@ -1114,8 +1532,8 @@ pub async fn start_audio_session(
     })
 }
 
-async fn stop_audio_session_inner(state: &GuiState) {
-    if let Some(tx) = state.active_audio.lock().await.take() {
+async fn stop_audio_session_inner(state: &GuiState, win_label: &str) {
+    if let Some(tx) = state.active_audio.lock().await.remove(win_label) {
         let _ = tx
             .send(AudioFrame::Stop(AudioStop {
                 reason: "client stopped audio".to_owned(),
@@ -1125,14 +1543,21 @@ async fn stop_audio_session_inner(state: &GuiState) {
 }
 
 #[tauri::command]
-pub async fn stop_audio_session(state: State<'_, GuiState>) -> Result<(), String> {
-    stop_audio_session_inner(&state).await;
+pub async fn stop_audio_session(
+    window: tauri::Window,
+    state: State<'_, GuiState>,
+) -> Result<(), String> {
+    stop_audio_session_inner(&state, window.label()).await;
     Ok(())
 }
 
 #[tauri::command]
-pub async fn set_audio_muted(state: State<'_, GuiState>, muted: bool) -> Result<(), String> {
-    let tx = state.active_audio.lock().await.clone();
+pub async fn set_audio_muted(
+    window: tauri::Window,
+    state: State<'_, GuiState>,
+    muted: bool,
+) -> Result<(), String> {
+    let tx = state.active_audio.lock().await.get(window.label()).cloned();
     if let Some(tx) = tx {
         tx.send(AudioFrame::Mute(AudioMute { muted }))
             .await
@@ -1420,9 +1845,25 @@ pub async fn list_local_dir(path: Option<String>) -> Result<LocalDirDto, String>
     let mut entries = Vec::new();
     let rd = std::fs::read_dir(&canon).map_err(err_str)?;
     for item in rd.flatten() {
-        let meta = item.metadata();
+        let meta = std::fs::symlink_metadata(item.path());
         let (is_dir, is_symlink, size) = match meta {
-            Ok(m) => (m.is_dir(), m.file_type().is_symlink(), m.len()),
+            Ok(m) => {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    const DIRECTORY: u32 = 0x10;
+                    const REPARSE_POINT: u32 = 0x400;
+                    let attrs = m.file_attributes();
+                    let dir = m.is_dir() || (attrs & DIRECTORY) != 0;
+                    let link = m.file_type().is_symlink() || (attrs & REPARSE_POINT) != 0;
+                    (dir, link, if dir { 0 } else { m.len() })
+                }
+                #[cfg(not(windows))]
+                {
+                    let dir = m.is_dir();
+                    (dir, m.file_type().is_symlink(), if dir { 0 } else { m.len() })
+                }
+            }
             Err(_) => (false, false, 0),
         };
         entries.push(FsEntryDto {
@@ -1730,25 +2171,47 @@ fn fit_session_window_size(mon_log_w: f64, mon_log_h: f64, aspect_w: f64, aspect
 }
 
 #[tauri::command]
-pub async fn open_session_window(app: AppHandle, host: String) -> Result<(), String> {
-    if let Some(win) = app.get_webview_window("session") {
+pub async fn open_session_window(
+    app: AppHandle,
+    state: State<'_, GuiState>,
+    host: String,
+    new_window: Option<bool>,
+    source_id: Option<String>,
+) -> Result<(), String> {
+    let is_new = new_window.unwrap_or(false);
+    if !is_new && let Some(win) = app.get_webview_window("session") {
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
         let _ = app.emit_to("session", "session-open-host", host);
         return Ok(());
     }
-    let encoded: String = host
-        .bytes()
-        .map(|b| {
-            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
-                (b as char).to_string()
-            } else {
-                format!("%{b:02X}")
-            }
-        })
-        .collect();
-    let url = format!("index.html?window=session&host={encoded}");
+    let encode_q = |raw: &str| -> String {
+        raw.bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+                    (b as char).to_string()
+                } else {
+                    format!("%{b:02X}")
+                }
+            })
+            .collect()
+    };
+    let mut url = format!("index.html?window=session&host={}", encode_q(&host));
+    if let Some(src) = source_id.as_deref().filter(|s| !s.is_empty()) {
+        url.push_str("&source=");
+        url.push_str(&encode_q(src));
+    }
+    let label = if is_new {
+        state.next_session_window_label()
+    } else {
+        "session".to_owned()
+    };
+    let title = if let Some(src) = source_id.as_deref().filter(|s| !s.is_empty()) {
+        format!("natmux — {host} ({src})")
+    } else {
+        format!("natmux — {host}")
+    };
     let (mut win_w, mut win_h) = (984.0_f64, 680.0_f64);
     if let Ok(Some(mon)) = app.primary_monitor() {
         let scale = mon.scale_factor().max(1.0);
@@ -1757,8 +2220,8 @@ pub async fn open_session_window(app: AppHandle, host: String) -> Result<(), Str
         (win_w, win_h) = fit_session_window_size(log_w, log_h, 16.0, 9.0);
     }
     let mut builder =
-        tauri::WebviewWindowBuilder::new(&app, "session", tauri::WebviewUrl::App(url.into()))
-            .title("natmux — Сесія")
+        tauri::WebviewWindowBuilder::new(&app, &label, tauri::WebviewUrl::App(url.into()))
+            .title(&title)
             .inner_size(win_w, win_h)
             .min_inner_size(720.0, 460.0)
             .center();
@@ -1773,19 +2236,17 @@ pub async fn open_session_window(app: AppHandle, host: String) -> Result<(), Str
 #[tauri::command]
 pub async fn fit_session_window_aspect(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     width: u32,
     height: u32,
 ) -> Result<(), String> {
     if width == 0 || height == 0 {
         return Ok(());
     }
-    let Some(win) = app.get_webview_window("session") else {
-        return Ok(());
-    };
-    if win.is_maximized().unwrap_or(false) || win.is_fullscreen().unwrap_or(false) {
+    if window.is_maximized().unwrap_or(false) || window.is_fullscreen().unwrap_or(false) {
         return Ok(());
     }
-    let mon = win
+    let mon = window
         .current_monitor()
         .ok()
         .flatten()
@@ -1795,7 +2256,7 @@ pub async fn fit_session_window_aspect(
         let log_w = mon.size().width as f64 / scale;
         let log_h = mon.size().height as f64 / scale;
         let (win_w, win_h) = fit_session_window_size(log_w, log_h, width as f64, height as f64);
-        let _ = win.set_size(tauri::LogicalSize::new(win_w, win_h));
+        let _ = window.set_size(tauri::LogicalSize::new(win_w, win_h));
     }
     Ok(())
 }
@@ -1828,11 +2289,19 @@ pub async fn host_pair_ticket(
     state: State<'_, GuiState>,
     role: String,
     ttl_secs: Option<u64>,
+    ephemeral: Option<bool>,
+    session_ttl_secs: Option<u64>,
 ) -> Result<HostTicketDto, String> {
     let parsed: Role = role.parse().map_err(err_str)?;
-    let resp = host_pair(&state.paths, parsed, ttl_secs)
-        .await
-        .map_err(err_str)?;
+    let resp = natmux_host::host_pair_with_options(
+        &state.paths,
+        parsed,
+        ttl_secs,
+        ephemeral.unwrap_or(false),
+        session_ttl_secs,
+    )
+    .await
+    .map_err(err_str)?;
     Ok(HostTicketDto {
         ticket: resp.ticket,
         expires_at_unix_secs: resp.expires_at_unix_secs,
@@ -2004,10 +2473,11 @@ pub async fn upgrade_host(
     state: State<'_, GuiState>,
     host: String,
     binary_path: Option<String>,
+    force: Option<bool>,
 ) -> Result<UpgradeHostResult, String> {
     let client = state.ensure_daemon().await?;
     let resp = client
-        .upgrade_host(&host, binary_path, true, 60, false)
+        .upgrade_host(&host, binary_path, true, 60, force.unwrap_or(false))
         .await
         .map_err(err_str)?;
     Ok(UpgradeHostResult {
@@ -2036,10 +2506,17 @@ pub async fn probe_virtual_display() -> Result<VirtualDisplayStatusDto, String> 
 }
 
 #[tauri::command]
-pub async fn install_virtual_display_driver() -> Result<VirtualDisplayStatusDto, String> {
-    let cap = tokio::task::spawn_blocking(
-        natmux_host::screen::virtual_display::install_virtual_display_driver,
-    )
+pub async fn install_virtual_display_driver(
+    app: AppHandle,
+) -> Result<VirtualDisplayStatusDto, String> {
+    let app_ev = app.clone();
+    let cap = tokio::task::spawn_blocking(move || {
+        natmux_host::screen::virtual_display::install_virtual_display_driver_with_progress(
+            |progress| {
+                let _ = app_ev.emit("vdd-install-progress", progress);
+            },
+        )
+    })
     .await
     .map_err(err_str)??;
     Ok(VirtualDisplayStatusDto {
@@ -2047,6 +2524,28 @@ pub async fn install_virtual_display_driver() -> Result<VirtualDisplayStatusDto,
         available: cap.available,
         driver_name: cap.driver_name,
     })
+}
+
+#[tauri::command]
+pub async fn uninstall_virtual_display_driver() -> Result<String, String> {
+    tokio::task::spawn_blocking(
+        natmux_host::screen::virtual_display::uninstall_virtual_display_driver,
+    )
+    .await
+    .map_err(err_str)?
+}
+
+#[tauri::command]
+pub async fn remove_remote_virtual_display(
+    state: State<'_, GuiState>,
+    target_host: String,
+    monitor_name: String,
+) -> Result<(), String> {
+    let client = state.ensure_daemon().await?;
+    client
+        .remove_virtual_display(&target_host, &monitor_name)
+        .await
+        .map_err(err_str)
 }
 
 #[tauri::command]
@@ -2104,4 +2603,142 @@ pub async fn install_remote_virtual_display(
         });
     }
     Ok(out.trim().to_owned())
+}
+
+#[derive(Debug, Serialize)]
+pub struct SupportInviteDto {
+    pub operator_id: String,
+    pub role: String,
+    pub label: String,
+    pub session_ttl_secs: Option<u64>,
+    pub invite_token: String,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct SupportStatusDto {
+    pub active: bool,
+    pub label: String,
+    pub operator_id: String,
+    pub role: String,
+    pub session_ttl_secs: Option<u64>,
+}
+
+#[tauri::command]
+pub async fn inspect_support_code(
+    code_or_invite: String,
+    rendezvous_url: Option<String>,
+) -> Result<SupportInviteDto, String> {
+    let raw = code_or_invite.trim();
+    if raw.is_empty() {
+        return Err("Support code or invite token is empty".to_owned());
+    }
+    let invite_token = if natmux_net::is_short_code(raw) {
+        let rv = rendezvous_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Short code requires a rendezvous server URL".to_owned())?;
+        let bytes = natmux_net::rendezvous_get(rv, raw, true)
+            .await
+            .map_err(err_str)?;
+        String::from_utf8(bytes)
+            .map_err(|_| "Rendezvous returned invalid UTF-8 invite".to_owned())?
+    } else {
+        raw.to_owned()
+    };
+    let invite = natmux_net::SupportInvite::decode(&invite_token).map_err(err_str)?;
+    Ok(SupportInviteDto {
+        operator_id: invite.operator_endpoint_id.to_string(),
+        role: invite.role.as_str().to_owned(),
+        label: invite.label,
+        session_ttl_secs: invite.session_ttl_secs,
+        invite_token,
+    })
+}
+
+#[tauri::command]
+pub async fn join_support_session(
+    app: AppHandle,
+    state: State<'_, GuiState>,
+    code_or_invite: String,
+    rendezvous_url: Option<String>,
+) -> Result<SupportStatusDto, String> {
+    stop_support_session_inner(&state).await;
+    let raw = code_or_invite.trim();
+    let invite_token = if natmux_net::is_short_code(raw) {
+        let rv = rendezvous_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Short code requires a rendezvous server URL".to_owned())?;
+        let bytes = natmux_net::rendezvous_get(rv, raw, false)
+            .await
+            .map_err(err_str)?;
+        String::from_utf8(bytes)
+            .map_err(|_| "Rendezvous returned invalid UTF-8 invite".to_owned())?
+    } else {
+        raw.to_owned()
+    };
+    let invite = natmux_net::SupportInvite::decode(&invite_token).map_err(err_str)?;
+    let status = SupportStatusDto {
+        active: true,
+        label: invite.label.clone(),
+        operator_id: invite.operator_endpoint_id.to_string(),
+        role: invite.role.as_str().to_owned(),
+        session_ttl_secs: invite.session_ttl_secs,
+    };
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    *state.active_support.lock().await = Some(crate::state::ActiveSupportSession {
+        shutdown_tx: shutdown_tx.clone(),
+        label: status.label.clone(),
+        operator_id: status.operator_id.clone(),
+        role: status.role.clone(),
+        session_ttl_secs: status.session_ttl_secs,
+    });
+    let paths = state.paths.clone();
+    let app_handle = app.clone();
+    tokio::spawn(async move {
+        let res = natmux_host::run_reverse_support(&paths, &invite, false, shutdown_rx).await;
+        let gui_state = app_handle.state::<GuiState>();
+        let mut guard = gui_state.active_support.lock().await;
+        if guard
+            .as_ref()
+            .is_some_and(|s| s.shutdown_tx.same_channel(&shutdown_tx))
+        {
+            *guard = None;
+        }
+        drop(guard);
+        let reason = match res {
+            Ok(()) => "closed".to_owned(),
+            Err(e) => e.to_string(),
+        };
+        let _ = app_handle.emit("support-session-ended", reason);
+    });
+    Ok(status)
+}
+
+pub(crate) async fn stop_support_session_inner(state: &GuiState) {
+    if let Some(session) = state.active_support.lock().await.take() {
+        let _ = session.shutdown_tx.send(true);
+    }
+}
+
+#[tauri::command]
+pub async fn stop_support_session(state: State<'_, GuiState>) -> Result<(), String> {
+    stop_support_session_inner(&state).await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn support_session_status(
+    state: State<'_, GuiState>,
+) -> Result<Option<SupportStatusDto>, String> {
+    let guard = state.active_support.lock().await;
+    Ok(guard.as_ref().map(|s| SupportStatusDto {
+        active: true,
+        label: s.label.clone(),
+        operator_id: s.operator_id.clone(),
+        role: s.role.clone(),
+        session_ttl_secs: s.session_ttl_secs,
+    }))
 }

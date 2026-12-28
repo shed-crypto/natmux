@@ -8,10 +8,9 @@ use bytes::Bytes;
 use natmux_host::{
     ApplyUpgradeArgs, AutostartSpec, AutostartTarget, HostRuntime, LocalAttachedPtyStream,
     default_service_config_dir, disable_autostart, enable_autostart, host_attach_pty,
-    host_clear_password, host_pair, host_peers_list, host_pending_confirmations,
-    host_respond_confirmation, host_revoke_peer, host_set_password, host_set_peer_role, host_stop,
-    install_service, query_service_status, run_apply_upgrade, run_service_main, spawn_background,
-    uninstall_service,
+    host_clear_password, host_peers_list, host_pending_confirmations, host_respond_confirmation,
+    host_revoke_peer, host_set_password, host_set_peer_role, host_stop, install_service,
+    query_service_status, run_apply_upgrade, run_service_main, spawn_background, uninstall_service,
 };
 use natmux_net::{EndpointConfig, init_host_state, parse_duration, render_qr_compact};
 use natmux_proto::constants::{MAX_PTY_FRAME, PAIR_TTL_SECS};
@@ -365,7 +364,27 @@ async fn pair_host(ctx: &Context, args: HostPairArgs) -> Result<(), CliError> {
         None => PAIR_TTL_SECS,
     };
 
-    let response = host_pair(&ctx.paths, args.role.into(), Some(ttl_secs)).await?;
+    let session_ttl_secs = match args.session_ttl.as_deref() {
+        Some(raw) => {
+            let secs = parse_duration(raw)?.as_secs();
+            if secs == 0 {
+                return Err(CliError::InvalidArgument(
+                    "session ttl must be at least one second".to_owned(),
+                ));
+            }
+            Some(secs)
+        }
+        None => None,
+    };
+
+    let response = natmux_host::host_pair_with_options(
+        &ctx.paths,
+        args.role.into(),
+        Some(ttl_secs),
+        args.ephemeral,
+        session_ttl_secs,
+    )
+    .await?;
     let text = if args.no_qr {
         format!(
             "{}\nRole: {} (single use, expires in {ttl_secs}s)\nPair on the client with: natmux pair {}",
@@ -453,6 +472,11 @@ async fn set_password_host(ctx: &Context, args: HostSetPasswordArgs) -> Result<(
         Some(pw) if !pw.is_empty() => pw,
         _ => read_password_prompt("New host password: ")?,
     };
+    if password.chars().count() < 8 {
+        return Err(CliError::InvalidArgument(
+            "host password must be at least 8 characters".to_owned(),
+        ));
+    }
     let message = host_set_password(&ctx.paths, &password, args.role.into()).await?;
     emit(
         ctx.format,

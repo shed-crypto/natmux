@@ -192,6 +192,10 @@ export function TerminalTabs({ targetHost }: Props) {
     await refreshSessions();
   };
 
+  const attachableSessions = detached.filter(
+    (s) => !tabs.some((t) => t.sessionId === s.session_id),
+  );
+
   return (
     <>
       <div className="row card">
@@ -214,9 +218,9 @@ export function TerminalTabs({ targetHost }: Props) {
           {tr("term.showOnHost")}
         </label>
         <button className="btn" onClick={() => void refreshSessions()}>
-          {tr("term.refreshSessions", { count: detached.length })}
+          {tr("term.refreshSessions", { count: attachableSessions.length })}
         </button>
-        {detached.map((s) => (
+        {attachableSessions.map((s) => (
           <button key={s.session_id} className="btn" onClick={() => void openTab(s.session_id)}>
             {tr("term.attachSession", { id: s.session_id, profile: s.profile })}
           </button>

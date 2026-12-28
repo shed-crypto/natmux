@@ -12,6 +12,18 @@ pub const TICKET_PREFIX: &str = "natmux1";
 /// Human-readable prefix for exported personal account master tokens.
 pub const ACCOUNT_TOKEN_PREFIX: &str = "natmux-acc1";
 
+/// Human-readable prefix for serialized reverse support invite tokens.
+pub const SUPPORT_INVITE_PREFIX: &str = "natmux-sup1";
+
+/// Default lifetime in seconds for an unredeemed reverse support offer (2 hours).
+pub const DEFAULT_SUPPORT_OFFER_TTL_SECS: u64 = 7200;
+
+/// Default maximum session duration in seconds for a reverse support session (1 hour).
+pub const DEFAULT_SUPPORT_SESSION_TTL_SECS: u64 = 3600;
+
+/// Length in bytes of the opaque support offer routing tag derived from `offer_secret`.
+pub const SUPPORT_OFFER_TAG_LEN: usize = 16;
+
 /// Default UDP port on which `natmux host` listens for direct QUIC connections.
 pub const DEFAULT_LISTEN_PORT: u16 = 47800;
 
@@ -123,8 +135,14 @@ pub const MAX_SCREEN_FRAME: usize = 16 * 1024 * 1024;
 /// Maximum UTF-8 clipboard text payload size in bytes (1 MiB).
 pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 1024 * 1024;
 
-/// Maximum payload size in bytes for `Clipboard` frames (1 MiB text + envelope overhead).
-pub const MAX_CLIPBOARD_FRAME: usize = MAX_CLIPBOARD_TEXT_BYTES + 4096;
+/// Maximum PNG clipboard image payload size in bytes (8 MiB).
+pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum payload size in bytes for `Clipboard` frames (8 MiB image + envelope overhead).
+pub const MAX_CLIPBOARD_FRAME: usize = MAX_CLIPBOARD_IMAGE_BYTES + 4096;
+
+/// Maximum UTF-8 payload size in bytes for a single `TextInput` ("paste as keystrokes") frame (16 KiB).
+pub const MAX_TEXT_INPUT_BYTES: usize = 16 * 1024;
 
 /// Maximum bytes returned by a single MCP `read_file` call (256 KiB).
 pub const MCP_MAX_READ_BYTES: usize = 256 * 1024;

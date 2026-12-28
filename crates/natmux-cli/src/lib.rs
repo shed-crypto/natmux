@@ -44,5 +44,7 @@ async fn dispatch(cli: Cli, format: OutputFormat) -> Result<i32, CliError> {
         Commands::Ls(args) => commands::fs::ls(&ctx, args).await,
         Commands::Mcp(args) => commands::mcp::run(&ctx, args).await,
         Commands::Upgrade(args) => commands::peers::upgrade(&ctx, args).await,
+        Commands::Support(args) => commands::support::run(&ctx, args).await,
+        Commands::Rendezvous(args) => commands::support::run_rendezvous(&ctx, args).await,
     }
 }

@@ -67,6 +67,16 @@ impl ClientError {
         Self::Io { context, source }
     }
 
+    /// Returns the error detail string without duplicating the `rejected (<code>): ` prefix
+    /// when re-emitting a [`Self::RemoteRejected`] error over local IPC.
+    #[must_use]
+    pub fn wire_message(&self) -> String {
+        match self {
+            Self::RemoteRejected { message, .. } => message.clone(),
+            other => other.to_string(),
+        }
+    }
+
     /// Maps this error to a canonical [`ErrorCode`] for local IPC responses.
     #[must_use]
     pub fn error_code(&self) -> ErrorCode {

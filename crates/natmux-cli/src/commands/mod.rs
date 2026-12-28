@@ -9,3 +9,4 @@ pub mod mcp;
 pub mod peers;
 pub mod sessions;
 pub mod shell;
+pub mod support;

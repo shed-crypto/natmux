@@ -3,7 +3,14 @@ import QRCode from "qrcode";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
-import { api, type HostOverview, type HostTicket, type PtyOutputEvent } from "../api/tauri";
+import {
+  api,
+  type HostOverview,
+  type HostTicket,
+  type PtyOutputEvent,
+  type SupportInviteInfo,
+  type SupportSessionStatus,
+} from "../api/tauri";
 import { useI18n } from "../i18n";
 
 interface MirrorTab {
@@ -28,12 +35,23 @@ function decodeBase64Bytes(b64: string): Uint8Array {
   return bytes;
 }
 
-export function HostPanel() {
+export function HostPanel({
+  onSupportChanged,
+}: {
+  onSupportChanged?: (status: SupportSessionStatus | null) => void;
+} = {}) {
   const { t } = useI18n();
+  const [supportInput, setSupportInput] = useState("");
+  const [supportRvUrl, setSupportRvUrl] = useState("");
+  const [supportBusy, setSupportBusy] = useState(false);
+  const [supportError, setSupportError] = useState<string | null>(null);
+  const [pendingInvite, setPendingInvite] = useState<SupportInviteInfo | null>(null);
   const [overview, setOverview] = useState<HostOverview | null>(null);
   const [ticket, setTicket] = useState<HostTicket | null>(null);
   const [qrUrl, setQrUrl] = useState<string | null>(null);
   const [role, setRole] = useState("terminal");
+  const [ephemeral, setEphemeral] = useState(false);
+  const [sessionTtlMins, setSessionTtlMins] = useState(60);
   const [password, setPassword] = useState("");
   const [hostBusy, setHostBusy] = useState(false);
   const [vddStatus, setVddStatus] = useState<{
@@ -42,9 +60,71 @@ export function HostPanel() {
     driver_name: string | null;
   } | null>(null);
   const [vddInstalling, setVddInstalling] = useState(false);
+  const [vddUninstalling, setVddUninstalling] = useState(false);
+  const [vddProgress, setVddProgress] = useState<{
+    phase: string;
+    percent: number | null;
+    detail: string | null;
+  } | null>(null);
+  const [vddElapsedSec, setVddElapsedSec] = useState(0);
   const [msg, setMsg] = useState<string | null>(null);
   const [mirrorTabs, setMirrorTabs] = useState<MirrorTab[]>([]);
   const [activeSid, setActiveSid] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    void api.onVddInstallProgress((ev) => {
+      if (active) setVddProgress(ev);
+    }).then((fn) => {
+      if (active) unlisten = fn;
+      else fn();
+    });
+    return () => {
+      active = false;
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!vddInstalling) {
+      setVddElapsedSec(0);
+      return;
+    }
+    const id = window.setInterval(() => setVddElapsedSec((s) => s + 1), 1000);
+    return () => window.clearInterval(id);
+  }, [vddInstalling]);
+
+  const formatVddPhase = (p: { phase: string; percent: number | null; detail: string | null } | null) => {
+    if (!p) return t("host.vddInstallingMsg");
+    switch (p.phase) {
+      case "checking":
+        return t("host.vddPhaseChecking");
+      case "fetching_release":
+        return t("host.vddPhaseFetching");
+      case "downloading":
+        return t("host.vddPhaseDownloading", {
+          pct: p.percent !== null ? `${p.percent}%${p.detail ? ` (${p.detail})` : ""}` : "",
+        });
+      case "waiting_uac":
+        return t("host.vddPhaseWaitingUac");
+      case "installing":
+        return t("host.vddPhaseInstalling");
+      case "verifying":
+        return t("host.vddPhaseVerifying");
+      default:
+        return t("host.vddInstallingMsg");
+    }
+  };
+
+  const formatVddError = (err: unknown) => {
+    const raw = String(err);
+    if (raw.includes("UAC_CANCELLED:")) return t("host.vddErrorCancelled");
+    if (raw.includes("NETWORK_ERROR:")) return t("host.vddErrorNetwork");
+    if (raw.includes("RATE_LIMITED:")) return t("host.vddErrorRateLimit");
+    if (raw.includes("REBOOT_REQUIRED:")) return t("host.vddErrorReboot");
+    return t("host.vddInstallError", { err: raw });
+  };
 
   const afterSeqRef = useRef(0);
   const mirrorRef = useRef<MirrorTab[]>([]);
@@ -130,11 +210,154 @@ export function HostPanel() {
   }, [activeSid, mirrorTabs]);
 
   const mintTicket = async () => {
-    const t = await api.hostPairTicket(role);
+    const t = await api.hostPairTicket(
+      role,
+      undefined,
+      ephemeral,
+      ephemeral ? sessionTtlMins * 60 : undefined,
+    );
     setTicket(t);
     const dataUrl = await QRCode.toDataURL(t.ticket, { width: 180, margin: 1 });
     setQrUrl(dataUrl);
   };
+
+  const inspectSupport = async () => {
+    setSupportError(null);
+    setSupportBusy(true);
+    try {
+      const info = await api.inspectSupportCode(supportInput.trim(), supportRvUrl.trim() || undefined);
+      setPendingInvite(info);
+    } catch (e) {
+      setSupportError(String(e));
+    } finally {
+      setSupportBusy(false);
+    }
+  };
+
+  const confirmSupportJoin = async () => {
+    if (!pendingInvite) return;
+    setSupportError(null);
+    setSupportBusy(true);
+    try {
+      const status = await api.joinSupportSession(
+        supportInput.trim(),
+        supportRvUrl.trim() || undefined,
+      );
+      setPendingInvite(null);
+      setSupportInput("");
+      onSupportChanged?.(status);
+    } catch (e) {
+      setSupportError(String(e));
+    } finally {
+      setSupportBusy(false);
+    }
+  };
+
+  const supportCard = (
+    <>
+      <div className="card" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+        <strong style={{ fontSize: 12 }}>{t("support.title")}</strong>
+        <span style={{ fontSize: 11, color: "var(--muted)" }}>{t("support.hint")}</span>
+        <div className="row" style={{ flexWrap: "wrap", gap: 6 }}>
+          <input
+            className="input"
+            style={{ flex: 2, minWidth: 160 }}
+            placeholder={t("support.codePlaceholder")}
+            value={supportInput}
+            onChange={(e) => setSupportInput(e.target.value)}
+          />
+          <input
+            className="input"
+            style={{ flex: 1, minWidth: 160 }}
+            placeholder={t("support.rendezvousPlaceholder")}
+            value={supportRvUrl}
+            onChange={(e) => setSupportRvUrl(e.target.value)}
+          />
+          <button
+            className="btn primary"
+            disabled={!supportInput.trim() || supportBusy}
+            onClick={() => void inspectSupport()}
+          >
+            {supportBusy ? "..." : t("support.connectBtn")}
+          </button>
+        </div>
+        {supportError && (
+          <span style={{ fontSize: 11, color: "var(--danger, #e5534b)" }}>{supportError}</span>
+        )}
+      </div>
+
+      {pendingInvite && (
+        <div
+          style={{
+            position: "fixed",
+            inset: 0,
+            background: "rgba(0,0,0,0.6)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            zIndex: 999,
+          }}
+        >
+          <div
+            className="card"
+            style={{
+              maxWidth: 440,
+              width: "92%",
+              display: "flex",
+              flexDirection: "column",
+              gap: 10,
+              borderColor: "var(--warn)",
+            }}
+          >
+            <strong style={{ fontSize: 14 }}>{t("support.consentTitle")}</strong>
+            <div style={{ fontSize: 12, display: "flex", flexDirection: "column", gap: 4 }}>
+              <div>
+                <span style={{ color: "var(--muted)" }}>{t("support.consentLabel")}: </span>
+                <strong>{pendingInvite.label}</strong>
+              </div>
+              <div>
+                <span style={{ color: "var(--muted)" }}>{t("support.consentOperator")}: </span>
+                <span style={{ fontFamily: "monospace", wordBreak: "break-all" }}>
+                  {pendingInvite.operator_id}
+                </span>
+              </div>
+              <div>
+                <span style={{ color: "var(--muted)" }}>{t("support.consentRole")}: </span>
+                <span className="badge warn">{pendingInvite.role}</span>
+              </div>
+              <div>
+                <span style={{ color: "var(--muted)" }}>{t("support.consentTtl")}: </span>
+                <span>
+                  {pendingInvite.session_ttl_secs
+                    ? `${Math.round(pendingInvite.session_ttl_secs / 60)} min`
+                    : t("support.consentUntilClosed")}
+                </span>
+              </div>
+            </div>
+            <div className="badge warn" style={{ fontSize: 11 }}>
+              {t("support.consentTemporary")}
+            </div>
+            <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
+              <button
+                className="btn"
+                disabled={supportBusy}
+                onClick={() => setPendingInvite(null)}
+              >
+                {t("support.cancelBtn")}
+              </button>
+              <button
+                className="btn primary"
+                disabled={supportBusy}
+                onClick={() => void confirmSupportJoin()}
+              >
+                {supportBusy ? "..." : t("support.allowBtn")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
 
   if (!overview?.running) {
     return (
@@ -179,12 +402,14 @@ export function HostPanel() {
             {t("host.autostartOs")}
           </label>
         </div>
+        <div style={{ width: "100%", maxWidth: 620, marginTop: 12 }}>{supportCard}</div>
       </div>
     );
   }
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 10, flex: 1, minHeight: 0 }}>
+      {supportCard}
       <div className="row card" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
         <div className="row" style={{ gap: 8 }}>
           <span className="badge ok">{t("host.active")}</span>
@@ -235,47 +460,145 @@ export function HostPanel() {
         </div>
       </div>
       {vddStatus?.supported && (
-        <div className="row card" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
-          <div className="row" style={{ gap: 8 }}>
-            <span style={{ fontSize: 12, fontWeight: 500 }}>{t("host.vddLabel")}</span>
+        <div className="card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+            <div className="row" style={{ gap: 8 }}>
+              <span style={{ fontSize: 12, fontWeight: 500 }}>{t("host.vddLabel")}</span>
+              {vddStatus.available ? (
+                <span className="badge ok">
+                  {t("host.vddInstalled", { driver: vddStatus.driver_name ?? "Parsec VDD" })}
+                </span>
+              ) : (
+                <span className="badge">{t("host.vddNotInstalled")}</span>
+              )}
+            </div>
             {vddStatus.available ? (
-              <span className="badge ok">
-                {t("host.vddInstalled", { driver: vddStatus.driver_name ?? "Parsec VDD" })}
-              </span>
+              <button
+                className="btn danger"
+                disabled={vddUninstalling}
+                onClick={async () => {
+                  if (!window.confirm(t("host.vddUninstallConfirm"))) return;
+                  setVddUninstalling(true);
+                  try {
+                    const out = await api.uninstallVirtualDisplayDriver();
+                    const probe = await api.probeVirtualDisplay();
+                    setVddStatus(probe);
+                    setMsg(out);
+                  } catch (e) {
+                    setMsg(formatVddError(e));
+                  } finally {
+                    setVddUninstalling(false);
+                  }
+                }}
+              >
+                {vddUninstalling ? t("host.vddUninstallingBtn") : t("host.vddUninstallBtn")}
+              </button>
             ) : (
-              <span className="badge">{t("host.vddNotInstalled")}</span>
+              <button
+                className="btn primary"
+                disabled={vddInstalling}
+                onClick={async () => {
+                  setVddInstalling(true);
+                  setVddProgress({ phase: "checking", percent: null, detail: null });
+                  setMsg(t("host.vddInstallingMsg"));
+                  try {
+                    const res = await api.installVirtualDisplayDriver();
+                    setVddStatus(res);
+                    setMsg(t("host.vddInstalledMsg"));
+                  } catch (e) {
+                    setMsg(formatVddError(e));
+                  } finally {
+                    setVddInstalling(false);
+                    setVddProgress(null);
+                  }
+                }}
+              >
+                {vddInstalling ? t("host.vddInstallingBtn") : t("host.vddInstallBtn")}
+              </button>
             )}
           </div>
-          {!vddStatus.available && (
-            <button
-              className="btn primary"
-              disabled={vddInstalling}
-              onClick={async () => {
-                setVddInstalling(true);
-                setMsg(t("host.vddInstallingMsg"));
-                try {
-                  const res = await api.installVirtualDisplayDriver();
-                  setVddStatus(res);
-                  setMsg(t("host.vddInstalledMsg"));
-                } catch (e) {
-                  setMsg(t("host.vddInstallError", { err: String(e) }));
-                } finally {
-                  setVddInstalling(false);
-                }
-              }}
-            >
-              {vddInstalling ? t("host.vddInstallingBtn") : t("host.vddInstallBtn")}
-            </button>
+          {vddInstalling && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              <div className="row" style={{ justifyContent: "space-between", fontSize: 12 }}>
+                <span>{formatVddPhase(vddProgress)}</span>
+                <span style={{ opacity: 0.7 }}>{vddElapsedSec}s</span>
+              </div>
+              <div
+                style={{
+                  height: 6,
+                  borderRadius: 999,
+                  background: "rgba(148, 163, 184, 0.25)",
+                  overflow: "hidden",
+                }}
+              >
+                <div
+                  style={{
+                    height: "100%",
+                    width: `${
+                      vddProgress?.percent !== null && vddProgress?.percent !== undefined
+                        ? vddProgress.percent
+                        : vddProgress?.phase === "verifying"
+                          ? 95
+                          : vddProgress?.phase === "installing"
+                            ? 80
+                            : vddProgress?.phase === "waiting_uac"
+                              ? 65
+                              : vddProgress?.phase === "fetching_release"
+                                ? 15
+                                : 5
+                    }%`,
+                    background:
+                      vddProgress?.phase === "waiting_uac" ? "#f59e0b" : "var(--accent, #3b82f6)",
+                    transition: "width 0.25s ease",
+                  }}
+                />
+              </div>
+              {vddProgress?.phase === "waiting_uac" && (
+                <div
+                  style={{
+                    fontSize: 12,
+                    padding: "6px 10px",
+                    borderRadius: 6,
+                    background: "rgba(245, 158, 11, 0.14)",
+                    border: "1px solid rgba(245, 158, 11, 0.4)",
+                    color: "#fbbf24",
+                  }}
+                >
+                  {t("host.vddUacHint")}
+                </div>
+              )}
+            </div>
           )}
         </div>
       )}
-      <div className="row card">
+      <div className="row card" style={{ flexWrap: "wrap", gap: 8 }}>
         <select className="select" value={role} onChange={(e) => setRole(e.target.value)}>
-          <option value="view">view</option>
+          <option value="viewer">viewer</option>
+          <option value="diagnostic">{t("host.roleDiagnostic")}</option>
           <option value="terminal">terminal</option>
-          <option value="admin">admin</option>
           <option value="agent">agent</option>
+          <option value="admin">admin</option>
         </select>
+        <label className="check" style={{ fontSize: 12 }}>
+          <input
+            type="checkbox"
+            checked={ephemeral}
+            onChange={(e) => setEphemeral(e.target.checked)}
+          />
+          {t("host.ephemeralSession")}
+        </label>
+        {ephemeral && (
+          <select
+            className="select"
+            value={sessionTtlMins}
+            title={t("host.sessionTtl")}
+            onChange={(e) => setSessionTtlMins(Number(e.target.value))}
+          >
+            <option value={30}>30m</option>
+            <option value={60}>60m</option>
+            <option value={120}>120m</option>
+          </select>
+        )}
         <button className="btn primary" onClick={() => void mintTicket()}>
           {t("host.createQrTicket")}
         </button>

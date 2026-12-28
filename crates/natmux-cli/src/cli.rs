@@ -61,6 +61,10 @@ pub enum Commands {
     Mcp(McpArgs),
     /// Remotely upgrade a paired admin host with automatic rollback on failure.
     Upgrade(UpgradeArgs),
+    /// Reverse support offers and temporary client-initiated support sessions.
+    Support(SupportArgs),
+    /// Self-hosted zero-knowledge HTTP rendezvous server for short support codes.
+    Rendezvous(RendezvousArgs),
 }
 
 /// Arguments for `natmux account`.
@@ -191,6 +195,14 @@ pub struct HostPairArgs {
     #[arg(long, value_name = "DURATION")]
     pub ttl: Option<String>,
 
+    /// Keep the paired client only in memory (never persist to `acl.toml`).
+    #[arg(long)]
+    pub ephemeral: bool,
+
+    /// Maximum session lifetime after pairing (e.g. `30m`, `2h`).
+    #[arg(long, value_name = "DURATION")]
+    pub session_ttl: Option<String>,
+
     /// Suppress QR code output and print only the pairing ticket string.
     #[arg(long)]
     pub no_qr: bool,
@@ -298,9 +310,12 @@ pub enum PeersCommand {
     SetAddr {
         /// Saved host alias.
         name: String,
-        /// Replacement relay URL (pass empty string to clear).
-        #[arg(long, value_name = "URL")]
+        /// Replacement relay URL.
+        #[arg(long, value_name = "URL", conflicts_with = "clear_relay")]
         relay: Option<String>,
+        /// Clear the stored relay URL hint so fresh DNS discovery is used.
+        #[arg(long, conflicts_with = "relay")]
+        clear_relay: bool,
         /// Direct socket address hint (`IP:port`); may be repeated.
         #[arg(long = "addr", value_name = "IP:PORT")]
         addrs: Vec<String>,
@@ -328,6 +343,10 @@ pub struct ForgetArgs {
 pub struct StatusArgs {
     /// Target saved host alias or endpoint ID.
     pub host: String,
+
+    /// Optional status check timeout (e.g. `5s`, `15s`).
+    #[arg(long, value_name = "DURATION")]
+    pub timeout: Option<String>,
 }
 
 /// Arguments for `natmux shell`.
@@ -354,6 +373,10 @@ pub struct ShellArgs {
 pub struct SessionsArgs {
     /// Target saved host alias or endpoint ID.
     pub host: String,
+
+    /// Terminate the specified remote PTY session ID instead of listing sessions.
+    #[arg(long, value_name = "SESSION_ID")]
+    pub kill: Option<String>,
 }
 
 /// Arguments for `natmux cp`.
@@ -432,6 +455,8 @@ pub enum RoleArg {
     Terminal,
     /// Non-interactive execution and scoped filesystem access (`exec`, `fs.*`).
     Agent,
+    /// Read-only support/diagnostics access (`exec`, `fs.read`, `screen.view`).
+    Diagnostic,
     /// Read-only screen viewing (`screen.view`).
     Viewer,
 }
@@ -442,6 +467,7 @@ impl From<RoleArg> for Role {
             RoleArg::Admin => Self::Admin,
             RoleArg::Terminal => Self::Terminal,
             RoleArg::Agent => Self::Agent,
+            RoleArg::Diagnostic => Self::Diagnostic,
             RoleArg::Viewer => Self::Viewer,
         }
     }
@@ -558,6 +584,105 @@ pub struct HostApplyUpgradeArgs {
     pub require_client_confirm: bool,
 }
 
+/// Arguments for `natmux support`.
+#[derive(Debug, Args)]
+pub struct SupportArgs {
+    /// Support action to perform.
+    #[command(subcommand)]
+    pub command: SupportCommand,
+}
+
+/// Subcommands under `natmux support`.
+#[derive(Debug, Subcommand)]
+pub enum SupportCommand {
+    /// Create a temporary reverse support offer and wait for a remote peer to join.
+    Offer(SupportOfferArgs),
+    /// Join a remote operator's temporary reverse support offer using a short code or invite token.
+    Join(SupportJoinArgs),
+}
+
+/// Arguments for `natmux support offer`.
+#[derive(Debug, Args)]
+pub struct SupportOfferArgs {
+    /// Authorization role requested for the temporary session.
+    #[arg(long, value_enum, default_value_t = RoleArg::Diagnostic)]
+    pub role: RoleArg,
+
+    /// Lifetime of the unredeemed offer (e.g. `2h`, `30m`).
+    #[arg(long, value_name = "DURATION")]
+    pub ttl: Option<String>,
+
+    /// Maximum connected session lifetime (e.g. `1h`, `30m`).
+    #[arg(long, value_name = "DURATION")]
+    pub session_ttl: Option<String>,
+
+    /// Human-readable label shown to the client in the consent prompt.
+    #[arg(long, default_value = "Support Session")]
+    pub label: String,
+
+    /// Optional temporary alias assigned once the peer connects.
+    #[arg(long)]
+    pub alias: Option<String>,
+
+    /// Omit direct socket addresses from the exported invite token.
+    #[arg(long)]
+    pub relay_only: bool,
+
+    /// Optional HTTP rendezvous server URL to publish the encrypted short code.
+    #[arg(long, env = "NATMUX_RENDEZVOUS_URL")]
+    pub rendezvous: Option<String>,
+
+    /// Print offer details and exit immediately without waiting for connection.
+    #[arg(long)]
+    pub no_wait: bool,
+
+    /// Use deterministic loopback-only networking when auto-starting the daemon.
+    #[arg(long, env = LOOPBACK_ENV, value_parser = BoolishValueParser::new())]
+    pub loopback: bool,
+}
+
+/// Arguments for `natmux support join`.
+#[derive(Debug, Args)]
+pub struct SupportJoinArgs {
+    /// Short numeric support code (`482-917`) or full `natmux-sup1...` invite token.
+    pub code_or_invite: String,
+
+    /// HTTP rendezvous server URL used to resolve short codes.
+    #[arg(long, env = "NATMUX_RENDEZVOUS_URL")]
+    pub rendezvous: Option<String>,
+
+    /// Skip the interactive consent confirmation prompt.
+    #[arg(long, short = 'y')]
+    pub yes: bool,
+
+    /// Use deterministic loopback-only networking (for isolated automated tests).
+    #[arg(long, env = LOOPBACK_ENV, value_parser = BoolishValueParser::new())]
+    pub loopback: bool,
+}
+
+/// Arguments for `natmux rendezvous`.
+#[derive(Debug, Args)]
+pub struct RendezvousArgs {
+    /// Rendezvous subcommand.
+    #[command(subcommand)]
+    pub command: RendezvousCommand,
+}
+
+/// Subcommands under `natmux rendezvous`.
+#[derive(Debug, Subcommand)]
+pub enum RendezvousCommand {
+    /// Run an in-memory zero-knowledge HTTP rendezvous server.
+    Serve(RendezvousServeArgs),
+}
+
+/// Arguments for `natmux rendezvous serve`.
+#[derive(Debug, Args)]
+pub struct RendezvousServeArgs {
+    /// Local socket address to bind the HTTP server on.
+    #[arg(long, default_value = "127.0.0.1:8787")]
+    pub listen: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -646,10 +771,17 @@ mod tests {
         .unwrap();
         match cli.command {
             Commands::Peers(PeersArgs {
-                command: Some(PeersCommand::SetAddr { name, relay, addrs }),
+                command:
+                    Some(PeersCommand::SetAddr {
+                        name,
+                        relay,
+                        clear_relay,
+                        addrs,
+                    }),
             }) => {
                 assert_eq!(name, "home-pc");
                 assert_eq!(relay.as_deref(), Some("https://relay.example.com"));
+                assert!(!clear_relay);
                 assert_eq!(addrs, vec!["192.168.1.42:47800", "10.0.0.5:47800"]);
             }
             other => panic!("unexpected parsed command: {other:?}"),
@@ -880,6 +1012,89 @@ mod tests {
             cli.command,
             Commands::Host(HostArgs {
                 command: HostCommand::Approve
+            })
+        ));
+    }
+
+    #[test]
+    fn parses_support_and_rendezvous_commands() {
+        let cli = Cli::try_parse_from([
+            "natmux",
+            "support",
+            "offer",
+            "--role",
+            "diagnostic",
+            "--ttl",
+            "2h",
+            "--relay-only",
+            "--label",
+            "Ticket #42",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Support(SupportArgs {
+                command: SupportCommand::Offer(offer),
+            }) => {
+                assert_eq!(offer.role, RoleArg::Diagnostic);
+                assert_eq!(offer.ttl.as_deref(), Some("2h"));
+                assert!(offer.relay_only);
+                assert_eq!(offer.label, "Ticket #42");
+            }
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "natmux",
+            "support",
+            "join",
+            "482-917",
+            "--rendezvous",
+            "http://127.0.0.1:8787",
+            "--yes",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Support(SupportArgs {
+                command: SupportCommand::Join(join),
+            }) => {
+                assert_eq!(join.code_or_invite, "482-917");
+                assert!(join.yes);
+                assert_eq!(join.rendezvous.as_deref(), Some("http://127.0.0.1:8787"));
+            }
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["natmux", "status", "home-pc", "--timeout", "5s"]).unwrap();
+        match cli.command {
+            Commands::Status(args) => {
+                assert_eq!(args.host, "home-pc");
+                assert_eq!(args.timeout.as_deref(), Some("5s"));
+            }
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
+
+        let cli =
+            Cli::try_parse_from(["natmux", "sessions", "home-pc", "--kill", "pty-1"]).unwrap();
+        match cli.command {
+            Commands::Sessions(args) => {
+                assert_eq!(args.host, "home-pc");
+                assert_eq!(args.kill.as_deref(), Some("pty-1"));
+            }
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "natmux",
+            "rendezvous",
+            "serve",
+            "--listen",
+            "127.0.0.1:9999",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Rendezvous(RendezvousArgs {
+                command: RendezvousCommand::Serve(_)
             })
         ));
     }

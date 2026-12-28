@@ -11,6 +11,9 @@ use tracing_subscriber::EnvFilter;
 fn main() -> ExitCode {
     disable_stdio_handle_inheritance();
     init_tracing();
+    if let Some(code) = maybe_handle_windows_double_click() {
+        return code;
+    }
     let cli = Cli::parse();
 
     let rt = match tokio::runtime::Builder::new_multi_thread()
@@ -56,6 +59,43 @@ fn disable_stdio_handle_inheritance() {
 
 #[cfg(not(windows))]
 fn disable_stdio_handle_inheritance() {}
+
+#[cfg(windows)]
+fn maybe_handle_windows_double_click() -> Option<ExitCode> {
+    if std::env::args_os().len() != 1 {
+        return None;
+    }
+    use windows_sys::Win32::System::Console::GetConsoleProcessList;
+    let mut pids = [0u32; 4];
+    let count = unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) };
+    // count <= 1 means Windows Explorer spawned a fresh console solely for this double-clicked exe.
+    if count > 1 {
+        return None;
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let gui = dir.join("natmux-gui.exe");
+        if gui.is_file() && std::process::Command::new(&gui).spawn().is_ok() {
+            return Some(ExitCode::SUCCESS);
+        }
+    }
+    println!(
+        "natmux.exe is the command-line tool.\n\
+         Run `natmux --help` from PowerShell or Command Prompt,\n\
+         or download/open `natmux-gui.exe` for the desktop interface.\n\n\
+         Press Enter to close..."
+    );
+    let _ = std::io::stdout().flush();
+    let mut buf = String::new();
+    let _ = std::io::stdin().read_line(&mut buf);
+    Some(ExitCode::SUCCESS)
+}
+
+#[cfg(not(windows))]
+fn maybe_handle_windows_double_click() -> Option<ExitCode> {
+    None
+}
 
 fn init_tracing() {
     let filter = EnvFilter::try_from_env("NATMUX_LOG")

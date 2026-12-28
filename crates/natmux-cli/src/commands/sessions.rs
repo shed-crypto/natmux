@@ -1,5 +1,10 @@
-//! Remote PTY session listing command (`natmux sessions <host>`).
+//! Remote PTY session listing and termination command (`natmux sessions <host>`).
 
+use std::collections::BTreeMap;
+
+use natmux_proto::StreamType;
+use natmux_proto::wire::pty::{PtyFrame, PtyOpen};
+use prost::Message;
 use serde::Serialize;
 
 use crate::cli::SessionsArgs;
@@ -17,9 +22,48 @@ struct SessionSummary {
     detached_since_unix_ms: Option<u64>,
 }
 
-/// Queries active and detached PTY sessions on a paired remote host.
+#[derive(Debug, Serialize)]
+struct KillSessionReport {
+    ok: bool,
+    host: String,
+    session_id: String,
+    message: String,
+}
+
+/// Queries active/detached PTY sessions on a paired remote host, or kills one when `--kill` is set.
 pub async fn run(ctx: &Context, args: SessionsArgs) -> Result<i32, CliError> {
     let client = ctx.daemon().await?;
+    if let Some(session_id) = args.kill {
+        let open = PtyOpen {
+            shell: String::new(),
+            cols: 80,
+            rows: 24,
+            cwd: None,
+            env: BTreeMap::new(),
+            attach_session_id: Some(session_id.clone()),
+            read_only: false,
+            visible_on_host: false,
+        };
+        let (_accepted, mut stream) = client
+            .open_stream(&args.host, StreamType::Pty, open.encode_to_vec())
+            .await?;
+        let close_bytes = PtyFrame::Close.encode_to_bytes()?;
+        stream.send_encoded(&close_bytes).await?;
+        let _ = stream.finish_write().await;
+        let msg = format!("killed PTY session `{session_id}` on {}", args.host);
+        emit(
+            ctx.format,
+            &KillSessionReport {
+                ok: true,
+                host: args.host,
+                session_id,
+                message: msg.clone(),
+            },
+            msg,
+        )?;
+        return Ok(0);
+    }
+
     let list = client.remote_sessions_list(&args.host).await?;
 
     let summaries: Vec<SessionSummary> = list

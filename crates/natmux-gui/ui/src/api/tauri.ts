@@ -88,7 +88,8 @@ export type ScreenEvent =
     }
   | { kind: "cursor_pos"; x: number; y: number }
   | { kind: "cursor_visibility"; visible: boolean }
-  | { kind: "stopped"; reason: string };
+  | { kind: "stopped"; reason: string }
+  | { kind: "privacy_state"; active: boolean; detail: string };
 
 export interface PtyOutputEvent {
   tab_id: string;
@@ -179,6 +180,22 @@ export interface HostTicket {
   role: string;
 }
 
+export interface SupportInviteInfo {
+  operator_id: string;
+  role: string;
+  label: string;
+  session_ttl_secs: number | null;
+  invite_token: string;
+}
+
+export interface SupportSessionStatus {
+  active: boolean;
+  label: string;
+  operator_id: string;
+  role: string;
+  session_ttl_secs: number | null;
+}
+
 export const api = {
   listPeers: (includeLan: boolean) => invoke<PeersList>("list_peers", { includeLan }),
   peerStatus: (targetHost: string) => invoke<PeerStatus>("peer_status", { targetHost }),
@@ -206,6 +223,8 @@ export const api = {
     mode?: "auto" | "crisp" | "smooth",
     useVirtualDisplay?: boolean,
     virtualMakePrimary?: boolean,
+    virtualFps?: number,
+    virtualPlacement?: "right" | "left" | "above" | "below",
   ) =>
     invoke<ScreenSession>("start_screen_session", {
       targetHost,
@@ -216,7 +235,8 @@ export const api = {
       mode: mode ?? "auto",
       useVirtualDisplay: useVirtualDisplay ?? false,
       virtualMakePrimary: virtualMakePrimary ?? false,
-      virtualFps: 60,
+      virtualFps: virtualFps ?? 60,
+      virtualPlacement: virtualPlacement ?? "right",
     }),
   stopScreenSession: (keepVdd?: boolean) =>
     invoke<void>("stop_screen_session", { keepVdd: keepVdd ?? false }),
@@ -224,6 +244,8 @@ export const api = {
     invoke<void>("screen_viewport_update", { width, height, mode: mode ?? null }),
   screenRequestKeyframe: () => invoke<void>("screen_request_keyframe"),
   screenSendSas: () => invoke<void>("screen_send_sas"),
+  screenSetPrivacyMode: (enabled: boolean) =>
+    invoke<void>("screen_set_privacy_mode", { enabled }),
 
   sendInputKey: (hidUsage: number, pressed: boolean) =>
     invoke<void>("send_input_key", { hidUsage, pressed }),
@@ -236,6 +258,8 @@ export const api = {
   sendInputLockState: (capsLock: boolean, numLock: boolean, scrollLock: boolean) =>
     invoke<void>("send_input_lock_state", { capsLock, numLock, scrollLock }),
   sendInputReleaseAll: () => invoke<void>("send_input_release_all"),
+  sendInputText: (text: string) => invoke<void>("send_input_text", { text }),
+  pasteClipboardAsKeystrokes: () => invoke<number>("paste_clipboard_as_keystrokes"),
   setKeyboardCapture: (enabled: boolean, escapeMode: "right_ctrl" | "ctrl_alt_shift_z") =>
     invoke<void>("set_keyboard_capture", { enabled, escapeMode }),
   setRelativeMouse: (enabled: boolean) =>
@@ -282,6 +306,11 @@ export const api = {
     invoke<FsEntry[]>("list_remote_dir", { targetHost, path }),
   uploadFile: (targetHost: string, localPath: string, remotePath: string) =>
     invoke<number>("upload_file", { targetHost, localPath, remotePath }),
+  uploadDroppedPaths: (targetHost: string, localPaths: string[]) =>
+    invoke<{ uploaded: number; bytes: number; destination: string }>("upload_dropped_paths", {
+      targetHost,
+      localPaths,
+    }),
   downloadFile: (targetHost: string, remotePath: string, localPath: string) =>
     invoke<number>("download_file", { targetHost, remotePath, localPath }),
   remoteMkdir: (targetHost: string, path: string) =>
@@ -298,27 +327,48 @@ export const api = {
     invoke<{ supported: boolean; available: boolean; driver_name: string | null }>(
       "install_virtual_display_driver",
     ),
+  uninstallVirtualDisplayDriver: () => invoke<string>("uninstall_virtual_display_driver"),
   installRemoteVirtualDisplay: (targetHost: string) =>
     invoke<string>("install_remote_virtual_display", { targetHost }),
-  upgradeHost: (host: string, binaryPath?: string) =>
+  removeRemoteVirtualDisplay: (targetHost: string, monitorName: string) =>
+    invoke<void>("remove_remote_virtual_display", { targetHost, monitorName }),
+  upgradeHost: (host: string, binaryPath?: string, force?: boolean) =>
     invoke<{ previous_version: string; new_version: string; rolled_back: boolean; detail: string }>(
       "upgrade_host",
-      { host, binaryPath: binaryPath ?? null },
+      { host, binaryPath: binaryPath ?? null, force: force ?? false },
     ),
 
   hostOverview: (afterPtySeq: number) => invoke<HostOverview>("host_overview", { afterPtySeq }),
   hostStart: () => invoke<void>("host_start_cmd"),
   hostStop: () => invoke<void>("host_stop_cmd"),
   hostSetAutostart: (enabled: boolean) => invoke<void>("host_set_autostart_cmd", { enabled }),
-  openSessionWindow: (host: string) => invoke<void>("open_session_window", { host }),
+  openSessionWindow: (
+    host: string,
+    opts?: { newWindow?: boolean; sourceId?: string },
+  ) =>
+    invoke<void>("open_session_window", {
+      host,
+      newWindow: opts?.newWindow ?? false,
+      sourceId: opts?.sourceId ?? null,
+    }),
   fitSessionWindowAspect: (width: number, height: number) =>
     invoke<void>("fit_session_window_aspect", { width, height }),
   focusMainWindow: () => invoke<void>("focus_main_window"),
   setWindowTheme: (theme: "dark" | "light") => invoke<void>("set_window_theme", { theme }),
   onSessionOpenHost: (cb: (host: string) => void) =>
     listen<string>("session-open-host", (ev) => cb(ev.payload)),
-  hostPairTicket: (role: string, ttlSecs?: number) =>
-    invoke<HostTicket>("host_pair_ticket", { role, ttlSecs: ttlSecs ?? null }),
+  hostPairTicket: (
+    role: string,
+    ttlSecs?: number,
+    ephemeral?: boolean,
+    sessionTtlSecs?: number,
+  ) =>
+    invoke<HostTicket>("host_pair_ticket", {
+      role,
+      ttlSecs: ttlSecs ?? null,
+      ephemeral: ephemeral ?? false,
+      sessionTtlSecs: sessionTtlSecs ?? null,
+    }),
   hostRespondConfirmation: (id: string, allow: boolean) =>
     invoke<void>("host_respond_confirmation_cmd", { id, allow }),
   hostRevokePeer: (name: string) => invoke<string>("host_revoke_peer_cmd", { name }),
@@ -332,12 +382,34 @@ export const api = {
     invoke<void>("local_pty_resize", { sessionId, cols, rows }),
   localPtyDetach: (sessionId: string) => invoke<void>("local_pty_detach", { sessionId }),
 
+  inspectSupportCode: (codeOrInvite: string, rendezvousUrl?: string) =>
+    invoke<SupportInviteInfo>("inspect_support_code", {
+      codeOrInvite,
+      rendezvousUrl: rendezvousUrl || null,
+    }),
+  joinSupportSession: (codeOrInvite: string, rendezvousUrl?: string) =>
+    invoke<SupportSessionStatus>("join_support_session", {
+      codeOrInvite,
+      rendezvousUrl: rendezvousUrl || null,
+    }),
+  stopSupportSession: () => invoke<void>("stop_support_session"),
+  supportSessionStatus: () => invoke<SupportSessionStatus | null>("support_session_status"),
+  onSupportSessionEnded: (cb: (reason: string) => void): Promise<UnlistenFn> =>
+    listen<string>("support-session-ended", (e) => cb(e.payload)),
+
   onScreenEvent: (cb: (ev: ScreenEvent) => void): Promise<UnlistenFn> =>
     listen<ScreenEvent>("screen-event", (e) => cb(e.payload)),
   onPtyOutput: (cb: (ev: PtyOutputEvent) => void): Promise<UnlistenFn> =>
     listen<PtyOutputEvent>("pty-output", (e) => cb(e.payload)),
   onHostPtyOutput: (cb: (ev: PtyOutputEvent) => void): Promise<UnlistenFn> =>
     listen<PtyOutputEvent>("host-pty-output", (e) => cb(e.payload)),
+  onVddInstallProgress: (
+    cb: (ev: { phase: string; percent: number | null; detail: string | null }) => void,
+  ): Promise<UnlistenFn> =>
+    listen<{ phase: string; percent: number | null; detail: string | null }>(
+      "vdd-install-progress",
+      (e) => cb(e.payload),
+    ),
   onClipboardText: (cb: (text: string) => void): Promise<UnlistenFn> =>
     listen<string>("clipboard-text", (e) => cb(e.payload)),
   onKeyboardCaptureReleased: (cb: () => void): Promise<UnlistenFn> =>

@@ -176,6 +176,10 @@ pub struct AuthenticatedPeer {
     pub capabilities: Vec<Capability>,
     /// Mechanism that authorized this peer for the current session.
     pub auth_source: AuthSource,
+    /// Whether this peer is transient (not saved to `acl.toml`, removed on disconnect).
+    pub ephemeral: bool,
+    /// Optional maximum session lifetime after handshake.
+    pub session_ttl: Option<Duration>,
     /// Active `natmux/1` QUIC connection wrapper.
     pub connection: NatmuxConnection,
     /// Open `Control` bidirectional stream ready for post-handshake control traffic.
@@ -259,7 +263,7 @@ pub async fn host_handshake(
     }
 
     let host_cfg = gate.host_config.read().await.clone();
-    let (peer_name, role, auth_source, account_verified) =
+    let (peer_name, role, auth_source, account_verified, ephemeral, session_ttl) =
         authenticate_peer(&conn, &mut control, gate, &host_cfg, &hello, remote_id).await?;
 
     let mut welcome_account_peers = Vec::new();
@@ -326,6 +330,8 @@ pub async fn host_handshake(
         role,
         capabilities,
         auth_source,
+        ephemeral,
+        session_ttl,
         connection: conn,
         control_stream: control,
     })
@@ -360,16 +366,28 @@ async fn authenticate_peer(
     host_cfg: &HostConfig,
     hello: &Hello,
     remote_id: EndpointId,
-) -> Result<(String, Role, AuthSource, bool), NetError> {
+) -> Result<(String, Role, AuthSource, bool, bool, Option<Duration>), NetError> {
     if let Some(secret) = hello.pair_secret.as_deref() {
-        return match gate.pairing.verify_and_consume(secret) {
-            Ok(role) => {
+        return match gate.pairing.verify_and_consume_grant(secret) {
+            Ok(grant) => {
                 let source = AuthSource::Ticket;
-                let assigned =
-                    persist_paired_peer(gate, remote_id, &hello.client_name, role, source).await?;
-                let account_verified =
-                    verify_optional_account_proof(conn, gate, host_cfg, hello, remote_id)?;
-                Ok((assigned, role, source, account_verified))
+                let assigned = if grant.ephemeral {
+                    let mut acl = gate.acl.write().await;
+                    acl.upsert_ephemeral(remote_id, hello.client_name.clone(), grant.role, source)
+                } else {
+                    persist_paired_peer(gate, remote_id, &hello.client_name, grant.role, source)
+                        .await?
+                };
+                let account_verified = !grant.ephemeral
+                    && verify_optional_account_proof(conn, gate, host_cfg, hello, remote_id)?;
+                Ok((
+                    assigned,
+                    grant.role,
+                    source,
+                    account_verified,
+                    grant.ephemeral,
+                    grant.session_ttl,
+                ))
             }
             Err(pair_err) => {
                 let msg = pair_err.to_string();
@@ -390,7 +408,7 @@ async fn authenticate_peer(
                     persist_paired_peer(gate, remote_id, &hello.client_name, role, source).await?;
                 let account_verified =
                     verify_optional_account_proof(conn, gate, host_cfg, hello, remote_id)?;
-                Ok((assigned, role, source, account_verified))
+                Ok((assigned, role, source, account_verified, false, None))
             }
             Err(pw_err) => {
                 let err = NetError::Password(pw_err);
@@ -428,7 +446,7 @@ async fn authenticate_peer(
                 let assigned =
                     persist_paired_peer(gate, remote_id, &hello.client_name, Role::Admin, source)
                         .await?;
-                return Ok((assigned, Role::Admin, source, true));
+                return Ok((assigned, Role::Admin, source, true, false, None));
             }
             Ok(_) => {
                 let msg = "account proof does not match this host's personal account";
@@ -448,7 +466,7 @@ async fn authenticate_peer(
 
     let existing = {
         let acl_guard = gate.acl.read().await;
-        acl_guard.find_by_id(&remote_id).cloned()
+        acl_guard.find_persistent_by_id(&remote_id).cloned()
     };
 
     let Some(entry) = existing else {
@@ -482,7 +500,14 @@ async fn authenticate_peer(
         });
     }
 
-    Ok((entry.name, entry.role, entry.auth_source, same_account))
+    Ok((
+        entry.name,
+        entry.role,
+        entry.auth_source,
+        same_account,
+        false,
+        None,
+    ))
 }
 
 fn resolved_host_account_id(

@@ -128,6 +128,7 @@ pub struct ConnectionPool {
     client_name: String,
     connect_timeout: Duration,
     conns: Arc<RwLock<HashMap<EndpointId, Arc<PooledHostConn>>>>,
+    ephemeral_aliases: Arc<RwLock<HashMap<String, EndpointId>>>,
     connect_locks: Arc<Mutex<HashMap<EndpointId, Arc<Mutex<()>>>>>,
 }
 
@@ -153,6 +154,7 @@ impl ConnectionPool {
             client_name: client_name.into(),
             connect_timeout,
             conns: Arc::new(RwLock::new(HashMap::new())),
+            ephemeral_aliases: Arc::new(RwLock::new(HashMap::new())),
             connect_locks: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -205,6 +207,25 @@ impl ConnectionPool {
         if let Some((alias, peer)) = state.peers.get(target_host) {
             return Ok((Some(alias.to_owned()), peer.clone()));
         }
+        drop(state);
+        if let Some(endpoint_id) = self
+            .ephemeral_aliases
+            .read()
+            .await
+            .get(target_host)
+            .copied()
+        {
+            return Ok((
+                Some(target_host.to_owned()),
+                SavedPeer {
+                    endpoint_id,
+                    relay_url: None,
+                    direct_addrs: Vec::new(),
+                    updated_at_unix_secs: None,
+                    account_synced: false,
+                },
+            ));
+        }
         if let Ok(endpoint_id) = target_host.parse::<EndpointId>() {
             return Ok((
                 None,
@@ -218,6 +239,63 @@ impl ConnectionPool {
             ));
         }
         Err(ClientError::PeerNotFound(target_host.to_owned()))
+    }
+
+    /// Returns active ephemeral reverse-support peer aliases and their endpoint IDs.
+    pub async fn list_ephemeral_peers(&self) -> Vec<(String, EndpointId)> {
+        let entries: Vec<(String, EndpointId)> = self
+            .ephemeral_aliases
+            .read()
+            .await
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        let mut live = Vec::with_capacity(entries.len());
+        for (alias, id) in entries {
+            if self.is_connected(&id).await {
+                live.push((alias, id));
+            }
+        }
+        live
+    }
+
+    /// Completes the client-side `Hello`/`Welcome` handshake over an inbound reverse-support
+    /// QUIC connection and registers it under a transient in-memory alias (never persisted).
+    pub async fn accept_reverse_connection(
+        &self,
+        alias: String,
+        conn: NatmuxConnection,
+        offer_secret: [u8; natmux_proto::constants::PAIR_SECRET_LEN],
+    ) -> Result<(Arc<PooledHostConn>, Welcome), ClientError> {
+        let endpoint_id = conn.remote_id();
+        let outcome = client_handshake_with_options(
+            &conn,
+            &self.client_name,
+            Vec::new(),
+            ClientHandshakeOptions {
+                pair_secret: Some(offer_secret),
+                ..Default::default()
+            },
+            self.connect_timeout,
+        )
+        .await?;
+        let welcome = outcome.welcome.clone();
+        let pooled = self
+            .store_connection(conn.clone(), outcome.welcome, outcome.control_stream)
+            .await;
+        self.ephemeral_aliases
+            .write()
+            .await
+            .insert(alias.clone(), endpoint_id);
+        let aliases = Arc::clone(&self.ephemeral_aliases);
+        tokio::spawn(async move {
+            let _ = conn.closed().await;
+            let mut guard = aliases.write().await;
+            if guard.get(&alias) == Some(&endpoint_id) {
+                guard.remove(&alias);
+            }
+        });
+        Ok((pooled, welcome))
     }
 
     /// Returns a live pooled connection for `peer`, transparently dialing and handshaking if needed.
@@ -236,8 +314,40 @@ impl ConnectionPool {
             return Ok(existing);
         }
 
-        let addr = peer.to_endpoint_addr()?;
-        let conn = self.endpoint.connect(addr, self.connect_timeout).await?;
+        let relay_only = self.state.read().await.config.relay_only;
+        let addr = if relay_only {
+            let mut addrs = Vec::new();
+            if let Some(raw_relay) = &peer.relay_url
+                && let Ok(relay) = raw_relay.parse::<iroh::RelayUrl>()
+            {
+                addrs.push(iroh::TransportAddr::Relay(relay));
+            }
+            EndpointAddr::from_parts(peer.endpoint_id, addrs)
+        } else {
+            peer.to_endpoint_addr()?
+        };
+        let conn = if peer.relay_url.is_some() && self.connect_timeout >= Duration::from_secs(4) {
+            let (primary_budget, fallback_budget) = split_connect_budgets(self.connect_timeout);
+            match self.endpoint.connect(addr, primary_budget).await {
+                Ok(c) => c,
+                Err(first_err) => {
+                    let local_relays: Vec<RelayUrl> =
+                        self.endpoint.addr().relay_urls().cloned().collect();
+                    let fallback = build_fallback_endpoint_addr(peer, &local_relays, relay_only);
+                    tracing::warn!(
+                        endpoint = %peer.endpoint_id,
+                        relay = ?peer.relay_url,
+                        fallback_relays = ?local_relays,
+                        relay_only,
+                        error = %first_err,
+                        "primary dial failed; retrying without stored relay_url"
+                    );
+                    self.endpoint.connect(fallback, fallback_budget).await?
+                }
+            }
+        } else {
+            self.endpoint.connect(addr, self.connect_timeout).await?
+        };
         let account = self.account.read().await.clone();
         let account_peers = self.export_account_peers(account.as_ref()).await;
 
@@ -309,6 +419,8 @@ impl ConnectionPool {
             .filter(|s| !s.is_empty());
 
         if let Some(ref alias) = requested_alias {
+            natmux_net::validate_peer_alias(alias)
+                .map_err(|e| ClientError::InvalidArgument(e.to_string()))?;
             let state = self.state.read().await;
             if let Some(existing) = state.peers.peers.get(alias)
                 && existing.endpoint_id != ticket.endpoint_id
@@ -394,6 +506,8 @@ impl ConnectionPool {
             .map(ToOwned::to_owned);
 
         if let Some(ref alias) = requested_alias {
+            natmux_net::validate_peer_alias(alias)
+                .map_err(|e| ClientError::InvalidArgument(e.to_string()))?;
             let state = self.state.read().await;
             if let Some(existing) = state.peers.peers.get(alias)
                 && existing.endpoint_id != endpoint_id
@@ -528,7 +642,7 @@ impl ConnectionPool {
 
     /// Opens a prioritized bidirectional stream on `peer`, sends the initial `Open` payload,
     /// and awaits `OpenAccepted` / `OpenRejected`. Transparently reconnects once if a pooled
-    /// connection dropped before the host answered.
+    /// connection dropped or timed out before the host answered.
     pub async fn open_bi_stream_with_retry(
         &self,
         peer: &SavedPeer,
@@ -536,16 +650,30 @@ impl ConnectionPool {
         open_payload: &[u8],
     ) -> Result<(Arc<PooledHostConn>, FramedBiStream, OpenAccepted), ClientError> {
         for attempt in 0..2 {
-            let pooled = self.get_or_connect(peer).await?;
-            match open_and_await_accept(&pooled, stream_type, open_payload, self.connect_timeout)
-                .await
-            {
+            let (pooled, was_cached) = if attempt == 0 {
+                if let Some(cached) = self.get_live_cached(&peer.endpoint_id).await {
+                    (cached, true)
+                } else {
+                    (self.get_or_connect(peer).await?, false)
+                }
+            } else {
+                (self.get_or_connect(peer).await?, false)
+            };
+            let accept_timeout = if attempt == 0 && was_cached {
+                self.connect_timeout.min(Duration::from_secs(5))
+            } else {
+                self.connect_timeout
+            };
+            match open_and_await_accept(&pooled, stream_type, open_payload, accept_timeout).await {
                 Ok((stream, accepted)) => return Ok((pooled, stream, accepted)),
-                Err(err) if attempt == 0 && err.is_connection_lost() => {
+                Err(err)
+                    if attempt == 0
+                        && (err.is_connection_lost() || matches!(err, ClientError::Timeout(_))) =>
+                {
                     debug!(
                         endpoint_id = %peer.endpoint_id,
                         error = %err,
-                        "pooled QUIC connection dropped before stream accept; reconnecting"
+                        "pooled QUIC connection dropped or timed out before stream accept; reconnecting"
                     );
                     self.invalidate_if_same(&peer.endpoint_id, pooled.stable_id())
                         .await;
@@ -854,5 +982,79 @@ fn unique_alias_for_peer(state: &ClientState, base: &str, endpoint_id: EndpointI
             Some(_) => suffix += 1,
             None => return candidate,
         }
+    }
+}
+
+fn split_connect_budgets(total: Duration) -> (Duration, Duration) {
+    let primary = (total / 2).min(Duration::from_secs(8));
+    let fallback = total.saturating_sub(primary).max(Duration::from_secs(4));
+    (primary, fallback)
+}
+
+fn build_fallback_endpoint_addr(
+    peer: &SavedPeer,
+    local_home_relays: &[RelayUrl],
+    relay_only: bool,
+) -> EndpointAddr {
+    let mut addrs = Vec::new();
+    if !relay_only {
+        for sock in &peer.direct_addrs {
+            addrs.push(TransportAddr::Ip(*sock));
+        }
+    }
+    let stale_relay = peer
+        .relay_url
+        .as_deref()
+        .and_then(|s| s.trim().parse::<RelayUrl>().ok());
+    for relay in local_home_relays {
+        if stale_relay.as_ref() != Some(relay) {
+            addrs.push(TransportAddr::Relay(relay.clone()));
+        }
+    }
+    EndpointAddr::from_parts(peer.endpoint_id, addrs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_fallback_endpoint_addr, split_connect_budgets};
+    use iroh::{RelayUrl, SecretKey, TransportAddr};
+    use natmux_net::SavedPeer;
+    use std::net::SocketAddr;
+    use std::time::Duration;
+
+    #[test]
+    fn split_connect_budgets_reserves_fallback_time() {
+        let (p, f) = split_connect_budgets(Duration::from_secs(20));
+        assert_eq!(p, Duration::from_secs(8));
+        assert_eq!(f, Duration::from_secs(12));
+
+        let (p2, f2) = split_connect_budgets(Duration::from_secs(6));
+        assert_eq!(p2, Duration::from_secs(3));
+        assert_eq!(f2, Duration::from_secs(4));
+    }
+
+    #[test]
+    fn build_fallback_endpoint_addr_strips_stale_relay_and_adds_local_home_relay() {
+        let endpoint_id = SecretKey::from_bytes(&[7u8; 32]).public();
+        let stale: RelayUrl = "https://euc1-1.relay.n0.iroh.link./".parse().unwrap();
+        let home: RelayUrl = "https://use1-1.relay.n0.iroh.link./".parse().unwrap();
+        let sock: SocketAddr = "192.168.1.5:47800".parse().unwrap();
+        let peer = SavedPeer {
+            endpoint_id,
+            relay_url: Some(stale.to_string()),
+            direct_addrs: vec![sock],
+            updated_at_unix_secs: None,
+            account_synced: false,
+        };
+
+        let normal = build_fallback_endpoint_addr(&peer, &[stale.clone(), home.clone()], false);
+        assert!(normal.addrs.contains(&TransportAddr::Ip(sock)));
+        assert!(normal.addrs.contains(&TransportAddr::Relay(home.clone())));
+        assert!(!normal.addrs.contains(&TransportAddr::Relay(stale.clone())));
+
+        let relay_only = build_fallback_endpoint_addr(&peer, &[stale.clone(), home.clone()], true);
+        assert!(!relay_only.addrs.contains(&TransportAddr::Ip(sock)));
+        assert!(relay_only.addrs.contains(&TransportAddr::Relay(home)));
+        assert!(!relay_only.addrs.contains(&TransportAddr::Relay(stale)));
     }
 }

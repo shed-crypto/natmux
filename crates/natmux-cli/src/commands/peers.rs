@@ -19,7 +19,14 @@ pub async fn pair(ctx: &Context, args: PairArgs) -> Result<i32, CliError> {
     } else if let Some(endpoint_id) = args.id {
         let password = match args.password {
             Some(pw) if !pw.is_empty() => pw,
-            Some(_) | None => read_password_prompt("Host password: ")?,
+            Some(_) | None => {
+                if ctx.format == crate::output::OutputFormat::Json {
+                    return Err(CliError::InvalidArgument(
+                        "missing --password for `pair --id` in --json mode".to_owned(),
+                    ));
+                }
+                read_password_prompt("Host password: ")?
+            }
         };
         client
             .pair_by_password(
@@ -61,8 +68,18 @@ struct PairReport<'a> {
 pub async fn peers(ctx: &Context, args: PeersArgs) -> Result<i32, CliError> {
     match args.command {
         None => list(ctx).await?,
-        Some(PeersCommand::SetAddr { name, relay, addrs }) => {
-            set_addr(ctx, &name, relay, addrs).await?;
+        Some(PeersCommand::SetAddr {
+            name,
+            relay,
+            clear_relay,
+            addrs,
+        }) => {
+            let effective_relay = if clear_relay {
+                Some(String::new())
+            } else {
+                relay
+            };
+            set_addr(ctx, &name, effective_relay, addrs).await?;
         }
     }
     Ok(0)
@@ -292,7 +309,16 @@ impl StatusReport {
 /// Connects (lazily) to a saved host and reports path kind, latency, and address hints.
 pub async fn status(ctx: &Context, args: StatusArgs) -> Result<i32, CliError> {
     let client = ctx.daemon().await?;
-    let report = StatusReport::from_response(client.status(&args.host).await?)?;
+    let resp = match args.timeout.as_deref() {
+        Some(raw) => {
+            let dur = natmux_net::parse_duration(raw)?;
+            tokio::time::timeout(dur, client.status(&args.host))
+                .await
+                .map_err(|_| CliError::Client(natmux_client::ClientError::Timeout(dur)))??
+        }
+        None => client.status(&args.host).await?,
+    };
+    let report = StatusReport::from_response(resp)?;
     emit(ctx.format, &report, report.render())?;
     Ok(0)
 }

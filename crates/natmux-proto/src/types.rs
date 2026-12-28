@@ -40,6 +40,8 @@ pub enum StreamType {
     Audio = 9,
     /// Bidirectional remote host self-upgrade stream (v0.4).
     Upgrade = 10,
+    /// Unidirectional reverse support offer routing stream (v0.6).
+    Support = 11,
 }
 
 impl StreamType {
@@ -55,6 +57,7 @@ impl StreamType {
         Self::Input,
         Self::Audio,
         Self::Upgrade,
+        Self::Support,
     ];
 
     /// Returns the wire byte identifier for this stream type.
@@ -77,6 +80,7 @@ impl StreamType {
             Self::Input => "input",
             Self::Audio => "audio",
             Self::Upgrade => "upgrade",
+            Self::Support => "support",
         }
     }
 
@@ -96,6 +100,7 @@ impl StreamType {
             Self::Fs => Some(PRIORITY_FS),
             Self::Audio => None,
             Self::Upgrade => Some(PRIORITY_UPGRADE),
+            Self::Support => Some(PRIORITY_CONTROL),
         }
     }
 
@@ -103,7 +108,9 @@ impl StreamType {
     #[must_use]
     pub const fn max_frame_size(self) -> usize {
         match self {
-            Self::Control | Self::Exec | Self::Input | Self::Audio => MAX_CONTROL_FRAME,
+            Self::Control | Self::Exec | Self::Input | Self::Audio | Self::Support => {
+                MAX_CONTROL_FRAME
+            }
             Self::Pty => MAX_PTY_FRAME,
             Self::Fs => MAX_FS_CHUNK,
             Self::Screen => MAX_SCREEN_FRAME,
@@ -120,7 +127,7 @@ impl StreamType {
     #[must_use]
     pub const fn required_capability(self) -> Option<Capability> {
         match self {
-            Self::Control | Self::Fs => None,
+            Self::Control | Self::Fs | Self::Support => None,
             Self::Pty => Some(Capability::Pty),
             Self::Exec => Some(Capability::Exec),
             Self::Screen | Self::Video => Some(Capability::ScreenView),
@@ -153,6 +160,7 @@ impl TryFrom<u8> for StreamType {
             8 => Ok(Self::Input),
             9 => Ok(Self::Audio),
             10 => Ok(Self::Upgrade),
+            11 => Ok(Self::Support),
             other => Err(ProtoError::UnknownStreamType(other)),
         }
     }
@@ -375,17 +383,27 @@ pub enum Role {
     Terminal,
     /// Automation and AI-agent role (`exec`, `fs.read`, `fs.write`).
     Agent,
+    /// Read-only support/diagnostics role (`exec`, `fs.read`, `screen.view`).
+    Diagnostic,
     /// Read-only screen observation (`screen.view`).
     Viewer,
 }
 
 impl Role {
     /// All predefined roles.
-    pub const ALL: &'static [Self] = &[Self::Admin, Self::Terminal, Self::Agent, Self::Viewer];
+    pub const ALL: &'static [Self] = &[
+        Self::Admin,
+        Self::Terminal,
+        Self::Agent,
+        Self::Diagnostic,
+        Self::Viewer,
+    ];
 
     const TERMINAL_CAPS: &'static [Capability] = &[Capability::Pty, Capability::Exec];
     const AGENT_CAPS: &'static [Capability] =
         &[Capability::Exec, Capability::FsRead, Capability::FsWrite];
+    const DIAGNOSTIC_CAPS: &'static [Capability] =
+        &[Capability::Exec, Capability::FsRead, Capability::ScreenView];
     const VIEWER_CAPS: &'static [Capability] = &[Capability::ScreenView];
 
     /// Returns the static slice of capabilities granted by this role.
@@ -395,6 +413,7 @@ impl Role {
             Self::Admin => Capability::ALL,
             Self::Terminal => Self::TERMINAL_CAPS,
             Self::Agent => Self::AGENT_CAPS,
+            Self::Diagnostic => Self::DIAGNOSTIC_CAPS,
             Self::Viewer => Self::VIEWER_CAPS,
         }
     }
@@ -412,6 +431,7 @@ impl Role {
             Self::Admin => "admin",
             Self::Terminal => "terminal",
             Self::Agent => "agent",
+            Self::Diagnostic => "diagnostic",
             Self::Viewer => "viewer",
         }
     }
@@ -425,6 +445,7 @@ impl FromStr for Role {
             "admin" => Ok(Self::Admin),
             "terminal" => Ok(Self::Terminal),
             "agent" => Ok(Self::Agent),
+            "diagnostic" => Ok(Self::Diagnostic),
             "viewer" => Ok(Self::Viewer),
             other => Err(ProtoError::UnknownRole(other.to_owned())),
         }

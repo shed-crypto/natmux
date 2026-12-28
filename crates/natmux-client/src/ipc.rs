@@ -26,7 +26,7 @@ pub(crate) async fn handle_ipc_connection(core: Arc<DaemonCore>, mut stream: Ipc
         Ok(Some(frame)) => frame,
         Ok(None) => return,
         Err(err) => {
-            let _ = send_error(&mut stream, err.error_code(), err.to_string()).await;
+            let _ = send_error(&mut stream, err.error_code(), err.wire_message()).await;
             return;
         }
     };
@@ -71,7 +71,7 @@ async fn dispatch_request(
         other => {
             let resp = match execute_management_rpc(&core, other).await {
                 Ok(resp) => resp,
-                Err(err) => LocalResponse::error(err.error_code(), err.to_string()),
+                Err(err) => LocalResponse::error(err.error_code(), err.wire_message()),
             };
             let _ = write_ipc_frame(&mut stream, &LocalIpcFrame::Response(resp)).await;
             let _ = stream.shutdown().await;
@@ -183,6 +183,22 @@ async fn execute_management_rpc(
             let resp = core.upgrade_host(&req).await?;
             Ok(LocalResponse::new(local_response::Kind::UpgradeHost(resp)))
         }
+        local_request::Kind::SupportOfferCreate(req) => {
+            let resp = core.handle_support_offer_create(&req).await?;
+            Ok(LocalResponse::new(local_response::Kind::SupportOffer(resp)))
+        }
+        local_request::Kind::SupportOfferWait(req) => {
+            let resp = core.handle_support_offer_wait(&req).await?;
+            Ok(LocalResponse::new(
+                local_response::Kind::SupportOfferConnected(resp),
+            ))
+        }
+        local_request::Kind::SupportOfferCancel(req) => {
+            core.handle_support_offer_cancel(&req).await?;
+            Ok(LocalResponse::ok(Some(
+                "support offer cancelled".to_owned(),
+            )))
+        }
         local_request::Kind::HostPendingConfirmations(_)
         | local_request::Kind::HostRespondConfirmation(_)
         | local_request::Kind::HostPtyEvents(_)
@@ -225,7 +241,7 @@ async fn handle_open_stream(
     {
         Ok(opened) => opened,
         Err(err) => {
-            let _ = send_error(&mut ipc_stream, err.error_code(), err.to_string()).await;
+            let _ = send_error(&mut ipc_stream, err.error_code(), err.wire_message()).await;
             return;
         }
     };
@@ -271,7 +287,7 @@ async fn handle_open_input_stream(
     {
         Ok(pair) => pair,
         Err(err) => {
-            let _ = send_error(&mut ipc_stream, err.error_code(), err.to_string()).await;
+            let _ = send_error(&mut ipc_stream, err.error_code(), err.wire_message()).await;
             return;
         }
     };

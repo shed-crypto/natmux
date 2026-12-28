@@ -38,7 +38,72 @@ pub(crate) fn configure_webview_window(window: &tauri::WebviewWindow) {
     let _ = window;
 }
 
+fn try_run_embedded_subcommand() -> Option<i32> {
+    let mut config_dir: Option<std::path::PathBuf> = None;
+    let mut positional: Vec<String> = Vec::new();
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--config-dir" {
+            config_dir = args.next().map(std::path::PathBuf::from);
+        } else if let Some(rest) = arg.strip_prefix("--config-dir=") {
+            config_dir = Some(std::path::PathBuf::from(rest));
+        } else if arg == "--background" {
+            continue;
+        } else {
+            positional.push(arg);
+        }
+    }
+
+    enum EmbeddedMode {
+        Daemon,
+        HostStart,
+    }
+    let mode = match positional.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["daemon"] => EmbeddedMode::Daemon,
+        ["host", "start"] => EmbeddedMode::HostStart,
+        _ => return None,
+    };
+
+    let dir = config_dir.or_else(|| natmux_net::config::resolve_config_dir().ok());
+    let Some(dir) = dir else {
+        return Some(1);
+    };
+    let paths = natmux_net::config::ConfigPaths::from_dir(dir);
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(_) => return Some(1),
+    };
+
+    let res: Result<(), String> = rt.block_on(async move {
+        match mode {
+            EmbeddedMode::Daemon => {
+                let mut handle = natmux_client::ClientDaemon::start_with_options(
+                    paths,
+                    natmux_client::DaemonOptions::default(),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                handle.wait().await.map_err(|e| e.to_string())
+            }
+            EmbeddedMode::HostStart => {
+                let runtime = natmux_host::HostRuntime::start_from_paths(&paths)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .with_tray(cfg!(windows));
+                runtime.run().await.map_err(|e| e.to_string())
+            }
+        }
+    });
+    Some(if res.is_ok() { 0 } else { 1 })
+}
+
 fn main() {
+    if let Some(code) = try_run_embedded_subcommand() {
+        std::process::exit(code);
+    }
     let gui_state = state::GuiState::initialize().expect("initialize natmux GUI state");
 
     tauri::Builder::default()
@@ -95,12 +160,15 @@ fn main() {
             commands::screen_viewport_update,
             commands::screen_request_keyframe,
             commands::screen_send_sas,
+            commands::screen_set_privacy_mode,
             commands::send_input_key,
             commands::send_input_mouse_abs,
             commands::send_input_mouse_button,
             commands::send_input_mouse_wheel,
             commands::send_input_lock_state,
             commands::send_input_release_all,
+            commands::send_input_text,
+            commands::paste_clipboard_as_keystrokes,
             commands::set_keyboard_capture,
             commands::set_relative_mouse,
             commands::start_clipboard_sync,
@@ -119,13 +187,16 @@ fn main() {
             commands::list_local_dir,
             commands::list_remote_dir,
             commands::upload_file,
+            commands::upload_dropped_paths,
             commands::download_file,
             commands::remote_mkdir_cmd,
             commands::remote_remove_cmd,
             commands::remote_rename_cmd,
             commands::probe_virtual_display,
             commands::install_virtual_display_driver,
+            commands::uninstall_virtual_display_driver,
             commands::install_remote_virtual_display,
+            commands::remove_remote_virtual_display,
             commands::host_overview,
             commands::host_start_cmd,
             commands::host_stop_cmd,
@@ -142,15 +213,20 @@ fn main() {
             commands::local_pty_write,
             commands::local_pty_resize,
             commands::local_pty_detach,
+            commands::inspect_support_code,
+            commands::join_support_session,
+            commands::stop_support_session,
+            commands::support_session_status,
         ])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Destroyed = event
-                && window.label() == "session"
+                && window.label().starts_with("session")
             {
+                let label = window.label().to_owned();
                 let app = window.app_handle().clone();
                 tauri::async_runtime::spawn(async move {
                     let state = app.state::<state::GuiState>();
-                    commands::stop_screen_session_inner(&state, false).await;
+                    commands::stop_screen_session_for_window(&state, &label, false).await;
                 });
             }
         })
@@ -163,7 +239,12 @@ fn main() {
                 tauri::async_runtime::block_on(async move {
                     let _ = tokio::time::timeout(
                         std::time::Duration::from_millis(500),
-                        commands::stop_screen_session_inner(&state, false),
+                        commands::stop_support_session_inner(&state),
+                    )
+                    .await;
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(500),
+                        commands::stop_all_screen_sessions(&state),
                     )
                     .await;
                     let _ = tokio::time::timeout(

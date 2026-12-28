@@ -28,6 +28,12 @@ export function FileManager({ targetHost }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [creatingDir, setCreatingDir] = useState(false);
   const [newDirName, setNewDirName] = useState("");
+  const [showHidden, setShowHidden] = useState(false);
+
+  const isEntryVisible = (e: FsEntry) =>
+    showHidden || (!e.name.startsWith(".") && !(e.is_symlink && e.is_dir));
+  const visibleLocalEntries = localEntries.filter(isEntryVisible);
+  const visibleRemoteEntries = remoteEntries.filter(isEntryVisible);
 
   const loadLocal = async (path?: string) => {
     try {
@@ -156,14 +162,24 @@ export function FileManager({ targetHost }: Props) {
         <div className="pane">
           <div className="row" style={{ justifyContent: "space-between" }}>
             <strong style={{ fontSize: 12 }}>{t("files.localPc")}</strong>
-            <button
-              className="btn primary"
-              disabled={!selectedLocal}
-              title={t("files.sendTitle")}
-              onClick={() => void handleUpload()}
-            >
-              {t("files.sendBtn")}
-            </button>
+            <div className="row" style={{ gap: 8 }}>
+              <label className="check" style={{ fontSize: 11 }} title={t("files.showHiddenTitle")}>
+                <input
+                  type="checkbox"
+                  checked={showHidden}
+                  onChange={(e) => setShowHidden(e.target.checked)}
+                />
+                {t("files.showHidden")}
+              </label>
+              <button
+                className="btn primary"
+                disabled={!selectedLocal}
+                title={t("files.sendTitle")}
+                onClick={() => void handleUpload()}
+              >
+                {t("files.sendBtn")}
+              </button>
+            </div>
           </div>
           <div className="row">
             <button
@@ -240,7 +256,7 @@ export function FileManager({ targetHost }: Props) {
             </div>
           )}
           <div className="file-list">
-            {localEntries.map((e) => (
+            {visibleLocalEntries.map((e) => (
               <div
                 key={e.name}
                 className={`file-row ${selectedLocal === e.name ? "selected" : ""}`}
@@ -250,11 +266,11 @@ export function FileManager({ targetHost }: Props) {
                 }}
               >
                 <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                  {e.is_dir ? "📁 " : "📄 "}
+                  {e.is_symlink ? "🔗 " : e.is_dir ? "📁 " : "📄 "}
                   {e.name}
                 </span>
                 <span style={{ color: "var(--muted)", flexShrink: 0, marginLeft: 8 }}>
-                  {e.is_dir ? t("files.folderLabel") : formatSize(e.size)}
+                  {e.is_dir ? (e.is_symlink ? t("files.linkLabel") : t("files.folderLabel")) : formatSize(e.size)}
                 </span>
               </div>
             ))}
@@ -392,7 +408,7 @@ export function FileManager({ targetHost }: Props) {
             </div>
           )}
           <div className="file-list">
-            {remoteEntries.map((e) => (
+            {visibleRemoteEntries.map((e) => (
               <div
                 key={e.name}
                 className={`file-row ${selectedRemote === e.name ? "selected" : ""}`}
@@ -402,11 +418,11 @@ export function FileManager({ targetHost }: Props) {
                 }}
               >
                 <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                  {e.is_dir ? "📁 " : "📄 "}
+                  {e.is_symlink ? "🔗 " : e.is_dir ? "📁 " : "📄 "}
                   {e.name}
                 </span>
                 <span style={{ color: "var(--muted)", flexShrink: 0, marginLeft: 8 }}>
-                  {e.is_dir ? t("files.folderLabel") : formatSize(e.size)}
+                  {e.is_dir ? (e.is_symlink ? t("files.linkLabel") : t("files.folderLabel")) : formatSize(e.size)}
                 </span>
               </div>
             ))}

@@ -255,12 +255,21 @@ async fn dispatch_host_request(req: &LocalRequest, ctx: &HostIpcContext) -> (Loc
                 }
             };
             let ttl = pair_req.ttl_secs.map(Duration::from_secs);
-            let created = ctx.pairing.create_ticket(role, ttl);
+            let session_ttl = pair_req.session_ttl_secs.map(Duration::from_secs);
+            let created =
+                ctx.pairing
+                    .create_ticket_with_options(role, ttl, pair_req.ephemeral, session_ttl);
+            let relay_only = ctx.host_config.read().await.relay_only;
             let addr = ctx.endpoint.addr();
+            let direct_addrs = if relay_only {
+                Vec::new()
+            } else {
+                addr.ip_addrs().copied().collect()
+            };
             let ticket = PairingTicket {
                 endpoint_id: ctx.endpoint.id(),
                 relay_url: addr.relay_urls().next().cloned(),
-                direct_addrs: addr.ip_addrs().copied().collect(),
+                direct_addrs,
                 pair_secret: created.secret,
             };
             match ticket.encode() {
@@ -588,11 +597,24 @@ pub async fn host_pair(
     role: Role,
     ttl_secs: Option<u64>,
 ) -> Result<HostPairResponse, HostError> {
+    host_pair_with_options(paths, role, ttl_secs, false, None).await
+}
+
+/// Requests a one-time pairing ticket with optional ephemeral zero-persistence and session TTL.
+pub async fn host_pair_with_options(
+    paths: &ConfigPaths,
+    role: Role,
+    ttl_secs: Option<u64>,
+    ephemeral: bool,
+    session_ttl_secs: Option<u64>,
+) -> Result<HostPairResponse, HostError> {
     let resp = send_host_request(
         paths,
         LocalRequest::new(local_request::Kind::HostPair(HostPairRequest {
             role: role.as_str().to_owned(),
             ttl_secs,
+            ephemeral,
+            session_ttl_secs,
         })),
     )
     .await?;
@@ -1203,8 +1225,19 @@ mod win {
 
     impl PipeServerListener {
         pub fn bind(pipe_name: &str) -> Result<Self, HostError> {
-            let next_server = create_owner_only_named_pipe(pipe_name, true)
-                .map_err(|e| HostError::io(format!("create Named Pipe `{pipe_name}`"), e))?;
+            let next_server = create_owner_only_named_pipe(pipe_name, true).map_err(|e| {
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+                ) {
+                    HostError::IpcRejected {
+                        code: natmux_proto::ErrorCode::Busy,
+                        message: "host is already running for this config directory".to_owned(),
+                    }
+                } else {
+                    HostError::io(format!("create Named Pipe `{pipe_name}`"), e)
+                }
+            })?;
             Ok(Self {
                 pipe_name: pipe_name.to_owned(),
                 next_server,

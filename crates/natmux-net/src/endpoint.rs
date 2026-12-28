@@ -41,6 +41,8 @@ pub struct EndpointConfig {
     pub address_lookup: AddressLookupMode,
     /// Enables LAN mDNS discovery (`MdnsAddressLookup`).
     pub lan_discovery: bool,
+    /// Forces relay-only transport (disables mDNS discovery).
+    pub relay_only: bool,
     /// QUIC keep-alive packet interval (defaults to 5s).
     pub keep_alive_interval: Duration,
     /// QUIC connection idle timeout (defaults to 30s).
@@ -61,7 +63,8 @@ impl EndpointConfig {
             listen_port: Some(cfg.listen_port),
             relay_mode: cfg.relay.to_iroh_relay_mode()?,
             address_lookup: cfg.address_lookup,
-            lan_discovery: cfg.lan_discovery,
+            lan_discovery: cfg.lan_discovery && !cfg.relay_only,
+            relay_only: cfg.relay_only,
             keep_alive_interval: Duration::from_secs(KEEPALIVE_SECS),
             idle_timeout: Duration::from_secs(QUIC_IDLE_TIMEOUT_SECS),
             max_concurrent_bidi_streams: DEFAULT_MAX_BIDI_STREAMS,
@@ -78,7 +81,8 @@ impl EndpointConfig {
             listen_port: None,
             relay_mode: cfg.effective_relay().to_iroh_relay_mode()?,
             address_lookup: cfg.effective_address_lookup(),
-            lan_discovery: cfg.lan_discovery,
+            lan_discovery: cfg.lan_discovery && !cfg.relay_only,
+            relay_only: cfg.relay_only,
             keep_alive_interval: Duration::from_secs(KEEPALIVE_SECS),
             idle_timeout: Duration::from_secs(QUIC_IDLE_TIMEOUT_SECS),
             max_concurrent_bidi_streams: DEFAULT_MAX_BIDI_STREAMS,
@@ -98,6 +102,7 @@ impl EndpointConfig {
             relay_mode: RelayMode::Disabled,
             address_lookup: AddressLookupMode::None,
             lan_discovery: false,
+            relay_only: false,
             keep_alive_interval: Duration::from_secs(KEEPALIVE_SECS),
             idle_timeout: Duration::from_secs(QUIC_IDLE_TIMEOUT_SECS),
             max_concurrent_bidi_streams: DEFAULT_MAX_BIDI_STREAMS,
@@ -199,6 +204,7 @@ impl ActiveConnectionRegistry {
 pub struct NatmuxEndpoint {
     endpoint: Endpoint,
     alpn: Vec<u8>,
+    relay_only: bool,
     registry: Arc<ActiveConnectionRegistry>,
 }
 
@@ -212,7 +218,9 @@ impl NatmuxEndpoint {
             .relay_mode(cfg.relay_mode)
             .transport_config(transport_config);
 
-        if let Some(addr) = cfg.bind_addr {
+        if cfg.relay_only {
+            builder = builder.clear_ip_transports();
+        } else if let Some(addr) = cfg.bind_addr {
             builder = builder.bind_addr(addr)?;
         } else if let Some(port) = cfg.listen_port {
             builder = builder.bind_addr(SocketAddr::V4(SocketAddrV4::new(
@@ -224,7 +232,7 @@ impl NatmuxEndpoint {
         if cfg.address_lookup == AddressLookupMode::Dns {
             builder = builder.address_lookup(DnsAddressLookup::n0_dns());
         }
-        if cfg.lan_discovery {
+        if cfg.lan_discovery && !cfg.relay_only {
             builder = builder.address_lookup(MdnsAddressLookup::builder());
         }
 
@@ -232,6 +240,7 @@ impl NatmuxEndpoint {
         Ok(Self {
             endpoint,
             alpn: cfg.alpn,
+            relay_only: cfg.relay_only,
             registry: Arc::new(ActiveConnectionRegistry::new()),
         })
     }
@@ -273,7 +282,14 @@ impl NatmuxEndpoint {
         timeout: Duration,
     ) -> Result<NatmuxConnection, NetError> {
         let mut addr: EndpointAddr = addr.into();
-        if addr.id != self.endpoint.id() {
+        if self.relay_only {
+            addr = EndpointAddr::from_parts(
+                addr.id,
+                addr.addrs
+                    .into_iter()
+                    .filter(|tr| !matches!(tr, iroh::TransportAddr::Ip(_))),
+            );
+        } else if addr.id != self.endpoint.id() {
             let local_ips: std::collections::HashSet<std::net::IpAddr> =
                 self.endpoint.addr().ip_addrs().map(|s| s.ip()).collect();
             if !local_ips.is_empty() {
@@ -337,6 +353,9 @@ pub fn build_transport_config(cfg: &EndpointConfig) -> Result<QuicTransportConfi
     let mut builder = QuicTransportConfig::builder()
         .keep_alive_interval(cfg.keep_alive_interval)
         .max_idle_timeout(Some(cfg.idle_timeout.try_into()?))
+        .stream_receive_window(VarInt::from_u32(16 * 1024 * 1024))
+        .receive_window(VarInt::from_u32(32 * 1024 * 1024))
+        .send_window(32 * 1024 * 1024)
         .datagram_receive_buffer_size(Some(DEFAULT_DATAGRAM_BUFFER_BYTES))
         .datagram_send_buffer_size(DEFAULT_DATAGRAM_BUFFER_BYTES)
         .max_concurrent_bidi_streams(cfg.max_concurrent_bidi_streams.into())

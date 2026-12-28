@@ -13,7 +13,9 @@ use natmux_proto::wire::local_ipc::{
     ListPeersResponse, LocalIpcFrame, LocalRequest, LocalResponse, OpenStreamRequest,
     PairByPasswordRequest, PairRequest, PairResponse, RemoteSessionsListRequest, RenameRequest,
     SetAddrRequest, ShutdownRequest, StatusRequest, StreamOpenedResponse, SubscribeVideoRequest,
-    UpgradeHostRequest, UpgradeHostResponse, VideoBridgeResponse, local_request, local_response,
+    SupportOfferCancelRequest, SupportOfferConnectedResponse, SupportOfferRequest,
+    SupportOfferResponse, SupportOfferWaitRequest, UpgradeHostRequest, UpgradeHostResponse,
+    VideoBridgeResponse, local_request, local_response,
 };
 use natmux_proto::wire::pty::PtySessionsList;
 use natmux_proto::wire::screen::{
@@ -273,6 +275,46 @@ impl DaemonClient {
         }
     }
 
+    /// Creates a pending reverse support offer on the client daemon.
+    pub async fn support_offer_create(
+        &self,
+        req: SupportOfferRequest,
+    ) -> Result<SupportOfferResponse, ClientError> {
+        let local_req = LocalRequest::new(local_request::Kind::SupportOfferCreate(req));
+        match self.rpc(local_req).await? {
+            local_response::Kind::SupportOffer(resp) => Ok(resp),
+            other => Err(unexpected_kind("SupportOffer", &other)),
+        }
+    }
+
+    /// Waits for a remote peer to redeem a pending reverse support offer.
+    pub async fn support_offer_wait(
+        &self,
+        offer_id: &str,
+        timeout_secs: u64,
+    ) -> Result<SupportOfferConnectedResponse, ClientError> {
+        let local_req = LocalRequest::new(local_request::Kind::SupportOfferWait(
+            SupportOfferWaitRequest {
+                offer_id: offer_id.to_owned(),
+                timeout_secs,
+            },
+        ));
+        match self.rpc(local_req).await? {
+            local_response::Kind::SupportOfferConnected(resp) => Ok(resp),
+            other => Err(unexpected_kind("SupportOfferConnected", &other)),
+        }
+    }
+
+    /// Cancels an unredeemed reverse support offer on the client daemon.
+    pub async fn support_offer_cancel(&self, offer_id: &str) -> Result<(), ClientError> {
+        let local_req = LocalRequest::new(local_request::Kind::SupportOfferCancel(
+            SupportOfferCancelRequest {
+                offer_id: offer_id.to_owned(),
+            },
+        ));
+        expect_ok(self.rpc(local_req).await?)
+    }
+
     /// Opens a proxied bidirectional `Screen` control stream to `target_host`.
     pub async fn open_screen_stream(
         &self,
@@ -331,6 +373,24 @@ impl DaemonClient {
         Err(ClientError::UnexpectedIpcResponse(
             "screen stream closed before returning sources".to_owned(),
         ))
+    }
+
+    /// Removes one virtual display on `target_host`, or all virtual displays when `monitor_name` is empty.
+    pub async fn remove_virtual_display(
+        &self,
+        target_host: &str,
+        monitor_name: &str,
+    ) -> Result<(), ClientError> {
+        let open = ScreenOpen {
+            op: Some(screen_open::Op::RemoveVirtualDisplay(
+                natmux_proto::wire::screen::ScreenRemoveVirtualDisplayRequest {
+                    monitor_name: monitor_name.to_owned(),
+                },
+            )),
+        };
+        let (_opened, mut stream) = self.open_screen_stream(target_host, open).await?;
+        let _ = stream.finish_write().await;
+        Ok(())
     }
 
     /// Captures a single PNG screenshot of a monitor or window on `target_host`.
@@ -549,6 +609,15 @@ pub async fn ensure_daemon_running_with_timeout(
         return Ok(client);
     }
 
+    // Fail fast with exact TOML parse errors instead of waiting 5s for a crashing daemon.
+    let paths = ConfigPaths::from_dir(config_dir);
+    if paths.client_config().exists() {
+        natmux_net::ClientConfig::load_or_init(&paths.client_config())?;
+    }
+    if paths.peers().exists() {
+        natmux_net::PeersStore::load_or_init(&paths.peers())?;
+    }
+
     let mut child = spawn_detached_daemon(config_dir, exe_path)?;
     let deadline = Instant::now() + startup_timeout;
     let mut backoff = INITIAL_BACKOFF;
@@ -660,6 +729,8 @@ fn unexpected_kind(expected: &str, actual: &local_response::Kind) -> ClientError
         local_response::Kind::HostPtyEvents(_) => "HostPtyEvents",
         local_response::Kind::UpgradeHost(_) => "UpgradeHost",
         local_response::Kind::HostUpgradeStatus(_) => "HostUpgradeStatus",
+        local_response::Kind::SupportOffer(_) => "SupportOffer",
+        local_response::Kind::SupportOfferConnected(_) => "SupportOfferConnected",
     };
     ClientError::UnexpectedIpcResponse(format!(
         "expected `{expected}` response, got `{actual_name}`"

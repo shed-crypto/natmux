@@ -1,4 +1,4 @@
-//! Windows-specific native clipboard access and low-level keyboard capture hook (`WH_KEYBOARD_LL`).
+//! Windows-specific low-level keyboard/mouse capture hook (`WH_KEYBOARD_LL` / `WH_MOUSE_LL`).
 
 #[cfg(windows)]
 mod imp {
@@ -8,15 +8,7 @@ mod imp {
 
     use tokio::sync::mpsc;
     use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, RECT, WPARAM};
-    use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
-        OpenClipboard, SetClipboardData,
-    };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::System::Memory::{
-        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
-    };
-    use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, VK_CONTROL, VK_MENU, VK_RCONTROL, VK_SHIFT,
     };
@@ -53,76 +45,6 @@ mod imp {
     static WEBVIEW_PIDS: OnceLock<Mutex<Vec<u32>>> = OnceLock::new();
     static OUR_HWNDS: OnceLock<Mutex<Vec<isize>>> = OnceLock::new();
     static EVENT_TX: OnceLock<mpsc::UnboundedSender<HookEvent>> = OnceLock::new();
-
-    struct ClipboardGuard;
-    impl Drop for ClipboardGuard {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = CloseClipboard();
-            }
-        }
-    }
-
-    /// Returns the Windows clipboard sequence number without opening the clipboard.
-    pub fn clipboard_sequence_number() -> u32 {
-        unsafe { GetClipboardSequenceNumber() }
-    }
-
-    /// Reads current UTF-8 text from the Windows system clipboard, if available.
-    pub fn read_clipboard_text() -> Option<String> {
-        unsafe {
-            if OpenClipboard(ptr::null_mut()) == 0 {
-                return None;
-            }
-            let _guard = ClipboardGuard;
-            let handle = GetClipboardData(CF_UNICODETEXT as u32);
-            if handle.is_null() {
-                return None;
-            }
-            let ptr = GlobalLock(handle.cast()) as *const u16;
-            if ptr.is_null() {
-                return None;
-            }
-            let mut len = 0usize;
-            while len < 1024 * 1024 && *ptr.add(len) != 0 {
-                len += 1;
-            }
-            let slice = std::slice::from_raw_parts(ptr, len);
-            let text = String::from_utf16_lossy(slice);
-            let _ = GlobalUnlock(handle.cast());
-            Some(text)
-        }
-    }
-
-    /// Writes UTF-8 text into the Windows system clipboard as `CF_UNICODETEXT`.
-    pub fn write_clipboard_text(text: &str) -> Result<(), String> {
-        let mut wide: Vec<u16> = text.encode_utf16().collect();
-        wide.push(0);
-        let bytes_len = wide.len() * std::mem::size_of::<u16>();
-        unsafe {
-            if OpenClipboard(ptr::null_mut()) == 0 {
-                return Err("failed to open Windows clipboard".to_owned());
-            }
-            let _guard = ClipboardGuard;
-            if EmptyClipboard() == 0 {
-                return Err("failed to clear Windows clipboard".to_owned());
-            }
-            let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes_len);
-            if hmem.is_null() {
-                return Err("GlobalAlloc failed for clipboard".to_owned());
-            }
-            let dst = GlobalLock(hmem) as *mut u16;
-            if dst.is_null() {
-                return Err("GlobalLock failed for clipboard".to_owned());
-            }
-            ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
-            let _ = GlobalUnlock(hmem);
-            if SetClipboardData(CF_UNICODETEXT as u32, hmem).is_null() {
-                return Err("SetClipboardData failed".to_owned());
-            }
-        }
-        Ok(())
-    }
 
     /// Starts the background `WH_KEYBOARD_LL` pump once and returns the event receiver.
     pub fn init_keyboard_hook() -> mpsc::UnboundedReceiver<HookEvent> {
@@ -512,9 +434,8 @@ mod imp {
 
 #[cfg(windows)]
 pub use imp::{
-    HookEvent, clipboard_sequence_number, init_keyboard_hook, keyboard_hook_status,
-    read_clipboard_text, set_keyboard_capture, set_relative_mouse, set_webview_pid,
-    add_window_hwnd, take_relative_mouse_delta, write_clipboard_text,
+    HookEvent, add_window_hwnd, init_keyboard_hook, keyboard_hook_status, set_keyboard_capture,
+    set_relative_mouse, set_webview_pid, take_relative_mouse_delta,
 };
 
 #[cfg(not(windows))]
@@ -523,15 +444,6 @@ mod imp {
     pub enum HookEvent {
         Key { hid_usage: u32, pressed: bool },
         Escaped,
-    }
-    pub fn clipboard_sequence_number() -> u32 {
-        0
-    }
-    pub fn read_clipboard_text() -> Option<String> {
-        None
-    }
-    pub fn write_clipboard_text(_text: &str) -> Result<(), String> {
-        Ok(())
     }
     pub fn init_keyboard_hook() -> tokio::sync::mpsc::UnboundedReceiver<HookEvent> {
         tokio::sync::mpsc::unbounded_channel().1
@@ -550,7 +462,6 @@ mod imp {
 
 #[cfg(not(windows))]
 pub use imp::{
-    HookEvent, clipboard_sequence_number, init_keyboard_hook, keyboard_hook_status,
-    read_clipboard_text, set_keyboard_capture, set_relative_mouse, set_webview_pid,
-    add_window_hwnd, take_relative_mouse_delta, write_clipboard_text,
+    HookEvent, add_window_hwnd, init_keyboard_hook, keyboard_hook_status, set_keyboard_capture,
+    set_relative_mouse, set_webview_pid, take_relative_mouse_delta,
 };

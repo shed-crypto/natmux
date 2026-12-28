@@ -189,6 +189,10 @@ impl InputInjector {
 
     /// Applies a decoded [`InputFrame`] to the host desktop session.
     pub fn apply(&mut self, frame: InputFrame, monitor_rect: (i32, i32, u32, u32)) {
+        #[cfg(windows)]
+        {
+            let _ = crate::service::switch_to_active_input_desktop();
+        }
         match frame {
             InputFrame::Key(ev) => self.inject_key(ev),
             InputFrame::MouseAbs(ev) => self.inject_mouse_abs(ev, monitor_rect),
@@ -196,6 +200,7 @@ impl InputInjector {
             InputFrame::MouseButton(ev) => self.inject_mouse_button(ev),
             InputFrame::MouseWheel(ev) => platform::send_mouse_wheel(ev.delta_x, ev.delta_y),
             InputFrame::LockState(ev) => platform::sync_lock_state(ev),
+            InputFrame::TextInput(ev) => platform::send_text_input(&ev.text),
             InputFrame::ReleaseAll | InputFrame::Close => self.release_all(),
             InputFrame::Header(_) => {}
         }
@@ -252,14 +257,16 @@ impl Drop for InputInjector {
 mod platform {
     use std::mem::size_of;
 
+    use natmux_proto::constants::MAX_TEXT_INPUT_BYTES;
     use natmux_proto::wire::input::LockStateEvent;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
-        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE,
-        MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
-        MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-        MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
-        SendInput, VK_CAPITAL, VK_NUMLOCK, VK_SCROLL,
+        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE,
+        MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+        MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
+        MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN,
+        MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VK_CAPITAL, VK_NUMLOCK, VK_RETURN, VK_SCROLL,
+        VK_TAB,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
@@ -462,6 +469,76 @@ mod platform {
         toggle_if_needed(VK_SCROLL as i32, 0x46, ev.scroll_lock);
     }
 
+    pub fn send_text_input(text: &str) {
+        if text.is_empty() || text.len() > MAX_TEXT_INPUT_BYTES {
+            return;
+        }
+        let mut batch: Vec<INPUT> = Vec::with_capacity(64);
+        let flush = |buf: &mut Vec<INPUT>| {
+            if !buf.is_empty() {
+                unsafe {
+                    SendInput(buf.len() as u32, buf.as_ptr(), size_of::<INPUT>() as i32);
+                }
+                buf.clear();
+            }
+        };
+        let push_vk = |buf: &mut Vec<INPUT>, vk: u16| {
+            for flags in [Default::default(), KEYEVENTF_KEYUP] {
+                buf.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: vk,
+                            wScan: 0,
+                            dwFlags: flags,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                });
+            }
+        };
+        let push_unicode = |buf: &mut Vec<INPUT>, unit: u16| {
+            for flags in [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP] {
+                buf.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: 0,
+                            wScan: unit,
+                            dwFlags: flags,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                });
+            }
+        };
+
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\r' {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                push_vk(&mut batch, VK_RETURN);
+            } else if ch == '\n' {
+                push_vk(&mut batch, VK_RETURN);
+            } else if ch == '\t' {
+                push_vk(&mut batch, VK_TAB);
+            } else {
+                let mut utf16 = [0u16; 2];
+                for &mut unit in ch.encode_utf16(&mut utf16) {
+                    push_unicode(&mut batch, unit);
+                }
+            }
+            if batch.len() >= 60 {
+                flush(&mut batch);
+            }
+        }
+        flush(&mut batch);
+    }
+
     fn toggle_if_needed(vk: i32, scan: u16, desired: bool) {
         let current = (unsafe { GetKeyState(vk) } & 0x0001) != 0;
         if current != desired {
@@ -489,6 +566,7 @@ mod platform {
     pub fn send_mouse_button(_button: u32, _pressed: bool) {}
     pub fn send_mouse_wheel(_delta_x: i32, _delta_y: i32) {}
     pub fn sync_lock_state(_ev: LockStateEvent) {}
+    pub fn send_text_input(_text: &str) {}
 }
 
 #[cfg(test)]

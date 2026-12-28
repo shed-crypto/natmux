@@ -1,5 +1,11 @@
 import { useEffect, useRef, useState } from "react";
-import { api, type AccountStatus, type PeerStatus, type PeersList } from "./api/tauri";
+import {
+  api,
+  type AccountStatus,
+  type PeerStatus,
+  type PeersList,
+  type SupportSessionStatus,
+} from "./api/tauri";
 import { ScreenViewer } from "./components/ScreenViewer";
 import { TerminalTabs } from "./components/TerminalTabs";
 import { FileManager } from "./components/FileManager";
@@ -50,10 +56,12 @@ type MainSection = "computers" | "local_host" | "account";
 
 function SessionWindow({
   initialHost,
+  initialSource,
   theme,
   toggleTheme,
 }: {
   initialHost: string;
+  initialSource?: string;
   theme: ThemeMode;
   toggleTheme: () => void;
 }) {
@@ -151,8 +159,11 @@ function SessionWindow({
       <main className="main-area">
         <div className="host-tabsbar">
           {openHosts.map((h) => {
-            const isOnline = peers.saved.some((p) => p.name === h && p.connected);
             const active = activeHost === h;
+            const isOnline =
+              active && peerStatus
+                ? peerStatus.connected
+                : peers.saved.some((p) => p.name === h && p.connected);
             return (
               <div
                 key={h}
@@ -240,19 +251,20 @@ function SessionWindow({
                     className="btn"
                     disabled={upgrading}
                     title={t("tab.upgradeTitle")}
-                    onClick={async () => {
+                    onClick={async (e) => {
+                      const force = e.shiftKey;
                       setError(null);
                       setUpgradeInfo(null);
                       setUpgrading(true);
                       try {
-                        const res = await api.upgradeHost(activeHost);
+                        const res = await api.upgradeHost(activeHost, undefined, force);
                         setUpgradeInfo(res.detail);
                         setReconnectSeq((n) => n + 1);
                         try {
                           setPeerStatus(await api.peerStatus(activeHost));
                         } catch {}
-                      } catch (e) {
-                        setError(String(e));
+                      } catch (err) {
+                        setError(String(err));
                       } finally {
                         setUpgrading(false);
                       }
@@ -280,9 +292,37 @@ function SessionWindow({
           {error && (
             <div className="error-banner">
               <span>{error}</span>
-              <button className="banner-close" onClick={() => setError(null)}>
-                ×
-              </button>
+              <div className="row" style={{ gap: 6, flexShrink: 0 }}>
+                {!upgrading &&
+                  activeHost &&
+                  /(--force|already|same version)/i.test(error) && (
+                    <button
+                      className="btn warn"
+                      onClick={async () => {
+                        setError(null);
+                        setUpgradeInfo(null);
+                        setUpgrading(true);
+                        try {
+                          const res = await api.upgradeHost(activeHost, undefined, true);
+                          setUpgradeInfo(res.detail);
+                          setReconnectSeq((n) => n + 1);
+                          try {
+                            setPeerStatus(await api.peerStatus(activeHost));
+                          } catch {}
+                        } catch (err) {
+                          setError(String(err));
+                        } finally {
+                          setUpgrading(false);
+                        }
+                      }}
+                    >
+                      {t("tab.upgradeForce")}
+                    </button>
+                  )}
+                <button className="banner-close" onClick={() => setError(null)}>
+                  ×
+                </button>
+              </div>
             </div>
           )}
           {upgrading && (
@@ -325,6 +365,7 @@ function SessionWindow({
                 <ScreenViewer
                   key={activeHost}
                   targetHost={activeHost}
+                  initialSourceId={activeHost === initialHost ? initialSource : undefined}
                   upgrading={upgrading}
                   reconnectSeq={reconnectSeq}
                 />
@@ -358,7 +399,7 @@ function MainLauncherWindow({ theme, toggleTheme }: { theme: ThemeMode; toggleTh
   const { locale, setLocale, t } = useI18n();
   const [peers, setPeers] = useState<PeersList>({ saved: [], discovered: [] });
   const [selectedHost, setSelectedHost] = useState<string | null>(null);
-  const [peerStatus, setPeerStatus] = useState<PeerStatus | null>(null);
+  const [peerStatuses, setPeerStatuses] = useState<Record<string, PeerStatus>>({});
   const [section, setSection] = useState<MainSection>("computers");
   const [account, setAccount] = useState<AccountStatus | null>(null);
   const [localHostRunning, setLocalHostRunning] = useState(false);
@@ -373,7 +414,38 @@ function MainLauncherWindow({ theme, toggleTheme }: { theme: ThemeMode; toggleTh
   const [copiedField, setCopiedField] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [daemonDisconnected, setDaemonDisconnected] = useState(false);
+  const [supportStatus, setSupportStatus] = useState<SupportSessionStatus | null>(null);
   const daemonFailCountRef = useRef(0);
+  const statusPollInFlightRef = useRef(false);
+
+  const pollAllPeerStatuses = async (names: string[]) => {
+    if (names.length === 0 || statusPollInFlightRef.current) return;
+    statusPollInFlightRef.current = true;
+    try {
+      const results = await Promise.allSettled(
+        names.map(async (name) => [name, await api.peerStatus(name)] as const),
+      );
+      setPeerStatuses((prev) => {
+        const next = { ...prev };
+        for (const r of results) {
+          if (r.status === "fulfilled") {
+            next[r.value[0]] = r.value[1];
+          }
+        }
+        return next;
+      });
+    } finally {
+      statusPollInFlightRef.current = false;
+    }
+  };
+
+  useEffect(() => {
+    void api.supportSessionStatus().then(setSupportStatus).catch(() => {});
+    const unlisten = api.onSupportSessionEnded(() => setSupportStatus(null));
+    return () => {
+      void unlisten.then((u) => u());
+    };
+  }, []);
 
   const copyText = (field: string, value: string | null | undefined) => {
     if (!value) return;
@@ -425,17 +497,26 @@ function MainLauncherWindow({ theme, toggleTheme }: { theme: ThemeMode; toggleTh
     return () => window.clearInterval(t);
   }, []);
 
+  const savedNamesKey = peers.saved.map((p) => p.name).join("\0");
+
   useEffect(() => {
-    if (!selectedHost) {
-      setPeerStatus(null);
+    const names = savedNamesKey ? savedNamesKey.split("\0") : [];
+    if (names.length === 0) {
+      setPeerStatuses({});
       return;
     }
+    void pollAllPeerStatuses(names);
+    const t = window.setInterval(() => void pollAllPeerStatuses(names), 6000);
+    return () => window.clearInterval(t);
+  }, [savedNamesKey]);
+
+  useEffect(() => {
+    if (!selectedHost) return;
     const pollStatus = async () => {
       try {
-        setPeerStatus(await api.peerStatus(selectedHost));
-      } catch {
-        setPeerStatus(null);
-      }
+        const st = await api.peerStatus(selectedHost);
+        setPeerStatuses((prev) => ({ ...prev, [selectedHost]: st }));
+      } catch {}
     };
     void pollStatus();
     const t = window.setInterval(() => void pollStatus(), 3000);
@@ -446,51 +527,53 @@ function MainLauncherWindow({ theme, toggleTheme }: { theme: ThemeMode; toggleTh
     <div className="app-shell">
       <aside className="sidebar">
         <div className="sidebar-header">
-          <span>natmux</span>
-          <div className="row" style={{ gap: 4 }}>
-            <select
-              className="select"
-              style={{ padding: "2px 4px", fontSize: 10, fontWeight: 600 }}
-              title={t("app.language")}
-              value={locale}
-              onChange={(e) => setLocale(e.target.value as typeof locale)}
-            >
-              {SUPPORTED_LOCALES.map((l) => (
-                <option key={l.code} value={l.code}>
-                  {l.label}
-                </option>
-              ))}
-            </select>
-            <button
-              className="btn icon"
-              style={{ padding: "2px 5px" }}
-              title={theme === "dark" ? t("app.lightTheme") : t("app.darkTheme")}
-              onClick={toggleTheme}
-            >
-              {theme === "dark" ? <IconSun size={12} /> : <IconMoon size={12} />}
-            </button>
-            <button
-              className={`btn ${localHostRunning ? "ok" : ""}`}
-              style={{ padding: "2px 8px", fontSize: 11 }}
-              disabled={localHostBusy}
-              title={t("app.hostToggleTitle")}
-              onClick={async () => {
-                setLocalHostBusy(true);
-                try {
-                  if (localHostRunning) await api.hostStop();
-                  else await api.hostStart();
-                } catch (e) {
-                  setError(String(e));
-                } finally {
-                  await refreshLocalHost();
-                  setLocalHostBusy(false);
-                }
-              }}
-            >
-              <span className={`dot ${localHostRunning ? "online" : ""}`} />
-              {localHostBusy ? "..." : localHostRunning ? t("app.hostOn") : t("app.hostOff")}
-            </button>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <span>natmux</span>
+            <div className="row" style={{ gap: 4, flexWrap: "nowrap" }}>
+              <select
+                className="select"
+                style={{ padding: "2px 4px", fontSize: 10, fontWeight: 600 }}
+                title={t("app.language")}
+                value={locale}
+                onChange={(e) => setLocale(e.target.value as typeof locale)}
+              >
+                {SUPPORTED_LOCALES.map((l) => (
+                  <option key={l.code} value={l.code}>
+                    {l.label}
+                  </option>
+                ))}
+              </select>
+              <button
+                className="btn icon"
+                style={{ padding: "2px 5px" }}
+                title={theme === "dark" ? t("app.lightTheme") : t("app.darkTheme")}
+                onClick={toggleTheme}
+              >
+                {theme === "dark" ? <IconSun size={12} /> : <IconMoon size={12} />}
+              </button>
+            </div>
           </div>
+          <button
+            className={`btn ${localHostRunning ? "ok" : ""}`}
+            style={{ width: "100%", justifyContent: "center", padding: "4px 8px", fontSize: 11 }}
+            disabled={localHostBusy}
+            title={t("app.hostToggleTitle")}
+            onClick={async () => {
+              setLocalHostBusy(true);
+              try {
+                if (localHostRunning) await api.hostStop();
+                else await api.hostStart();
+              } catch (e) {
+                setError(String(e));
+              } finally {
+                await refreshLocalHost();
+                setLocalHostBusy(false);
+              }
+            }}
+          >
+            <span className={`dot ${localHostRunning ? "online" : ""}`} />
+            {localHostBusy ? "..." : localHostRunning ? t("app.hostOn") : t("app.hostOff")}
+          </button>
         </div>
 
         <div className="nav-tabs" style={{ flexDirection: "column", gap: 2 }}>
@@ -520,6 +603,44 @@ function MainLauncherWindow({ theme, toggleTheme }: { theme: ThemeMode; toggleTh
 
       <main className="main-area">
         <div className="content">
+          {supportStatus?.active && (
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 10,
+                padding: "8px 12px",
+                borderRadius: 6,
+                background: "#b42318",
+                color: "#ffffff",
+                fontWeight: 600,
+                fontSize: 12,
+              }}
+            >
+              <span>
+                {t("support.activeBanner", {
+                  label: supportStatus.label,
+                  role: supportStatus.role,
+                })}
+              </span>
+              <button
+                className="btn"
+                style={{
+                  background: "#ffffff",
+                  color: "#b42318",
+                  borderColor: "#ffffff",
+                  fontWeight: 700,
+                }}
+                onClick={async () => {
+                  await api.stopSupportSession();
+                  setSupportStatus(null);
+                }}
+              >
+                {t("support.stopBtn")}
+              </button>
+            </div>
+          )}
           {daemonDisconnected && (
             <div className="badge warn" style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
               <span>{t("app.daemonDisconnected")}</span>
@@ -535,7 +656,7 @@ function MainLauncherWindow({ theme, toggleTheme }: { theme: ThemeMode; toggleTh
           )}
 
           {section === "local_host" ? (
-            <HostPanel />
+            <HostPanel onSupportChanged={setSupportStatus} />
           ) : section === "account" ? (
             <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10, maxWidth: 560 }}>
               <strong>{t("account.title")}</strong>
@@ -731,6 +852,8 @@ function MainLauncherWindow({ theme, toggleTheme }: { theme: ThemeMode; toggleTh
               ) : (
                 peers.saved.map((p) => {
                   const active = selectedHost === p.name;
+                  const st = peerStatuses[p.name] ?? null;
+                  const isOnline = st ? st.connected : p.connected;
                   return (
                     <div
                       key={p.endpoint_id}
@@ -740,13 +863,13 @@ function MainLauncherWindow({ theme, toggleTheme }: { theme: ThemeMode; toggleTh
                     >
                       <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
                         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                          <span className={`dot ${p.connected ? "online" : ""}`} style={{ marginRight: 0 }} />
+                          <span className={`dot ${isOnline ? "online" : ""}`} style={{ marginRight: 0 }} />
                           <strong style={{ fontSize: 13 }}>{p.name}</strong>
-                          {active && peerStatus && (
-                            <span className={`badge ${peerStatus.connected ? "ok" : "warn"}`}>
-                              {peerStatus.host_version ? `v${peerStatus.host_version} · ` : ""}
-                              {peerStatus.path_kind}
-                              {peerStatus.rtt_ms !== null ? ` · ${peerStatus.rtt_ms.toFixed(1)} ms` : ""}
+                          {st && (st.connected || active) && (
+                            <span className={`badge ${st.connected ? "ok" : "warn"}`}>
+                              {st.host_version ? `v${st.host_version} · ` : ""}
+                              {st.path_kind}
+                              {st.rtt_ms !== null ? ` · ${st.rtt_ms.toFixed(1)} ms` : ""}
                             </span>
                           )}
                         </div>
@@ -816,10 +939,16 @@ export function App() {
   const params = new URLSearchParams(window.location.search);
   const winKind = params.get("window");
   const initialHost = params.get("host") ?? "";
+  const initialSource = params.get("source") ?? undefined;
   return (
     <I18nProvider>
       {winKind === "session" ? (
-        <SessionWindow initialHost={initialHost} theme={theme} toggleTheme={toggleTheme} />
+        <SessionWindow
+          initialHost={initialHost}
+          initialSource={initialSource}
+          theme={theme}
+          toggleTheme={toggleTheme}
+        />
       ) : (
         <MainLauncherWindow theme={theme} toggleTheme={toggleTheme} />
       )}

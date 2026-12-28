@@ -66,9 +66,18 @@ pub fn print_error(err: &CliError, format: OutputFormat) {
             eprintln!("error: {err}");
         }
         OutputFormat::Json => {
+            let code = match err {
+                CliError::Client(natmux_client::ClientError::Timeout(_))
+                | CliError::Net(natmux_net::NetError::Timeout(_)) => Some("Timeout"),
+                CliError::Client(natmux_client::ClientError::RemoteRejected {
+                    code: natmux_proto::ErrorCode::Internal,
+                    message,
+                }) if message.contains("timed out") => Some("Timeout"),
+                _ => err.error_code().map(|c| c.as_str()),
+            };
             let envelope = ErrorEnvelope {
                 error: err.to_string(),
-                code: err.error_code().map(|c| c.as_str()),
+                code,
             };
             if let Ok(encoded) = serde_json::to_string(&envelope) {
                 eprintln!("{encoded}");
