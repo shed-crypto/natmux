@@ -1845,9 +1845,25 @@ pub async fn list_local_dir(path: Option<String>) -> Result<LocalDirDto, String>
     let mut entries = Vec::new();
     let rd = std::fs::read_dir(&canon).map_err(err_str)?;
     for item in rd.flatten() {
-        let meta = item.metadata();
+        let meta = std::fs::symlink_metadata(item.path());
         let (is_dir, is_symlink, size) = match meta {
-            Ok(m) => (m.is_dir(), m.file_type().is_symlink(), m.len()),
+            Ok(m) => {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    const DIRECTORY: u32 = 0x10;
+                    const REPARSE_POINT: u32 = 0x400;
+                    let attrs = m.file_attributes();
+                    let dir = m.is_dir() || (attrs & DIRECTORY) != 0;
+                    let link = m.file_type().is_symlink() || (attrs & REPARSE_POINT) != 0;
+                    (dir, link, if dir { 0 } else { m.len() })
+                }
+                #[cfg(not(windows))]
+                {
+                    let dir = m.is_dir();
+                    (dir, m.file_type().is_symlink(), if dir { 0 } else { m.len() })
+                }
+            }
             Err(_) => (false, false, 0),
         };
         entries.push(FsEntryDto {
