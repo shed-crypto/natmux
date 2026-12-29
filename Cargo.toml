@@ -44,7 +44,7 @@ tracing = "0.1"
 tracing-subscriber = "0.3"
 vt100 = "0.15"
 windows = "0.62"
-windows-sys = "0.61"
+windows-sys = "0.101"
 zstd = "0.13"
 
 [profile.dev]
