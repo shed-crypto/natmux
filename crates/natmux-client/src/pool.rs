@@ -315,6 +315,63 @@ impl ConnectionPool {
         }
 
         let relay_only = self.state.read().await.config.relay_only;
+        let mut conn = self.dial_peer_conn(peer, relay_only).await?;
+        let account = self.account.read().await.clone();
+        let account_peers = self.export_account_peers(account.as_ref()).await;
+
+        let (outcome, used_account) = match client_handshake_with_options(
+            &conn,
+            &self.client_name,
+            Vec::new(),
+            ClientHandshakeOptions {
+                account: account.as_ref(),
+                account_peers,
+                ..Default::default()
+            },
+            self.connect_timeout,
+        )
+        .await
+        {
+            Ok(outcome) => (outcome, account.is_some()),
+            Err(err) if account.is_some() && is_account_mismatch_rejection(&err) => {
+                // Backward-compatibility with older hosts that reject mismatched/unlinked
+                // account_proof before checking an existing persistent ticket/password ACL entry.
+                debug!(
+                    endpoint = %peer.endpoint_id,
+                    error = %err,
+                    "host rejected account proof; retrying handshake via existing ACL"
+                );
+                conn = self.dial_peer_conn(peer, relay_only).await?;
+                let outcome = client_handshake_with_options(
+                    &conn,
+                    &self.client_name,
+                    Vec::new(),
+                    ClientHandshakeOptions::default(),
+                    self.connect_timeout,
+                )
+                .await?;
+                (outcome, false)
+            }
+            Err(err) => return Err(err.into()),
+        };
+
+        if used_account {
+            self.merge_welcome_account_peers(account.as_ref(), &outcome.welcome)
+                .await?;
+        }
+
+        let pooled = self
+            .store_connection(conn, outcome.welcome, outcome.control_stream)
+            .await;
+        self.refresh_saved_addrs(peer.endpoint_id).await?;
+        Ok(pooled)
+    }
+
+    async fn dial_peer_conn(
+        &self,
+        peer: &SavedPeer,
+        relay_only: bool,
+    ) -> Result<NatmuxConnection, ClientError> {
         let addr = if relay_only {
             let mut addrs = Vec::new();
             if let Some(raw_relay) = &peer.relay_url
@@ -326,10 +383,10 @@ impl ConnectionPool {
         } else {
             peer.to_endpoint_addr()?
         };
-        let conn = if peer.relay_url.is_some() && self.connect_timeout >= Duration::from_secs(4) {
+        if peer.relay_url.is_some() && self.connect_timeout >= Duration::from_secs(4) {
             let (primary_budget, fallback_budget) = split_connect_budgets(self.connect_timeout);
             match self.endpoint.connect(addr, primary_budget).await {
-                Ok(c) => c,
+                Ok(c) => Ok(c),
                 Err(first_err) => {
                     let local_relays: Vec<RelayUrl> =
                         self.endpoint.addr().relay_urls().cloned().collect();
@@ -342,36 +399,12 @@ impl ConnectionPool {
                         error = %first_err,
                         "primary dial failed; retrying without stored relay_url"
                     );
-                    self.endpoint.connect(fallback, fallback_budget).await?
+                    Ok(self.endpoint.connect(fallback, fallback_budget).await?)
                 }
             }
         } else {
-            self.endpoint.connect(addr, self.connect_timeout).await?
-        };
-        let account = self.account.read().await.clone();
-        let account_peers = self.export_account_peers(account.as_ref()).await;
-
-        let outcome = client_handshake_with_options(
-            &conn,
-            &self.client_name,
-            Vec::new(),
-            ClientHandshakeOptions {
-                account: account.as_ref(),
-                account_peers,
-                ..Default::default()
-            },
-            self.connect_timeout,
-        )
-        .await?;
-
-        self.merge_welcome_account_peers(account.as_ref(), &outcome.welcome)
-            .await?;
-
-        let pooled = self
-            .store_connection(conn, outcome.welcome, outcome.control_stream)
-            .await;
-        self.refresh_saved_addrs(peer.endpoint_id).await?;
-        Ok(pooled)
+            Ok(self.endpoint.connect(addr, self.connect_timeout).await?)
+        }
     }
 
     async fn export_account_peers(
@@ -1012,6 +1045,17 @@ fn build_fallback_endpoint_addr(
         }
     }
     EndpointAddr::from_parts(peer.endpoint_id, addrs)
+}
+
+fn is_account_mismatch_rejection(err: &natmux_net::NetError) -> bool {
+    matches!(
+        err,
+        natmux_net::NetError::RemoteRejected {
+            code: ErrorCode::Unauthorized,
+            message,
+        } if message.contains("not linked to any personal account")
+            || message.contains("does not match this host's personal account")
+    )
 }
 
 #[cfg(test)]

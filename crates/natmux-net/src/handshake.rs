@@ -421,46 +421,60 @@ async fn authenticate_peer(
     }
 
     if let Some(proof) = hello.account_proof.as_ref() {
-        let Some(host_account_id) = resolved_host_account_id(gate, host_cfg)? else {
+        let has_persistent_acl = {
+            let acl_guard = gate.acl.read().await;
+            acl_guard.find_persistent_by_id(&remote_id).is_some()
+        };
+        let host_account_id = resolved_host_account_id(gate, host_cfg)?;
+        if let Some(host_account_id) = host_account_id {
+            let host_id = match gate.host_id.or_else(|| conn.local_id()) {
+                Some(id) => id,
+                None => {
+                    let msg = "host endpoint identity unavailable for account verification";
+                    send_conn_error_and_close(conn, control, ErrorCode::Internal, msg).await;
+                    return Err(NetError::RemoteRejected {
+                        code: ErrorCode::Internal,
+                        message: msg.to_owned(),
+                    });
+                }
+            };
+            match verify_account_proof(proof, &remote_id, &host_id) {
+                Ok(claimed_account) if claimed_account == host_account_id => {
+                    let source = AuthSource::Account;
+                    let assigned = persist_paired_peer(
+                        gate,
+                        remote_id,
+                        &hello.client_name,
+                        Role::Admin,
+                        source,
+                    )
+                    .await?;
+                    return Ok((assigned, Role::Admin, source, true, false, None));
+                }
+                Ok(_) if has_persistent_acl => {
+                    // Client created/switched account, but already holds a valid ticket/password ACL entry.
+                }
+                Ok(_) => {
+                    let msg = "account proof does not match this host's personal account";
+                    send_conn_error_and_close(conn, control, ErrorCode::Unauthorized, msg).await;
+                    return Err(NetError::RemoteRejected {
+                        code: ErrorCode::Unauthorized,
+                        message: msg.to_owned(),
+                    });
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    send_conn_error_and_close(conn, control, ErrorCode::Unauthorized, &msg).await;
+                    return Err(err);
+                }
+            }
+        } else if !has_persistent_acl {
             let msg = "host is not linked to any personal account";
             send_conn_error_and_close(conn, control, ErrorCode::Unauthorized, msg).await;
             return Err(NetError::RemoteRejected {
                 code: ErrorCode::Unauthorized,
                 message: msg.to_owned(),
             });
-        };
-        let host_id = match gate.host_id.or_else(|| conn.local_id()) {
-            Some(id) => id,
-            None => {
-                let msg = "host endpoint identity unavailable for account verification";
-                send_conn_error_and_close(conn, control, ErrorCode::Internal, msg).await;
-                return Err(NetError::RemoteRejected {
-                    code: ErrorCode::Internal,
-                    message: msg.to_owned(),
-                });
-            }
-        };
-        match verify_account_proof(proof, &remote_id, &host_id) {
-            Ok(claimed_account) if claimed_account == host_account_id => {
-                let source = AuthSource::Account;
-                let assigned =
-                    persist_paired_peer(gate, remote_id, &hello.client_name, Role::Admin, source)
-                        .await?;
-                return Ok((assigned, Role::Admin, source, true, false, None));
-            }
-            Ok(_) => {
-                let msg = "account proof does not match this host's personal account";
-                send_conn_error_and_close(conn, control, ErrorCode::Unauthorized, msg).await;
-                return Err(NetError::RemoteRejected {
-                    code: ErrorCode::Unauthorized,
-                    message: msg.to_owned(),
-                });
-            }
-            Err(err) => {
-                let msg = err.to_string();
-                send_conn_error_and_close(conn, control, ErrorCode::Unauthorized, &msg).await;
-                return Err(err);
-            }
         }
     }
 
