@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use futures_util::SinkExt;
+use futures_util::{SinkExt, StreamExt};
 use natmux_proto::wire::audio::AudioPacket;
 use natmux_proto::wire::local_ipc::VideoBridgeResponse;
 use natmux_proto::wire::video::{VideoFrameChunk, VideoTileFrame};
@@ -166,11 +166,31 @@ where
             }
         };
 
+        let mut ping_interval = tokio::time::interval(Duration::from_secs(15));
+        ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ping_interval.tick().await;
+
         loop {
             tokio::select! {
                 biased;
                 changed = shutdown.changed() => {
                     if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+                incoming = ws.next() => {
+                    match incoming {
+                        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                        Some(Ok(Message::Ping(payload))) => {
+                            if ws.send(Message::Pong(payload)).await.is_err() {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ = ping_interval.tick() => {
+                    if ws.send(Message::Ping(Vec::new().into())).await.is_err() {
                         break;
                     }
                 }

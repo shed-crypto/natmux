@@ -133,6 +133,7 @@ export const en: Record<TranslationKey, string> = {
   "screen.openNewWindow": "Open in new window",
   "screen.refreshSources": "Refresh sources",
   "screen.connect": "Connect",
+  "screen.reconnecting": "Reconnecting screen… ({attempt}/{max})",
   "screen.stop": "Stop",
   "screen.inputRemote": "Input on remote PC",
   "screen.inputForward": "Capture input",
