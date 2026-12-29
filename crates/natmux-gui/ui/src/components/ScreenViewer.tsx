@@ -409,6 +409,10 @@ export function ScreenViewer({
         }
         setSession(null);
         if (upgradingRef.current) {
+          clearReconnectTimer();
+          autoRetryCountRef.current = 0;
+          setReconnecting(null);
+          setError(null);
           wasActiveBeforeUpgradeRef.current = true;
         } else if (ev.reason !== "session closed" && ev.reason !== "client closed") {
           scheduleAutoReconnect(`Screen session stopped: ${ev.reason}`);
@@ -457,8 +461,14 @@ export function ScreenViewer({
   }, []);
 
   useEffect(() => {
-    if (upgrading && session) {
-      wasActiveBeforeUpgradeRef.current = true;
+    if (upgrading) {
+      clearReconnectTimer();
+      autoRetryCountRef.current = 0;
+      setReconnecting(null);
+      setError(null);
+      if (session) {
+        wasActiveBeforeUpgradeRef.current = true;
+      }
     }
   }, [upgrading, session]);
 
@@ -466,7 +476,7 @@ export function ScreenViewer({
     if (reconnectSeq <= 0 || !wasActiveBeforeUpgradeRef.current) return;
     wasActiveBeforeUpgradeRef.current = false;
     const t = window.setTimeout(() => {
-      void startSessionFor(selectedSource);
+      void startSessionFor(selectedSourceRef.current, false);
     }, 350);
     return () => window.clearTimeout(t);
   }, [reconnectSeq]);
@@ -761,6 +771,12 @@ export function ScreenViewer({
     };
     ws.onclose = () => {
       if (!active || switchingRef.current || stoppingRef.current) return;
+      if (upgradingRef.current) {
+        wasActiveBeforeUpgradeRef.current = true;
+        setError(null);
+        setSession(null);
+        return;
+      }
       scheduleAutoReconnect("Video stream disconnected");
     };
     ws.onmessage = (ev) => {
