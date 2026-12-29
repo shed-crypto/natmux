@@ -2267,7 +2267,21 @@ pub async fn focus_main_window(app: AppHandle) -> Result<(), String> {
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
+        return Ok(());
     }
+    let mut builder =
+        tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::App("index.html".into()))
+            .title("natmux")
+            .inner_size(780.0, 540.0)
+            .min_inner_size(660.0, 460.0)
+            .center();
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon).map_err(err_str)?;
+    }
+    let win = builder.build().map_err(err_str)?;
+    crate::configure_webview_window(&win);
+    let _ = win.show();
+    let _ = win.set_focus();
     Ok(())
 }
 

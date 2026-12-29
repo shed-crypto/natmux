@@ -115,6 +115,7 @@ export function ScreenViewer({
   const [bitrateKbps, setBitrateKbps] = useState(0);
   const [resLabel, setResLabel] = useState("-");
   const [error, setError] = useState<string | null>(null);
+  const [reconnecting, setReconnecting] = useState<string | null>(null);
   const [privacyActive, setPrivacyActive] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
@@ -209,7 +210,6 @@ export function ScreenViewer({
       return false;
     }
   });
-  const [vddActive, setVddActive] = useState(false);
   const [installingRemoteVdd, setInstallingRemoteVdd] = useState(false);
   const [vddInstallSecs, setVddInstallSecs] = useState(0);
   const [audioPopoverAlign, setAudioPopoverAlign] = useState<"left" | "right">("right");
@@ -275,10 +275,46 @@ export function ScreenViewer({
   sharp1to1Ref.current = sharp1to1;
   const lastFittedRef = useRef<string>("");
   const switchingRef = useRef(false);
+  const stoppingRef = useRef(false);
+  const switchGenRef = useRef(0);
+  const reconnectTimerRef = useRef<number | null>(null);
+  const autoRetryCountRef = useRef(0);
+  const selectedSourceRef = useRef(selectedSource);
+  selectedSourceRef.current = selectedSource;
   const upgradingRef = useRef(upgrading);
   upgradingRef.current = upgrading;
   const wasActiveBeforeUpgradeRef = useRef(false);
   const keyChainRef = useRef<Promise<void>>(Promise.resolve());
+
+  const clearReconnectTimer = () => {
+    if (reconnectTimerRef.current !== null) {
+      window.clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+  };
+
+  const scheduleAutoReconnect = (reason: string) => {
+    if (switchingRef.current || stoppingRef.current || upgradingRef.current) return;
+    if (reason === "session closed" || reason === "client closed" || reason === "switch") return;
+    if (reconnectTimerRef.current !== null) return;
+    const MAX_RETRIES = 5;
+    if (autoRetryCountRef.current >= MAX_RETRIES) {
+      setReconnecting(null);
+      setError(reason);
+      return;
+    }
+    const attempt = autoRetryCountRef.current + 1;
+    autoRetryCountRef.current = attempt;
+    const delays = [1000, 2000, 4000, 6000, 8000];
+    const delay = delays[Math.min(attempt - 1, delays.length - 1)];
+    setSession(null);
+    setError(null);
+    setReconnecting(t("screen.reconnecting", { attempt, max: MAX_RETRIES }));
+    reconnectTimerRef.current = window.setTimeout(() => {
+      reconnectTimerRef.current = null;
+      void startSessionFor(selectedSourceRef.current, false, true);
+    }, delay);
+  };
 
   const enqueueKey = (hid: number, pressed: boolean) => {
     keyChainRef.current = keyChainRef.current
@@ -367,18 +403,23 @@ export function ScreenViewer({
         }
       } else if (ev.kind === "stopped") {
         setPrivacyActive(false);
-        if (switchingRef.current || ev.reason === "switch") {
+        if (switchingRef.current || stoppingRef.current || ev.reason === "switch") {
           return;
         }
         setSession(null);
         if (upgradingRef.current) {
+          clearReconnectTimer();
+          autoRetryCountRef.current = 0;
+          setReconnecting(null);
+          setError(null);
           wasActiveBeforeUpgradeRef.current = true;
         } else if (ev.reason !== "session closed" && ev.reason !== "client closed") {
-          setError(`Screen session stopped: ${ev.reason}`);
+          scheduleAutoReconnect(`Screen session stopped: ${ev.reason}`);
         }
       }
     });
     return () => {
+      clearReconnectTimer();
       document.removeEventListener("fullscreenchange", onFs);
       window.removeEventListener("blur", onWinBlur);
       void unlistenEsc.then((u) => u());
@@ -419,8 +460,14 @@ export function ScreenViewer({
   }, []);
 
   useEffect(() => {
-    if (upgrading && session) {
-      wasActiveBeforeUpgradeRef.current = true;
+    if (upgrading) {
+      clearReconnectTimer();
+      autoRetryCountRef.current = 0;
+      setReconnecting(null);
+      setError(null);
+      if (session) {
+        wasActiveBeforeUpgradeRef.current = true;
+      }
     }
   }, [upgrading, session]);
 
@@ -428,7 +475,7 @@ export function ScreenViewer({
     if (reconnectSeq <= 0 || !wasActiveBeforeUpgradeRef.current) return;
     wasActiveBeforeUpgradeRef.current = false;
     const t = window.setTimeout(() => {
-      void startSessionFor(selectedSource);
+      void startSessionFor(selectedSourceRef.current, false);
     }, 350);
     return () => window.clearTimeout(t);
   }, [reconnectSeq]);
@@ -719,13 +766,17 @@ export function ScreenViewer({
     const ws = new WebSocket(`${session.ws_url}?token=${session.token}`);
     ws.binaryType = "arraybuffer";
     ws.onerror = () => {
-      if (active) setError("Video WebSocket connection error");
+      if (!active || switchingRef.current || stoppingRef.current) return;
     };
     ws.onclose = () => {
-      if (active) {
-        setError((prev) => prev || "Video stream disconnected");
+      if (!active || switchingRef.current || stoppingRef.current) return;
+      if (upgradingRef.current) {
+        wasActiveBeforeUpgradeRef.current = true;
+        setError(null);
         setSession(null);
+        return;
       }
+      scheduleAutoReconnect("Video stream disconnected");
     };
     ws.onmessage = (ev) => {
       if (!active || !(ev.data instanceof ArrayBuffer) || ev.data.byteLength <= 17) return;
@@ -816,16 +867,29 @@ export function ScreenViewer({
     };
   }, [session, targetHost]);
 
-  const startSessionFor = async (sourceStr: string, virtualOverride?: boolean) => {
-    if (switchingRef.current) return;
+  const startSessionFor = async (
+    sourceStr: string,
+    virtualOverride?: boolean,
+    isAutoRetry = false,
+  ) => {
     const useVdd = virtualOverride ?? useVirtualDisplay;
+    clearReconnectTimer();
+    if (!isAutoRetry) {
+      autoRetryCountRef.current = 0;
+      setReconnecting(null);
+    }
+    const myGen = ++switchGenRef.current;
+    const hadSession = session !== null;
     switchingRef.current = true;
+    stoppingRef.current = true;
     try {
       setError(null);
-      if (session) {
-        await api.stopScreenSession(true).catch(() => {});
+      if (hadSession) {
         setSession(null);
-        await new Promise((r) => window.setTimeout(r, 150));
+        await api.stopScreenSession(true).catch(() => {});
+        if (switchGenRef.current !== myGen) return;
+        await new Promise((r) => window.setTimeout(r, 80));
+        if (switchGenRef.current !== myGen) return;
       }
       setSelectedSource(sourceStr);
       const colonIdx = sourceStr.indexOf(":");
@@ -872,9 +936,11 @@ export function ScreenViewer({
           vddPlacement,
         );
       } catch (firstErr) {
+        if (switchGenRef.current !== myGen) return;
         if (String(firstErr).includes("Busy")) {
           await api.stopScreenSession().catch(() => {});
           await new Promise((r) => window.setTimeout(r, 450));
+          if (switchGenRef.current !== myGen) return;
           s = await api.startScreenSession(
             targetHost,
             kind,
@@ -891,10 +957,15 @@ export function ScreenViewer({
           throw firstErr;
         }
       }
+      if (switchGenRef.current !== myGen) {
+        void api.stopScreenSession(true).catch(() => {});
+        return;
+      }
+      autoRetryCountRef.current = 0;
+      setReconnecting(null);
       setSession(s);
       if (useVdd) {
         const prevIds = new Set(sources.monitors.map((m) => m.id));
-        setVddActive(true);
         void api.listScreenSources(targetHost).then((list) => {
           setSources(list);
           const vMon =
@@ -905,15 +976,29 @@ export function ScreenViewer({
       }
       canvasRef.current?.focus();
     } catch (e) {
+      if (switchGenRef.current !== myGen) return;
+      if (isAutoRetry) {
+        switchingRef.current = false;
+        stoppingRef.current = false;
+        scheduleAutoReconnect(String(e));
+        return;
+      }
       setError(String(e));
     } finally {
-      switchingRef.current = false;
+      if (switchGenRef.current === myGen) {
+        switchingRef.current = false;
+        stoppingRef.current = false;
+      }
     }
   };
 
   const startSession = () => startSessionFor(selectedSource);
 
   const removeVirtualDisplay = async (monitorName: string) => {
+    clearReconnectTimer();
+    autoRetryCountRef.current = 0;
+    setReconnecting(null);
+    stoppingRef.current = true;
     try {
       setError(null);
       const isRemoveAll = monitorName === "";
@@ -921,16 +1006,14 @@ export function ScreenViewer({
       const closingActive =
         isRemoveAll || (activeMon && activeMon.is_virtual && activeMon.name === monitorName);
       if (closingActive && session) {
-        await api.stopScreenSession(!isRemoveAll).catch(() => {});
         setSession(null);
+        await api.stopScreenSession(!isRemoveAll).catch(() => {});
       }
       await api.removeRemoteVirtualDisplay(targetHost, monitorName);
       const waitMs = isRemoveAll ? 1200 : 800;
       await new Promise((r) => window.setTimeout(r, waitMs));
       const list = await api.listScreenSources(targetHost);
       setSources(list);
-      const hasVirt = list.monitors.some((m) => m.is_virtual);
-      setVddActive(hasVirt);
       if (closingActive) {
         const nextMon =
           list.monitors.find((m) => !m.is_virtual) ?? list.monitors[0] ?? null;
@@ -938,6 +1021,7 @@ export function ScreenViewer({
           const nextVal = `monitor:${nextMon.id}`;
           setSelectedSource(nextVal);
           setUseVirtualDisplay(false);
+          stoppingRef.current = false;
           await startSessionFor(nextVal, false);
         }
       }
@@ -949,24 +1033,33 @@ export function ScreenViewer({
       ];
     } catch (e) {
       setError(String(e));
+    } finally {
+      stoppingRef.current = false;
     }
   };
 
   const stopSession = async () => {
-    setCaptureKeys(false);
-    setUseVirtualDisplay(false);
-    setVddActive(false);
-    await api.stopClipboardSync();
-    await api.stopScreenSession(false);
-    setSession(null);
-    void refreshSources();
-    for (const id of stopRefreshTimersRef.current) {
-      window.clearTimeout(id);
+    clearReconnectTimer();
+    autoRetryCountRef.current = 0;
+    setReconnecting(null);
+    stoppingRef.current = true;
+    try {
+      setCaptureKeys(false);
+      setUseVirtualDisplay(false);
+      setSession(null);
+      await api.stopClipboardSync();
+      await api.stopScreenSession(false);
+      void refreshSources();
+      for (const id of stopRefreshTimersRef.current) {
+        window.clearTimeout(id);
+      }
+      stopRefreshTimersRef.current = [
+        window.setTimeout(() => void refreshSources(), 600),
+        window.setTimeout(() => void refreshSources(), 2000),
+      ];
+    } finally {
+      stoppingRef.current = false;
     }
-    stopRefreshTimersRef.current = [
-      window.setTimeout(() => void refreshSources(), 600),
-      window.setTimeout(() => void refreshSources(), 2000),
-    ];
   };
 
   const exitCaptureAndFullscreen = () => {
@@ -1437,22 +1530,15 @@ export function ScreenViewer({
                 </div>
               )}
             </div>
-            {vddActive && (
+            {orderedMonitors.some((m) => m.is_virtual) && (
               <button
                 className="btn danger icon"
-                title={t("screen.virtOffTitle")}
+                title={t("screen.virtCloseAll")}
+                aria-label={t("screen.virtCloseAll")}
                 onMouseDown={(e) => e.preventDefault()}
-                onClick={async () => {
-                  setUseVirtualDisplay(false);
-                  setVddActive(false);
-                  if (session) {
-                    await api.stopScreenSession(false).catch(() => {});
-                    setSession(null);
-                    await refreshSources();
-                    await startSessionFor("monitor:monitor:0", false);
-                  } else {
-                    void refreshSources();
-                  }
+                onClick={() => {
+                  setOpenMenu(null);
+                  void removeVirtualDisplay("");
                 }}
               >
                 ×
@@ -1942,6 +2028,22 @@ export function ScreenViewer({
         className={`screen-stage ${session ? "streaming" : ""}`}
         onMouseMove={handleStageMouseMove}
       >
+        {reconnecting && (
+          <div className="badge warn" style={{ position: "absolute", top: 10, left: "50%", transform: "translateX(-50%)", zIndex: 20, display: "flex", alignItems: "center", gap: 8 }}>
+            <span>{reconnecting}</span>
+            <button
+              className="banner-close"
+              title={t("screen.close")}
+              onClick={() => {
+                clearReconnectTimer();
+                autoRetryCountRef.current = 0;
+                setReconnecting(null);
+              }}
+            >
+              ×
+            </button>
+          </div>
+        )}
         {error && (
           <div className="error-banner floating">
             <span>{error}</span>

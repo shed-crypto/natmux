@@ -880,7 +880,6 @@ where
             .unwrap_or_else(std::env::temp_dir);
         let driver_dir = local_app_data.join("natmux").join("drivers");
         std::fs::create_dir_all(&driver_dir).map_err(|e| e.to_string())?;
-        let driver_dir_escaped = driver_dir.display().to_string().replace('\'', "''");
         let installer_path = driver_dir.join("parsec-vdd-setup.exe");
         let installer_escaped = installer_path.display().to_string().replace('\'', "''");
 
@@ -919,45 +918,25 @@ where
                  }} \
              }}; \
              $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator); \
-             Emit-Phase 'fetching_release' '' ''; \
-             $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/nomi-san/parsec-vdd/releases/latest' -Headers @{{ 'User-Agent' = 'natmux' }}; \
-             $tag = if ($rel.tag_name) {{ [string]$rel.tag_name }} else {{ '' }}; \
-             $driverZip = $rel.assets | Where-Object {{ $_.name -match 'driver.*\\.zip$' }} | Select-Object -First 1; \
-             if ($driverZip) {{ \
-                 $zipPath = Join-Path '{driver_dir_escaped}' 'parsec-vdd-driver.zip'; \
-                 $extractDir = Join-Path '{driver_dir_escaped}' 'parsec-vdd-driver'; \
-                 Emit-Phase 'downloading' '0' $tag; \
-                 Download-WithProgress $driverZip.browser_download_url $zipPath; \
-                 if (Test-Path $extractDir) {{ Remove-Item -Recurse -Force $extractDir }}; \
-                 Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force; \
-                 $inf = Get-ChildItem -Path $extractDir -Recurse -Filter '*.inf' | Select-Object -First 1; \
-                 if (-not $inf) {{ throw 'Driver archive did not contain an INF file' }}; \
-                 if ($isAdmin) {{ \
-                     Emit-Phase 'installing' '' 'pnputil'; \
-                     $p = Start-Process -FilePath 'pnputil.exe' -ArgumentList '/add-driver', $inf.FullName, '/install' -Wait -PassThru -NoNewWindow; \
-                 }} else {{ \
-                     Emit-Phase 'waiting_uac' '' 'pnputil'; \
-                     $p = Start-Process -FilePath 'pnputil.exe' -ArgumentList '/add-driver', $inf.FullName, '/install' -Verb RunAs -Wait -PassThru; \
-                 }} \
-                 if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) {{ throw ('pnputil exited with code ' + $p.ExitCode) }}; \
-                 Remove-Item -Path $zipPath -Force -ErrorAction SilentlyContinue; \
+             $tag = '{PINNED_PARSEC_VDD_TAG}'; \
+             $dst = '{installer_escaped}'; \
+             Emit-Phase 'fetching_release' '' $tag; \
+             Emit-Phase 'downloading' '0' $tag; \
+             Download-WithProgress '{PINNED_PARSEC_VDD_URL}' $dst; \
+             $actualHash = (Get-FileHash -Algorithm SHA256 -Path $dst).Hash.ToLower(); \
+             if ($actualHash -ne '{PINNED_PARSEC_VDD_SHA256}') {{ \
+                 Remove-Item -Path $dst -Force -ErrorAction SilentlyContinue; \
+                 throw ('Parsec VDD installer SHA-256 mismatch: expected {PINNED_PARSEC_VDD_SHA256}, got ' + $actualHash); \
+             }} \
+             if ($isAdmin) {{ \
+                 Emit-Phase 'installing' '' $tag; \
+                 $p = Start-Process -FilePath $dst -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru -NoNewWindow; \
              }} else {{ \
-                 $asset = $rel.assets | Where-Object {{ $_.name -match '-setup\\.exe$' }} | Select-Object -First 1; \
-                 if (-not $asset) {{ $asset = $rel.assets | Where-Object {{ $_.name -match '\\.exe$' }} | Select-Object -First 1 }}; \
-                 if (-not $asset) {{ throw 'Could not find parsec-vdd installer in GitHub releases' }}; \
-                 $dst = '{installer_escaped}'; \
-                 Emit-Phase 'downloading' '0' $tag; \
-                 Download-WithProgress $asset.browser_download_url $dst; \
-                 if ($isAdmin) {{ \
-                     Emit-Phase 'installing' '' $tag; \
-                     $p = Start-Process -FilePath $dst -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru -NoNewWindow; \
-                 }} else {{ \
-                     Emit-Phase 'waiting_uac' '' $tag; \
-                     $p = Start-Process -FilePath $dst -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Verb RunAs -Wait -PassThru; \
-                 }} \
-                 if ($p.ExitCode -eq 2) {{ throw 'Installation cancelled by user' }}; \
-                 if ($p.ExitCode -ne 0) {{ throw ('Installer exited with code ' + $p.ExitCode) }}; \
-             }}; \
+                 Emit-Phase 'waiting_uac' '' $tag; \
+                 $p = Start-Process -FilePath $dst -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Verb RunAs -Wait -PassThru; \
+             }} \
+             if ($p.ExitCode -eq 2) {{ throw 'Installation cancelled by user' }}; \
+             if ($p.ExitCode -ne 0) {{ throw ('Installer exited with code ' + $p.ExitCode) }}; \
              Emit-Phase 'installing' '' 'cleanup'; \
              Stop-Process -Name 'ParsecVDisplay' -Force -ErrorAction SilentlyContinue; \
              Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'ParsecVDisplay' -ErrorAction SilentlyContinue; \
@@ -1153,6 +1132,14 @@ pub fn uninstall_virtual_display_driver() -> Result<String, String> {
 
 /// Encodes a Parsec VDD display index as big-endian `u16` for `IOCTL_VDD_REMOVE`.
 #[cfg_attr(not(windows), allow(dead_code))]
+const PINNED_PARSEC_VDD_TAG: &str = "v0.45.1";
+#[cfg_attr(not(windows), allow(dead_code))]
+const PINNED_PARSEC_VDD_URL: &str = "https://github.com/nomi-san/parsec-vdd/releases/download/v0.45.1/ParsecVDisplay-v0.45-setup.exe";
+#[cfg_attr(not(windows), allow(dead_code))]
+const PINNED_PARSEC_VDD_SHA256: &str =
+    "4f317796e092ffa5420f6f1341242f085e8a7bf57a67878192e5fcd89816b759";
+
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) const fn encode_vdd_remove_index(index: u32) -> [u8; 2] {
     ((index & 0xffff) as u16).to_be_bytes()
 }
@@ -1166,6 +1153,22 @@ mod tests {
         assert_eq!(encode_vdd_remove_index(0), [0x00, 0x00]);
         assert_eq!(encode_vdd_remove_index(1), [0x00, 0x01]);
         assert_eq!(encode_vdd_remove_index(0x0102), [0x01, 0x02]);
+    }
+
+    #[test]
+    fn pinned_parsec_vdd_metadata_is_valid_https_and_sha256() {
+        assert!(PINNED_PARSEC_VDD_TAG.starts_with('v'));
+        assert!(
+            PINNED_PARSEC_VDD_URL
+                .starts_with("https://github.com/nomi-san/parsec-vdd/releases/download/")
+        );
+        assert!(PINNED_PARSEC_VDD_URL.contains(PINNED_PARSEC_VDD_TAG));
+        assert_eq!(PINNED_PARSEC_VDD_SHA256.len(), 64);
+        assert!(
+            PINNED_PARSEC_VDD_SHA256
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
     }
 
     #[test]

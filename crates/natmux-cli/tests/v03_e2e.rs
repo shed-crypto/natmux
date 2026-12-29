@@ -211,14 +211,18 @@ async fn e2e_v03_daemon_client_screen_start_subscribe_video_and_input() {
     host_task.await.unwrap().unwrap();
 }
 
-#[ignore = "requires live paired remote-personal host at D:\\temp\\natmux-wan-client"]
+#[ignore = "requires NATMUX_WAN_TEST_DIR env var pointing to a paired WAN client config"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_v03_live_remote_monitor_switch_cursor_and_stability() {
     use natmux_proto::wire::input::MouseAbsEvent;
     use natmux_proto::wire::screen::ScreenStop;
 
-    let client = DaemonClient::new(ConfigPaths::from_dir(r"D:\temp\natmux-wan-client"));
-    let sources = client.list_screen_sources("remote-personal").await.unwrap();
+    let cfg_dir =
+        std::env::var("NATMUX_WAN_TEST_DIR").expect("set NATMUX_WAN_TEST_DIR to run live WAN test");
+    let peer_name =
+        std::env::var("NATMUX_WAN_TEST_PEER").unwrap_or_else(|_| "remote-personal".to_owned());
+    let client = DaemonClient::new(ConfigPaths::from_dir(cfg_dir));
+    let sources = client.list_screen_sources(&peer_name).await.unwrap();
     eprintln!(
         "MONITORS: {:?}",
         sources
@@ -367,7 +371,7 @@ async fn e2e_v03_live_remote_monitor_switch_cursor_and_stability() {
     }
 }
 
-#[ignore = "requires live paired remote-personal host at D:\\temp\\natmux-wan-client"]
+#[ignore = "requires NATMUX_WAN_TEST_DIR env var pointing to a paired WAN client config"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_v03_live_remote_clipboard_key_latency_and_bitrate() {
     use natmux_proto::StreamType;
@@ -376,11 +380,15 @@ async fn e2e_v03_live_remote_clipboard_key_latency_and_bitrate() {
     use natmux_proto::wire::screen::ScreenStop;
     use prost::Message;
 
-    let client = DaemonClient::new(ConfigPaths::from_dir(r"D:\temp\natmux-wan-client"));
+    let cfg_dir =
+        std::env::var("NATMUX_WAN_TEST_DIR").expect("set NATMUX_WAN_TEST_DIR to run live WAN test");
+    let peer_name =
+        std::env::var("NATMUX_WAN_TEST_PEER").unwrap_or_else(|_| "remote-personal".to_owned());
+    let client = DaemonClient::new(ConfigPaths::from_dir(cfg_dir));
 
     // 1. Test Clipboard client -> host and host -> client
     let (_, clip_stream) = client
-        .open_clipboard_stream("remote-personal")
+        .open_clipboard_stream(&peer_name)
         .await
         .expect("open_clipboard_stream");
     let (mut clip_send, mut clip_recv) = clip_stream.into_split();

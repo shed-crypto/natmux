@@ -87,3 +87,17 @@ jobs:
 
       - name: Clippy natmux-gui
         run: cargo clippy --manifest-path crates/natmux-gui/Cargo.toml -- -D warnings
+
+  security-audit:
+    name: Security Audit (cargo-audit)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: taiki-e/install-action@cargo-audit
+
+      - name: Run cargo audit (advisory report)
+        continue-on-error: true
+        run: cargo audit

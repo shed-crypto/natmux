@@ -17,9 +17,35 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  verify:
+    name: Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
   build-windows:
     name: Build Windows (x86_64)
     runs-on: windows-latest
+    needs: [verify]
     steps:
       - uses: actions/checkout@v4
 
@@ -41,8 +67,15 @@ jobs:
       - name: Build natmux CLI (release)
         run: cargo build --release -p natmux-cli
 
+      - name: Smoke test Linux CLI binary
+        run: ./target/release/natmux --version
+
       - name: Build natmux GUI (release)
         run: cargo build --release --manifest-path crates/natmux-gui/Cargo.toml
+
+      - name: Smoke test Windows CLI binary
+        shell: pwsh
+        run: .\target\release\natmux.exe --version
 
       - name: Stage Windows artifacts
         shell: pwsh
@@ -70,6 +103,7 @@ jobs:
   build-linux:
     name: Build Linux (x86_64)
     runs-on: ubuntu-latest
+    needs: [verify]
     steps:
       - uses: actions/checkout@v4
 
@@ -79,6 +113,9 @@ jobs:
 
       - name: Build natmux CLI (release)
         run: cargo build --release -p natmux-cli
+
+      - name: Smoke test Linux CLI binary
+        run: ./target/release/natmux --version
 
       - name: Stage Linux artifacts
         run: |

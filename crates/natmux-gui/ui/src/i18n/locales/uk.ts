@@ -129,6 +129,7 @@ export const uk = {
   "screen.openNewWindow": "Відкрити в окремому вікні",
   "screen.refreshSources": "Оновити джерела",
   "screen.connect": "Підключити",
+  "screen.reconnecting": "Перепідключення екрана… ({attempt}/{max})",
   "screen.stop": "Стоп",
   "screen.inputRemote": "Ввід на тому ПК",
   "screen.inputForward": "Передати ввід",
