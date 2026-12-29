@@ -1,0 +1,45 @@
+name: Bug report
+description: Report a reproducible bug in natmux CLI, host, daemon, MCP, or GUI
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear summary of the bug and how it differs from expected behavior.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: natmux version / commit
+      placeholder: v0.6.0
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Operating system
+      options:
+        - Windows 11
+        - Windows 10
+        - Linux (x86_64)
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run ...
+        2. Click ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / error output
+      description: Please remove any personal keys, pairing tickets, or IP addresses before posting.
+      render: text
