@@ -27,6 +27,10 @@ Zero-config peer-to-peer remote desktop, interactive terminal multiplexer, file 
 | --- | --- |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/gui-computers-dark.png"><source media="(prefers-color-scheme: light)" srcset="docs/assets/gui-computers-light.png"><img alt="natmux Computers view (simulated demo data)" src="docs/assets/gui-computers-dark.png"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/gui-host-dark.png"><source media="(prefers-color-scheme: light)" srcset="docs/assets/gui-host-light.png"><img alt="natmux Host and Support view (simulated demo data)" src="docs/assets/gui-host-dark.png"></picture> |
 
+| Multi-PTY Terminals | Dual-Pane File Transfer |
+| --- | --- |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/gui-terminals-dark.png"><source media="(prefers-color-scheme: light)" srcset="docs/assets/gui-terminals-light.png"><img alt="natmux Multi-PTY Terminals view (simulated demo data)" src="docs/assets/gui-terminals-dark.png"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/gui-files-dark.png"><source media="(prefers-color-scheme: light)" srcset="docs/assets/gui-files-light.png"><img alt="natmux Dual-Pane File Transfer view (simulated demo data)" src="docs/assets/gui-files-dark.png"></picture> |
+
 *Screenshots automatically adapt to your GitHub Dark/Light theme and were captured from an isolated demo environment with simulated data (zero personal data).*
 
 ## Why natmux?
@@ -64,6 +68,7 @@ natmux shell remote-pc
 ### System Requirements
 - **Windows 10/11 (`x86_64`):** Full CLI, Host, Windows Service (`NatMuxHost`), and Desktop GUI (requires Microsoft Edge WebView2 runtime, preinstalled on Windows 11).
 - **Linux (`x86_64`):** CLI, Host, Client Daemon, PTY, File Transfer, and MCP Server. (Linux host screen capture and GUI are tracked on [ROADMAP.md](ROADMAP.md).)
+- **Updates:** `natmux upgrade` remotely upgrades paired host/service binaries with BLAKE3 verification and automatic rollback; the Windows desktop GUI is currently updated manually from GitHub Releases (GUI auto-update is planned for `v0.9.0`).
 
 ## Security Overview
 

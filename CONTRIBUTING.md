@@ -41,4 +41,5 @@ cargo clippy --manifest-path crates/natmux-gui/Cargo.toml --all-targets -- -D wa
 - Avoid `unwrap()` / `panic!` in production paths; return typed errors.
 - Guard platform-specific code cleanly with `#[cfg(windows)]` / `#[cfg(not(windows))]` so Linux CI remains warning-free.
 - Never commit secrets, personal hostnames/paths, or `.env` / `*.key` files.
+- `crates/natmux-gui` is intentionally excluded from the root Cargo workspace so CLI and Linux-only builds do not pull Tauri, WebView2, or GTK dependencies; its `Cargo.lock` is tracked separately.
 - Merge feature and fix branches into `develop` via pull request (`--no-ff` topology).
