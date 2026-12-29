@@ -210,7 +210,6 @@ export function ScreenViewer({
       return false;
     }
   });
-  const [vddActive, setVddActive] = useState(false);
   const [installingRemoteVdd, setInstallingRemoteVdd] = useState(false);
   const [vddInstallSecs, setVddInstallSecs] = useState(0);
   const [audioPopoverAlign, setAudioPopoverAlign] = useState<"left" | "right">("right");
@@ -967,7 +966,6 @@ export function ScreenViewer({
       setSession(s);
       if (useVdd) {
         const prevIds = new Set(sources.monitors.map((m) => m.id));
-        setVddActive(true);
         void api.listScreenSources(targetHost).then((list) => {
           setSources(list);
           const vMon =
@@ -1016,8 +1014,6 @@ export function ScreenViewer({
       await new Promise((r) => window.setTimeout(r, waitMs));
       const list = await api.listScreenSources(targetHost);
       setSources(list);
-      const hasVirt = list.monitors.some((m) => m.is_virtual);
-      setVddActive(hasVirt);
       if (closingActive) {
         const nextMon =
           list.monitors.find((m) => !m.is_virtual) ?? list.monitors[0] ?? null;
@@ -1050,7 +1046,6 @@ export function ScreenViewer({
     try {
       setCaptureKeys(false);
       setUseVirtualDisplay(false);
-      setVddActive(false);
       setSession(null);
       await api.stopClipboardSync();
       await api.stopScreenSession(false);
@@ -1535,22 +1530,15 @@ export function ScreenViewer({
                 </div>
               )}
             </div>
-            {vddActive && (
+            {orderedMonitors.some((m) => m.is_virtual) && (
               <button
                 className="btn danger icon"
-                title={t("screen.virtOffTitle")}
+                title={t("screen.virtCloseAll")}
+                aria-label={t("screen.virtCloseAll")}
                 onMouseDown={(e) => e.preventDefault()}
-                onClick={async () => {
-                  setUseVirtualDisplay(false);
-                  setVddActive(false);
-                  if (session) {
-                    await api.stopScreenSession(false).catch(() => {});
-                    setSession(null);
-                    await refreshSources();
-                    await startSessionFor("monitor:monitor:0", false);
-                  } else {
-                    void refreshSources();
-                  }
+                onClick={() => {
+                  setOpenMenu(null);
+                  void removeVirtualDisplay("");
                 }}
               >
                 ×
