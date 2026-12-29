@@ -187,14 +187,15 @@ mod platform {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
     use windows_sys::Win32::System::Services::{
-        CloseServiceHandle, ControlService, CreateServiceW, DeleteService, OpenSCManagerW,
-        OpenServiceW, QueryServiceStatusEx, RegisterServiceCtrlHandlerExW, SC_HANDLE,
-        SC_MANAGER_ALL_ACCESS, SC_STATUS_PROCESS_INFO, SERVICE_ALL_ACCESS, SERVICE_AUTO_START,
+        ChangeServiceConfig2W, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
+        OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, RegisterServiceCtrlHandlerExW,
+        SC_ACTION, SC_ACTION_RESTART, SC_HANDLE, SC_MANAGER_ALL_ACCESS, SC_STATUS_PROCESS_INFO,
+        SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONFIG_FAILURE_ACTIONS,
         SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SESSIONCHANGE, SERVICE_CONTROL_SHUTDOWN,
-        SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
-        SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STATUS_PROCESS,
-        SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
-        SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW,
+        SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW, SERVICE_QUERY_STATUS,
+        SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_HANDLE,
+        SERVICE_STATUS_PROCESS, SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW,
+        SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW,
     };
     use windows_sys::Win32::System::StationsAndDesktops::{
         CloseDesktop, OpenInputDesktop, SetThreadDesktop,
@@ -261,6 +262,40 @@ mod platform {
                 unsafe { CloseServiceHandle(scm) };
                 return Err(HostError::io("create/open Windows service", err));
             }
+        }
+
+        // Best-effort crash recovery: auto-restart on unexpected failure (5s / 15s / 30s).
+        let mut actions = [
+            SC_ACTION {
+                Type: SC_ACTION_RESTART,
+                Delay: 5_000,
+            },
+            SC_ACTION {
+                Type: SC_ACTION_RESTART,
+                Delay: 15_000,
+            },
+            SC_ACTION {
+                Type: SC_ACTION_RESTART,
+                Delay: 30_000,
+            },
+        ];
+        let failure_actions = SERVICE_FAILURE_ACTIONSW {
+            dwResetPeriod: 86_400,
+            lpRebootMsg: ptr::null_mut(),
+            lpCommand: ptr::null_mut(),
+            cActions: actions.len() as u32,
+            lpsaActions: actions.as_mut_ptr(),
+        };
+        let cfg_ok = unsafe {
+            ChangeServiceConfig2W(
+                svc,
+                SERVICE_CONFIG_FAILURE_ACTIONS,
+                (&failure_actions as *const SERVICE_FAILURE_ACTIONSW).cast(),
+            )
+        };
+        if cfg_ok == 0 {
+            let err = std::io::Error::last_os_error();
+            tracing::warn!(error = %err, "failed to configure SCM failure recovery actions");
         }
 
         let start_ok = unsafe { StartServiceW(svc, 0, ptr::null()) };
