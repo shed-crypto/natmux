@@ -11,6 +11,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - Added 15 s WebSocket keepalive `Ping` handling in the local media bridge and transparent frontend auto-reconnect (up to 5 attempts with backoff) for idle or transient screen drops.
 - Suppressed video disconnect errors and premature reconnect loops during planned remote host upgrades, automatically resuming the screen after restart.
 - Allowed previously paired ticket/password clients to keep connecting via existing `acl.toml` entries after creating or switching a personal account (both host-side fix and client-side fallback for older hosts).
+- Fixed the toolbar close-all virtual display (`×`) button so it removes all active virtual displays via `removeVirtualDisplay("")` instead of only restarting the screen stream on `monitor:0`.
 
 ### Security & CI
 - Pinned Parsec VDD installer download to `v0.45.1` and verified its SHA-256 digest before execution.

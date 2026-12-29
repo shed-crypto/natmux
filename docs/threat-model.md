@@ -34,7 +34,8 @@ This document outlines the assets, trust boundaries, adversary model, and delibe
 ## 5. Known Trade-Offs & Planned Hardening
 
 - **Unsigned Binaries:** Release executables currently rely on `SHA256SUMS.txt` published via GitHub Releases rather than Authenticode or detached Ed25519 signatures. Ed25519 release signing with anti-downgrade protection is planned for `v0.7.0`.
-- **Self-Upgrade Trust:** `natmux upgrade` verifies BLAKE3 integrity and runs a `--version` preflight with automatic rollback, but currently trusts the connected authorized `admin` client supplying the binary.
+- **Self-Upgrade Trust:** `natmux upgrade` verifies BLAKE3 integrity and runs a `--version` preflight with automatic rollback, but currently trusts the connected authorized `admin` client supplying the binary. Desktop GUI updates are currently manual downloads from GitHub Releases (`SHA256SUMS.txt`).
+- **Stream & Payload Caps:** Post-authentication RPC/stream handlers enforce explicit frame, output, and directory limits (e.g., `1 MiB` exec/write caps, `256 KiB` read chunks, `1000` directory entries per page, `16 KiB` rendezvous envelopes) and bounded session pools.
 - **Win32 FFI Surface:** `natmux-host` contains `unsafe` blocks for Windows APIs (DXGI, Media Foundation, ConPTY, Raw Input, clipboard, SCM, Parsec VDD IOCTL). Non-platform protocol/auth/framing crates remain safe Rust.
 - **Third-Party Virtual Display Driver:** Parsec VDD is pinned to `v0.45.1` (`ParsecVDisplay-v0.45-setup.exe`) and checked against its expected SHA-256 digest before execution.
 - **Fuzzing & Audits:** Fuzzing the length-prefixed protobuf framer and external security review remain open milestones prior to `v1.0.0`.
