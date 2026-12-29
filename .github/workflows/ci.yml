@@ -91,10 +91,13 @@ jobs:
   security-audit:
     name: Security Audit (cargo-audit)
     runs-on: ubuntu-latest
-    continue-on-error: true
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
 
-      - uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: taiki-e/install-action@cargo-audit
+
+      - name: Run cargo audit (advisory report)
+        continue-on-error: true
+        run: cargo audit
