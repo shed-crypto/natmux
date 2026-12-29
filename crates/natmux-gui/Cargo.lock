@@ -2873,7 +2873,7 @@ dependencies = [
 
 [[package]]
 name = "natmux-client"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "blake3",
  "bytes",
@@ -2894,7 +2894,7 @@ dependencies = [
 
 [[package]]
 name = "natmux-gui"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -2917,7 +2917,7 @@ dependencies = [
 
 [[package]]
 name = "natmux-host"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -2940,7 +2940,7 @@ dependencies = [
 
 [[package]]
 name = "natmux-net"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -2962,7 +2962,7 @@ dependencies = [
 
 [[package]]
 name = "natmux-proto"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "bytes",
  "prost",

@@ -3,7 +3,7 @@
 All notable changes to `natmux` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
-## [Unreleased] — v0.6.1
+## [0.6.1] — 2026-12-29
 
 ### Fixed
 - Eliminated spurious `Video stream disconnected` errors during rapid monitor switching by tearing down previous WebSockets before stopping the backend session and guarding transitions with a generation counter.
